@@ -503,8 +503,12 @@ class MAStrategy:
         h_short = (htf_ma7 < htf_ma25 < htf_ma60) and (htf_ma25 < htf_ma25_prev2) and (htf_ma60 < htf_ma60_prev2)
 
         if not math.isnan(htf_ma200):
-            h_long = h_long and (htf_close > htf_ma200) and (htf_ma60 > htf_ma200)
-            h_short = h_short and (htf_close < htf_ma200) and (htf_ma60 < htf_ma200)
+            if mode == "breakout":
+                h_long = h_long and (htf_close > htf_ma200)
+                h_short = h_short and (htf_close < htf_ma200)
+            else:
+                h_long = h_long and (htf_close > htf_ma200) and (htf_ma60 > htf_ma200)
+                h_short = h_short and (htf_close < htf_ma200) and (htf_ma60 < htf_ma200)
 
         if not math.isnan(htf_atr14) and htf_atr14 > 0:
             if mode == "breakout":
