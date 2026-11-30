@@ -1445,6 +1445,57 @@ class TestThirdAuditFixes(unittest.TestCase):
                     s.query(db_mod.TradeArchive).filter(db_mod.TradeArchive.title.in_(["Legacy Archive", "Post-Upgrade Live Archive"])).delete(synchronize_session=False)
                     s.commit()
 
+    def test_market_anomaly_monitor_thresholds_and_cooldown(self):
+        from market_anomaly import MarketAnomalyMonitor
+
+        cfg = db_mod.SessionLocal()
+        cfg.close()
+        cfg_mgr = main_mod.ConfigManager(ttl_seconds=0.1)
+        cfg_mgr.set("telegram_token", "dummy_token_123")
+        cfg_mgr.set("telegram_chat_id", "123456789")
+        cfg_mgr.set("anomaly_alert_enabled", "1")
+        cfg_mgr.set("anomaly_window_minutes", "5")
+        cfg_mgr.set("anomaly_amp_threshold_pct", "20")
+        cfg_mgr.set("anomaly_min_quote_vol_usdt", "10000000")
+        cfg_mgr.set("anomaly_cooldown_minutes", "15")
+
+        mon = MarketAnomalyMonitor(cfg_mgr)
+        base_ts = 1_700_000_000.0
+
+        with patch("market_anomaly.TelegramNotifier.send", new_callable=unittest.mock.AsyncMock, return_value=True) as mock_send:
+            # First tick snapshot: 3 coins
+            mon._ingest_mini_tickers([
+                {"s": "BTCUSDT", "c": "60000", "q": "500000000"},     # liquid, will move +5%
+                {"s": "LOWLIQUSDT", "c": "1.0", "q": "500000"},       # illiquid (< 10M), will move +35%
+                {"s": "HOTUSDT", "c": "1.0", "q": "25000000"},        # liquid (>= 10M), will move +22%
+                {"s": "BTCBUSD", "c": "60000", "q": "50000000"},      # non-USDT ignored
+            ], now_ts=base_ts)
+            asyncio.run(mon.scan_once(now_ts=base_ts))
+            self.assertEqual(mock_send.await_count, 0)
+
+            # Second tick 30s later: HOTUSDT jumps 22%, LOWLIQUSDT jumps 35%, BTCUSDT moves 5%
+            t2 = base_ts + 30.0
+            mon._ingest_mini_tickers([
+                {"s": "BTCUSDT", "c": "63000", "q": "505000000"},
+                {"s": "LOWLIQUSDT", "c": "1.35", "q": "600000"},
+                {"s": "HOTUSDT", "c": "1.22", "q": "30000000"},
+            ], now_ts=t2)
+            triggered = asyncio.run(mon.scan_once(now_ts=t2))
+            self.assertEqual([x["symbol"] for x in triggered], ["HOTUSDT"])
+            self.assertEqual(mock_send.await_count, 1)
+            sent_msg = mock_send.await_args.args[0]
+            self.assertIn("HOTUSDT", sent_msg)
+            self.assertIn("22.00%", sent_msg)
+
+            # Third tick 60s later: HOTUSDT still >= 20% swing, but cooldown blocks duplicate alert
+            t3 = base_ts + 60.0
+            mon._ingest_mini_tickers([
+                {"s": "HOTUSDT", "c": "1.25", "q": "31000000"},
+            ], now_ts=t3)
+            triggered2 = asyncio.run(mon.scan_once(now_ts=t3))
+            self.assertEqual(triggered2, [])
+            self.assertEqual(mock_send.await_count, 1)
+
 
 def tearDownModule():
     db_mod.engine.dispose()

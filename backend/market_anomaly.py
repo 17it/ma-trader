@@ -1,0 +1,298 @@
+"""
+MA Trader - All-Market Futures Volatility / Anomaly Monitor
+Subscribes to Binance Futures !miniTicker@arr (1 connection for all USDT-M symbols),
+maintains lightweight in-memory sliding windows (sampled every few seconds),
+and sends Telegram alerts when a liquid symbol's short-term amplitude exceeds threshold.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+import websockets
+
+from binance_ws import _WS_SUPPORTS_PROXY, _normalize_ws_proxy
+from config import ConfigManager
+from notifier import TelegramNotifier
+
+logger = logging.getLogger(__name__)
+
+FUTURES_MINI_TICKER_ALL_URL = "wss://fstream.binance.com/ws/!miniTicker@arr"
+_SCAN_INTERVAL_SEC = 5.0
+
+
+def _format_usdt_compact(amount: float) -> str:
+    if amount >= 1e8:
+        return f"{amount / 1e8:.2f}亿 USDT"
+    if amount >= 1e4:
+        return f"{amount / 1e4:.0f}万 USDT"
+    return f"{amount:,.0f} USDT"
+
+
+def _format_price(price: float) -> str:
+    if price >= 100:
+        return f"{price:.2f}"
+    if price >= 1:
+        return f"{price:.4f}"
+    return f"{price:.6f}".rstrip("0").rstrip(".") or "0"
+
+
+class MarketAnomalyMonitor:
+    """Lightweight all-market amplitude scanner backed by Binance !miniTicker@arr."""
+
+    def __init__(self, config: ConfigManager):
+        self.config = config
+        self._proxy: Optional[str] = _normalize_ws_proxy(config.get("http_proxy"))
+        self._running: bool = False
+        self._ws_task: Optional[asyncio.Task] = None
+        self._scan_task: Optional[asyncio.Task] = None
+
+        # symbol -> (price, quote_vol_24h, recv_ts)
+        self._latest_ticks: Dict[str, Tuple[float, float, float]] = {}
+        # symbol -> deque[(ts, price)]
+        self._windows: Dict[str, Deque[Tuple[float, float]]] = {}
+        # symbol -> last alert monotonic/epoch ts
+        self._last_alert_ts: Dict[str, float] = {}
+
+        self.recent_alerts: Deque[dict] = deque(maxlen=50)
+        self.top_movers: List[dict] = []
+        self.ws_connected: bool = False
+
+    def _read_settings(self) -> dict:
+        raw = self.config.get_all_cached() if self.config else {}
+
+        def _num(key: str, default: float, lo: float, hi: float) -> float:
+            try:
+                val = float(raw.get(key, default))
+                return max(lo, min(hi, val))
+            except (TypeError, ValueError):
+                return default
+
+        enabled_raw = str(raw.get("anomaly_alert_enabled", "1")).strip().lower()
+        enabled = enabled_raw not in {"0", "false", "no", "off"}
+
+        # Prefer live TG credentials; fall back to paper TG credentials if live is blank
+        tg_token = (raw.get("telegram_token") or raw.get("paper:telegram_token") or "").strip()
+        tg_chat_id = (raw.get("telegram_chat_id") or raw.get("paper:telegram_chat_id") or "").strip()
+        proxy = (raw.get("http_proxy") or "").strip()
+
+        return {
+            "enabled": enabled,
+            "window_minutes": int(_num("anomaly_window_minutes", 5, 1, 60)),
+            "amp_threshold_pct": _num("anomaly_amp_threshold_pct", 20.0, 0.5, 500.0),
+            "min_quote_vol_usdt": _num("anomaly_min_quote_vol_usdt", 10_000_000.0, 0.0, 1e11),
+            "cooldown_minutes": int(_num("anomaly_cooldown_minutes", 15, 1, 1440)),
+            "tg_token": tg_token,
+            "tg_chat_id": tg_chat_id,
+            "proxy": proxy,
+        }
+
+    def update_proxy(self, proxy: Optional[str]) -> None:
+        new_proxy = _normalize_ws_proxy(proxy)
+        if new_proxy != self._proxy:
+            self._proxy = new_proxy
+            if self._running and self._ws_task and not self._ws_task.done():
+                self._ws_task.cancel()
+                self._ws_task = asyncio.create_task(self._ws_loop(), name="market-anomaly-ws")
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._ws_task = asyncio.create_task(self._ws_loop(), name="market-anomaly-ws")
+        self._scan_task = asyncio.create_task(self._scan_loop(), name="market-anomaly-scan")
+        logger.info("MarketAnomalyMonitor started (Binance Futures !miniTicker@arr)")
+
+    async def stop(self) -> None:
+        self._running = False
+        self.ws_connected = False
+        for task in (self._ws_task, self._scan_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._ws_task = None
+        self._scan_task = None
+        logger.info("MarketAnomalyMonitor stopped")
+
+    def _ingest_mini_tickers(self, payload: Any, now_ts: Optional[float] = None) -> int:
+        if not isinstance(payload, list):
+            return 0
+        ts = now_ts if now_ts is not None else time.time()
+        count = 0
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            sym = item.get("s")
+            if not sym or not isinstance(sym, str) or not sym.endswith("USDT"):
+                continue
+            try:
+                price = float(item.get("c", 0))
+                qvol = float(item.get("q", 0))
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            self._latest_ticks[sym] = (price, qvol, ts)
+            count += 1
+        return count
+
+    async def _ws_loop(self) -> None:
+        backoff = 2.0
+        while self._running:
+            cfg = self._read_settings()
+            if not cfg["enabled"]:
+                self.ws_connected = False
+                await asyncio.sleep(5.0)
+                continue
+
+            ws_kwargs: Dict[str, Any] = {
+                "ping_interval": 20,
+                "ping_timeout": 10,
+                "close_timeout": 5,
+                "max_size": 4 * 1024 * 1024,
+            }
+            if self._proxy and _WS_SUPPORTS_PROXY:
+                ws_kwargs["proxy"] = self._proxy
+
+            try:
+                async with websockets.connect(FUTURES_MINI_TICKER_ALL_URL, **ws_kwargs) as ws:
+                    self.ws_connected = True
+                    backoff = 2.0
+                    logger.info("MarketAnomalyMonitor connected to !miniTicker@arr")
+                    async for raw in ws:
+                        if not self._running:
+                            break
+                        try:
+                            data = json.loads(raw)
+                        except Exception:
+                            continue
+                        if isinstance(data, dict) and "data" in data:
+                            data = data["data"]
+                        self._ingest_mini_tickers(data)
+            except asyncio.CancelledError:
+                self.ws_connected = False
+                raise
+            except Exception as exc:
+                self.ws_connected = False
+                if not self._running:
+                    break
+                logger.warning(
+                    "MarketAnomalyMonitor WS disconnected: %s. Reconnecting in %.1fs...",
+                    exc,
+                    backoff,
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 60.0)
+
+    async def _scan_loop(self) -> None:
+        while self._running:
+            try:
+                await asyncio.sleep(_SCAN_INTERVAL_SEC)
+                if not self._running:
+                    break
+                await self.scan_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("MarketAnomalyMonitor scan error: %s", exc)
+
+    async def scan_once(self, now_ts: Optional[float] = None) -> List[dict]:
+        """Update sliding windows from latest ticks, compute amplitudes, and send TG alerts."""
+        cfg = self._read_settings()
+        if not cfg["enabled"]:
+            self.top_movers = []
+            return []
+
+        now = now_ts if now_ts is not None else time.time()
+        window_sec = cfg["window_minutes"] * 60
+        cooldown_sec = cfg["cooldown_minutes"] * 60
+        min_qvol = cfg["min_quote_vol_usdt"]
+        amp_threshold = cfg["amp_threshold_pct"]
+
+        movers: List[dict] = []
+        triggered: List[dict] = []
+
+        # Append latest fresh tick for each symbol and prune expired points
+        for sym, (price, qvol, tick_ts) in list(self._latest_ticks.items()):
+            if (now - tick_ts) > max(60.0, window_sec):
+                # Stale symbol (delisted or inactive)
+                self._latest_ticks.pop(sym, None)
+                self._windows.pop(sym, None)
+                continue
+
+            dq = self._windows.get(sym)
+            if dq is None:
+                dq = deque()
+                self._windows[sym] = dq
+            dq.append((now, price))
+
+            cutoff = now - window_sec
+            while dq and dq[0][0] < cutoff:
+                dq.popleft()
+
+            if qvol < min_qvol or len(dq) < 2:
+                continue
+
+            prices = [p for _, p in dq]
+            win_low = min(prices)
+            win_high = max(prices)
+            if win_low <= 0:
+                continue
+            amp_pct = (win_high - win_low) / win_low * 100.0
+            oldest_price = prices[0]
+            net_change_pct = ((price - oldest_price) / oldest_price * 100.0) if oldest_price > 0 else 0.0
+
+            entry = {
+                "symbol": sym,
+                "price": price,
+                "win_low": win_low,
+                "win_high": win_high,
+                "amp_pct": round(amp_pct, 2),
+                "net_change_pct": round(net_change_pct, 2),
+                "quote_vol_24h": qvol,
+                "ts": now,
+            }
+            movers.append(entry)
+
+            if amp_pct >= amp_threshold:
+                last_sent = self._last_alert_ts.get(sym, 0.0)
+                if (now - last_sent) >= cooldown_sec:
+                    self._last_alert_ts[sym] = now
+                    triggered.append(entry)
+
+        movers.sort(key=lambda x: x["amp_pct"], reverse=True)
+        self.top_movers = movers[:15]
+
+        if triggered:
+            notifier = TelegramNotifier(
+                token=cfg["tg_token"],
+                chat_id=cfg["tg_chat_id"],
+                proxy=cfg["proxy"] or None,
+            )
+            for item in triggered:
+                self.recent_alerts.appendleft(item)
+                trend = "📈 急涨" if item["net_change_pct"] >= 0 else "📉 急跌"
+                sign = "+" if item["net_change_pct"] >= 0 else ""
+                msg = (
+                    f"⚡ *全市场振幅异动提醒*\n"
+                    f"币种: `{item['symbol']}` ({trend})\n"
+                    f"{cfg['window_minutes']}分钟振幅: *{item['amp_pct']:.2f}%* "
+                    f"(区间净变动: {sign}{item['net_change_pct']:.2f}%)\n"
+                    f"当前价格: `{_format_price(item['price'])}` "
+                    f"(低 `{_format_price(item['win_low'])}` / 高 `{_format_price(item['win_high'])}`)\n"
+                    f"24h 成交额: `{_format_usdt_compact(item['quote_vol_24h'])}`"
+                )
+                try:
+                    await notifier.send(msg)
+                except Exception as exc:
+                    logger.warning("Failed to send anomaly TG alert for %s: %s", item["symbol"], exc)
+
+        return triggered

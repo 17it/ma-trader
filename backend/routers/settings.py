@@ -48,6 +48,11 @@ ALLOWED_SETTING_KEYS = {
     "max_daily_loss",
     "strategy_mode",
     "cooldown_bars",
+    "anomaly_alert_enabled",
+    "anomaly_window_minutes",
+    "anomaly_amp_threshold_pct",
+    "anomaly_min_quote_vol_usdt",
+    "anomaly_cooldown_minutes",
 }
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 _MASK_PREFIX = "****"
@@ -132,6 +137,52 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="平仓冷却 K 线数必须在 0 到 500 之间",
                 )
+        if k == "anomaly_alert_enabled":
+            val = "0" if val.lower() in {"0", "false", "no", "off"} else "1"
+        if k == "anomaly_window_minutes" and val != "":
+            try:
+                w_num = int(float(val))
+                if w_num < 1 or w_num > 60:
+                    raise ValueError()
+                val = str(w_num)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="异动时间窗口必须在 1 到 60 分钟之间",
+                )
+        if k == "anomaly_amp_threshold_pct" and val != "":
+            try:
+                amp_num = float(val)
+                if amp_num < 0.5 or amp_num > 500:
+                    raise ValueError()
+                val = str(amp_num)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="振幅阈值必须在 0.5% 到 500% 之间",
+                )
+        if k == "anomaly_min_quote_vol_usdt" and val != "":
+            try:
+                vol_num = float(val)
+                if vol_num < 0 or vol_num > 1e11:
+                    raise ValueError()
+                val = str(int(vol_num))
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="24h 成交额门槛格式无效",
+                )
+        if k == "anomaly_cooldown_minutes" and val != "":
+            try:
+                ac_num = int(float(val))
+                if ac_num < 1 or ac_num > 1440:
+                    raise ValueError()
+                val = str(ac_num)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="异动推送冷却时间必须在 1 到 1440 分钟之间",
+                )
         cleaned[k] = val
     return cleaned
 
@@ -146,6 +197,10 @@ def _hot_reload_bot_settings(request: Request, full_settings: Dict[str, str], en
     shared_ws = getattr(request.app.state, "ws_streamer", None)
     if shared_ws is not None and hasattr(shared_ws, "update_proxy"):
         shared_ws.update_proxy(proxy)
+
+    anomaly_mon = getattr(request.app.state, "anomaly_monitor", None)
+    if anomaly_mon is not None and hasattr(anomaly_mon, "update_proxy"):
+        anomaly_mon.update_proxy(proxy)
 
     for mode_key, bot in bots.items():
         if bot is None:

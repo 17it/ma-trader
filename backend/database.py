@@ -321,6 +321,11 @@ DEFAULT_SETTINGS = {
     "max_daily_loss": "5",
     "strategy_mode": "balanced",
     "cooldown_bars": "30",
+    "anomaly_alert_enabled": "1",
+    "anomaly_window_minutes": "5",
+    "anomaly_amp_threshold_pct": "20",
+    "anomaly_min_quote_vol_usdt": "10000000",
+    "anomaly_cooldown_minutes": "15",
 }
 
 

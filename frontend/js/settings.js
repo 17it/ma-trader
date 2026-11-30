@@ -271,6 +271,21 @@ const SettingsManager = (() => {
     if (cdEl) {
       cdEl.value = (data.cooldown_bars !== undefined && data.cooldown_bars !== '') ? data.cooldown_bars : '30';
     }
+    const anomEnEl = document.getElementById('anomalyAlertEnabled');
+    if (anomEnEl) {
+      anomEnEl.checked = String(data.anomaly_alert_enabled ?? '1') !== '0';
+    }
+    const anomWinEl = document.getElementById('anomalyWindowMinutes');
+    if (anomWinEl) anomWinEl.value = data.anomaly_window_minutes || '5';
+    const anomAmpEl = document.getElementById('anomalyAmpThresholdPct');
+    if (anomAmpEl) anomAmpEl.value = data.anomaly_amp_threshold_pct || '20';
+    const anomVolEl = document.getElementById('anomalyMinQuoteVolWan');
+    if (anomVolEl) {
+      const usdtVal = parseFloat(data.anomaly_min_quote_vol_usdt ?? '10000000');
+      anomVolEl.value = Number.isFinite(usdtVal) ? Math.round(usdtVal / 10000) : 1000;
+    }
+    const anomCdEl = document.getElementById('anomalyCooldownMinutes');
+    if (anomCdEl) anomCdEl.value = data.anomaly_cooldown_minutes || '15';
   }
 
   // ─── Save global settings ────────────────────────────────────────────
@@ -288,7 +303,12 @@ const SettingsManager = (() => {
       telegram_token:   document.getElementById('telegramToken').value.trim(),
       telegram_chat_id: document.getElementById('telegramChatId').value.trim(),
       max_daily_loss:   document.getElementById('maxDailyLoss').value.trim() || '5',
-      cooldown_bars:    (document.getElementById('cooldownBars')?.value ?? '30').toString().trim() || '30'
+      cooldown_bars:    (document.getElementById('cooldownBars')?.value ?? '30').toString().trim() || '30',
+      anomaly_alert_enabled:      document.getElementById('anomalyAlertEnabled')?.checked ? '1' : '0',
+      anomaly_window_minutes:     (document.getElementById('anomalyWindowMinutes')?.value ?? '5').toString().trim() || '5',
+      anomaly_amp_threshold_pct:  (document.getElementById('anomalyAmpThresholdPct')?.value ?? '20').toString().trim() || '20',
+      anomaly_min_quote_vol_usdt: String(Math.max(0, Math.round((parseFloat(document.getElementById('anomalyMinQuoteVolWan')?.value ?? '1000') || 0) * 10000))),
+      anomaly_cooldown_minutes:   (document.getElementById('anomalyCooldownMinutes')?.value ?? '15').toString().trim() || '15',
     };
     if (!IS_DEMO) {
       payload.binance_key = document.getElementById('binanceKey').value.trim();

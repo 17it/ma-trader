@@ -28,6 +28,7 @@ from database import create_tables
 from config import ConfigManager
 from auth import PASSWORD_CHANGE_ALLOWED_PATHS, validate_token, get_token_from_request
 from binance_ws import BinanceWSStreamer
+from market_anomaly import MarketAnomalyMonitor
 from routers import auth as auth_router
 from routers import settings as settings_router
 from routers import trading as trading_router
@@ -121,6 +122,9 @@ async def lifespan(app: FastAPI):
     shared_ws = BinanceWSStreamer(proxy=app.state.config.get("http_proxy"))
     shared_ws.register_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
     app.state.ws_streamer = shared_ws
+    anomaly_monitor = MarketAnomalyMonitor(app.state.config)
+    anomaly_monitor.start()
+    app.state.anomaly_monitor = anomaly_monitor
     app.state.bots = {
         "paper:balanced": None,
         "paper:breakout": None,
@@ -140,6 +144,10 @@ async def lifespan(app: FastAPI):
                 await bot.stop()
             except Exception as exc:
                 logger.warning(f"Error stopping bot on shutdown: {exc}")
+    try:
+        await anomaly_monitor.stop()
+    except Exception as exc:
+        logger.warning(f"Error stopping anomaly_monitor on shutdown: {exc}")
     try:
         await shared_ws.stop()
     except Exception as exc:
