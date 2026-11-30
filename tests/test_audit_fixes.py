@@ -1193,28 +1193,41 @@ class TestThirdAuditFixes(unittest.TestCase):
 
     def test_ribbon_mode_entry_cross_exit_and_cycle_lock(self):
         st = MAStrategy(strategy_mode="ribbon")
-        # 3 consecutive bars above MA7 and clear of MA25, expanding ribbon, ATR/price >= 0.09%
-        for step_idx in range(1, 3):
-            res_p = st.evaluate_bar(
-                o=60020.0, h=60090.0, l=59980.0, c=60060.0,
-                ma7_seq=(59990.0, 60005.0, 60025.0),
-                ma25_seq=(59950.0, 59955.0, 59960.0),
-                ma60=60100.0,  # Note: MA60 is ABOVE price, yet ribbon still works on V-reversal!
-                atr14=75.0,
-                htf_dir=None,
-                confirm_candles=3,
-                strategy_mode="ribbon",
-            )
-            self.assertTrue(res_p["pending"])
-            self.assertEqual(res_p["confirm"], step_idx)
+        # 1. Mixed/None HTF is strictly rejected (prevents chop/counter-trend whipsaws)
+        chop_sig = st.evaluate_bar(
+            o=60020.0, h=60090.0, l=59980.0, c=60060.0,
+            ma7_seq=(59990.0, 60005.0, 60025.0),
+            ma25_seq=(59950.0, 59955.0, 59960.0),
+            ma60=59900.0,
+            atr14=75.0,
+            htf_dir=None,
+            confirm_candles=3,
+            strategy_mode="ribbon",
+        )
+        self.assertTrue(chop_sig["pending"])
+
+        st.reset()
+        # 2. With aligned HTF ('long') and MA25 > MA60, ribbon confirms in min(confirm_candles, 2) = 2 bars
+        res_p = st.evaluate_bar(
+            o=60020.0, h=60090.0, l=59980.0, c=60060.0,
+            ma7_seq=(59990.0, 60005.0, 60025.0),
+            ma25_seq=(59950.0, 59955.0, 59960.0),
+            ma60=59900.0,
+            atr14=75.0,
+            htf_dir="long",
+            confirm_candles=3,
+            strategy_mode="ribbon",
+        )
+        self.assertTrue(res_p["pending"])
+        self.assertEqual(res_p["confirm"], 1)
 
         sig = st.evaluate_bar(
             o=60060.0, h=60130.0, l=60010.0, c=60110.0,
             ma7_seq=(60000.0, 60020.0, 60050.0),
             ma25_seq=(59952.0, 59958.0, 59968.0),
-            ma60=60100.0,
+            ma60=59900.0,
             atr14=75.0,
-            htf_dir=None,
+            htf_dir="long",
             confirm_candles=3,
             strategy_mode="ribbon",
         )
@@ -1222,7 +1235,7 @@ class TestThirdAuditFixes(unittest.TestCase):
         self.assertFalse(sig.get("pending", False))
         self.assertEqual(sig["direction"], "long")
 
-        # Once marked traded in this cross cycle, same-side bars stay pending until MA7 crosses below MA25
+        # 3. Once marked traded in this cross cycle, same-side bars stay pending until MA7 crosses below MA25
         st.mark_ribbon_traded("long")
         st.reset()
         for _ in range(3):
@@ -1230,15 +1243,22 @@ class TestThirdAuditFixes(unittest.TestCase):
                 o=60100.0, h=60160.0, l=60030.0, c=60140.0,
                 ma7_seq=(60040.0, 60065.0, 60095.0),
                 ma25_seq=(59970.0, 59985.0, 60000.0),
-                ma60=60050.0,
+                ma60=59900.0,
                 atr14=75.0,
-                htf_dir=None,
+                htf_dir="long",
                 confirm_candles=3,
                 strategy_mode="ribbon",
             )
         self.assertTrue(blocked_same_wave.get("pending", False))
 
-        # MA7 crossing below MA25 triggers exit AND unlocks cycle
+        # 4. Minor pullback cross above MA60 does NOT prematurely cut, while deep breakdown past MA60 does
+        self.assertIsNone(
+            MAStrategy.evaluate_ribbon_exit("long", 59980.0, 60000.0, close=59950.0, ma60=59900.0, atr14=75.0, trailing_active=False)
+        )
+        self.assertEqual(
+            MAStrategy.evaluate_ribbon_exit("long", 59980.0, 60000.0, close=59500.0, ma60=59900.0, atr14=75.0, trailing_active=False),
+            "ma7_ma25_cross",
+        )
         self.assertEqual(MAStrategy.evaluate_ribbon_exit("long", 59980.0, 60000.0), "ma7_ma25_cross")
         self.assertIsNone(MAStrategy.evaluate_ribbon_exit("long", 60020.0, 60000.0))
 

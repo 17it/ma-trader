@@ -1214,9 +1214,9 @@ class TradingBot:
                         else BREAKEVEN_BUFFER
                     )
                     if direction == "long" and price <= stop_loss:
-                        close_reason = "trailing_stop" if trailing_active else "stop_loss"
+                        close_reason = "trailing_stop" if (trailing_active or stop_loss > entry_price) else "stop_loss"
                     elif direction == "short" and price >= stop_loss:
-                        close_reason = "trailing_stop" if trailing_active else "stop_loss"
+                        close_reason = "trailing_stop" if (trailing_active or stop_loss < entry_price) else "stop_loss"
                     else:
                         new_ratchet_sl, activated = MAStrategy.compute_dynamic_ratchet_sl(
                             direction,
@@ -1254,17 +1254,29 @@ class TradingBot:
                                     "level": "info",
                                     "message": f"📈 [{symbol}] 浮盈峰值达 {peak_r_now:.2f}R，动态阶梯上移止损 -> {stop_loss:.4f}",
                                 })
+                        elif (
+                            (direction == "long" and new_ratchet_sl > stop_loss * 1.0005)
+                            or (direction == "short" and new_ratchet_sl < stop_loss * 0.9995)
+                        ):
+                            stop_loss = new_ratchet_sl
+                            sl_updated = True
+                            peak_r_now = abs(best_price - entry_price) / risk_r
+                            self.broadcast({
+                                "type": "log",
+                                "level": "info",
+                                "message": f"🛡️ [{symbol}] 浮盈达 {peak_r_now:.2f}R，止损已上移至保本位 ({stop_loss:.4f})",
+                            })
 
                 if close_reason:
                     await self._close_trade(symbol, pos, close_reason, price)
                     continue
 
                 # 2. Indicator exit checks:
-                #    - ribbon: check closed LTF MA7xMA25 cross on every post-open bar (even before trailing activates)
+                #    - ribbon: check closed LTF MA7xMA25 cross (with MA60 structure guard before trailing activates)
                 #    - other modes: once trailing is active, ONLY evaluate candles CLOSED AFTER max(open_time, trailing_activated_at)
                 strategy = self.strategies.get(symbol)
                 if pos_mode == "ribbon" and strategy is not None:
-                    df_rib = await asyncio.to_thread(self.data_feed.get_ohlcv, symbol, timeframe, 60)
+                    df_rib = await asyncio.to_thread(self.data_feed.get_ohlcv, symbol, timeframe, 80)
                     if df_rib is not None and not df_rib.empty:
                         df_rib = strategy.calculate_ma(df_rib)
                         eval_rib = df_rib.iloc[:-1] if len(df_rib) >= 2 else df_rib
@@ -1277,7 +1289,13 @@ class TradingBot:
                             )
                             if rib_close_ts > _to_utc_ts(open_time):
                                 rib_sig = MAStrategy.evaluate_ribbon_exit(
-                                    direction, float(last_rib["ma7"]), float(last_rib["ma25"])
+                                    direction,
+                                    float(last_rib["ma7"]),
+                                    float(last_rib["ma25"]),
+                                    close=float(last_rib["close"]),
+                                    ma60=float(last_rib["ma60"]),
+                                    atr14=float(last_rib["atr14"]),
+                                    trailing_active=trailing_active,
                                 )
                                 if rib_sig:
                                     await self._close_trade(

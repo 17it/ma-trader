@@ -152,7 +152,7 @@ class Backtester:
         htf_ms = _timeframe_to_ms(htf_timeframe)
 
         if df_ltf_override is not None:
-            df_ltf = df_ltf_override.copy().reset_index(drop=True)
+            df_ltf = df_ltf_override[df_ltf_override["ts"] < until_ms].copy().reset_index(drop=True)
         else:
             ltf_fetch_since = since_ms - 70 * tf_ms
             logger.info("[Backtest] Fetching %s %s from %s to %s", symbol, timeframe, start_date, end_date)
@@ -166,9 +166,9 @@ class Backtester:
         eff_cooldown = max(0, int(cooldown_bars or 0))
 
         if df_htf_override is not None:
-            df_htf = df_htf_override.copy().reset_index(drop=True)
+            df_htf = df_htf_override[df_htf_override["ts"] < until_ms].copy().reset_index(drop=True)
         else:
-            htf_warmup = 220 if mode not in ("classic", "ribbon") else 70
+            htf_warmup = 220 if mode != "classic" else 70
             htf_fetch_since = since_ms - htf_warmup * htf_ms
             logger.info("[Backtest] Fetching HTF %s %s (mode=%s)", symbol, htf_timeframe, mode)
             raw_htf = _fetch_ohlcv_all(self.exchange, symbol, htf_timeframe, htf_fetch_since, until_ms)
@@ -223,7 +223,7 @@ class Backtester:
             max_closed_htf_open_ts = (ltf_open_ts + tf_ms) - htf_ms
             idx = int(np.searchsorted(htf_ts_arr, max_closed_htf_open_ts, side="right")) - 1
             if idx < 61 or idx >= len(htf_ts_arr):
-                return -1 if mode not in ("classic", "ribbon") else (idx if 59 <= idx < len(htf_ts_arr) else -1)
+                return -1 if mode != "classic" else (idx if 59 <= idx < len(htf_ts_arr) else -1)
             return idx
 
         def get_closed_htf_direction(htf_idx: int, ltf_c: float) -> Optional[str]:
@@ -233,7 +233,7 @@ class Backtester:
             """
             if htf_idx < 0:
                 return None
-            if mode in ("classic", "ribbon"):
+            if mode == "classic":
                 return MAStrategy.check_htf_scalars(
                     htf_close_arr[htf_idx], htf_ma7_arr[htf_idx], htf_ma25_arr[htf_idx], htf_ma60_arr[htf_idx]
                 )
@@ -257,6 +257,7 @@ class Backtester:
         ltf_low = df_ltf["low"].to_numpy(dtype=float)
         ltf_close = df_ltf["close"].to_numpy(dtype=float)
         ltf_vol = df_ltf["volume"].to_numpy(dtype=float) if "volume" in df_ltf.columns else np.ones(len(df_ltf), dtype=float)
+        ltf_vol_ma3 = pd.Series(ltf_vol).rolling(window=3, min_periods=3).mean().to_numpy(dtype=float)
         ltf_vol_ma5 = pd.Series(ltf_vol).rolling(window=5, min_periods=5).mean().to_numpy(dtype=float)
         ltf_vol_prior20 = pd.Series(ltf_vol).shift(5).rolling(window=20, min_periods=20).mean().to_numpy(dtype=float)
         ltf_ma7 = df_ltf["ma7"].to_numpy(dtype=float)
@@ -347,7 +348,7 @@ class Backtester:
             if in_trade:
                 if trade_direction == "long":
                     if l <= trade_sl:
-                        reason = "trailing_stop" if trailing_active else "stop_loss"
+                        reason = "trailing_stop" if (trailing_active or trade_sl > trade_entry) else "stop_loss"
                         record_close(trade_sl, ts, reason)
                         if eff_cooldown > 0:
                             cooldown_until_idx = i + eff_cooldown
@@ -358,11 +359,14 @@ class Backtester:
                                 "long", trade_entry, trade_risk_r, trade_sl, trade_best_price,
                                 strategy_mode=mode, activate_r=trailing_activate_r, breakeven_buffer=breakeven_buffer,
                             )
-                            if activated:
+                            if new_ratchet_sl > trade_sl:
                                 trade_sl = new_ratchet_sl
+                            if activated:
                                 trailing_active = True
                         if mode == "ribbon":
-                            rib_exit = MAStrategy.evaluate_ribbon_exit("long", ma7, ma25)
+                            rib_exit = MAStrategy.evaluate_ribbon_exit(
+                                "long", ma7, ma25, close=c, ma60=ma60, atr14=ltf_atr14[i], trailing_active=trailing_active
+                            )
                             if rib_exit:
                                 record_close(c, ts, rib_exit)
                                 if eff_cooldown > 0:
@@ -389,7 +393,7 @@ class Backtester:
                                     trade_sl = max(trade_sl, htf_rail * 0.999)
                 else:  # short
                     if h >= trade_sl:
-                        reason = "trailing_stop" if trailing_active else "stop_loss"
+                        reason = "trailing_stop" if (trailing_active or trade_sl < trade_entry) else "stop_loss"
                         record_close(trade_sl, ts, reason)
                         if eff_cooldown > 0:
                             cooldown_until_idx = i + eff_cooldown
@@ -400,11 +404,14 @@ class Backtester:
                                 "short", trade_entry, trade_risk_r, trade_sl, trade_best_price,
                                 strategy_mode=mode, activate_r=trailing_activate_r, breakeven_buffer=breakeven_buffer,
                             )
-                            if activated:
+                            if new_ratchet_sl < trade_sl:
                                 trade_sl = new_ratchet_sl
+                            if activated:
                                 trailing_active = True
                         if mode == "ribbon":
-                            rib_exit = MAStrategy.evaluate_ribbon_exit("short", ma7, ma25)
+                            rib_exit = MAStrategy.evaluate_ribbon_exit(
+                                "short", ma7, ma25, close=c, ma60=ma60, atr14=ltf_atr14[i], trailing_active=trailing_active
+                            )
                             if rib_exit:
                                 record_close(c, ts, rib_exit)
                                 if eff_cooldown > 0:
@@ -476,6 +483,8 @@ class Backtester:
                 htf_ma25=h_ma25,
                 htf_atr14=h_atr,
                 fast_dir=fast_dir,
+                vol_recent_avg=ltf_vol_ma3[i] if i >= 3 else math.nan,
+                vol_ma20=ltf_vol_prior20[i] if i >= 25 else math.nan,
             )
 
             cooldown_ok = (i >= cooldown_until_idx) or bool(

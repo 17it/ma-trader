@@ -1075,7 +1075,7 @@
                     </div>
                     <div class="small text-secondary" style="line-height:1.65;">
                       <div class="mb-2">
-                        <strong class="text-body">核心含义：</strong>「1m 连续贴 MA7 单侧推进 + 未破 MA25 + 开口波动过滤 + 阶梯锁盈与 MA7×MA25 交叉离场」。不强求慢速 <code>MA60</code> 提前顺排，当 K 线连续 <code>N</code> 根（推荐 <code>3</code> 根）收在 <code>MA7</code> 单侧且影线未越过 <code>MA25</code>、<code>MA7/MA25</code> 同向开口发散、<code>1m ATR ≥ 0.09%</code> 且 <code>15m</code> 不逆势时顺势开仓（每轮交叉周期限做 1 单）；初始止损锚定 <code>clamp(1.3×|Entry-MA25|, 0.45%, 1.0%)</code>；浮盈达 <strong>0.9R</strong> 锁 <strong>+0.25%</strong>、<strong>1.4R</strong> 锁 <strong>+0.75R</strong>、<strong>≥2.0R</strong> 紧跟最优价，未触发保护止损则一直持有至 <strong><code>MA7 × MA25</code> 交叉</strong>平仓。
+                        <strong class="text-body">核心含义：</strong>「15m 趋势共振过滤 + 1m 连续贴 MA7 单侧推进 + 紧凑阶梯锁盈」。要求 <code>15m</code> 满足三线顺排、斜率发散（<code>|HTF_MA7 - HTF_MA60| &gt; 0.4×HTF_ATR</code>）且位于 <code>MA200</code> 顺势侧，彻底屏蔽大周期盘整与逆势单；基础周期 <code>MA25</code> 位于 <code>MA60</code> 顺势侧、K 线连续 <code>2</code> 根收在 <code>MA7</code> 单侧且影线未破 <code>MA25</code>、乖离 <code>≤2.0×ATR</code> 时早一步切入（每轮交叉周期限做 1 单）；初始止损锚定 <code>clamp(max(1.6×HTF_ATR, 1.5×|Entry-MA25|), 0.65%, 1.1%)</code>，浮盈达 <strong>0.9R</strong> 锁 <strong>+0.38R</strong>、<strong>1.35R</strong> 锁 <strong>+0.85R</strong>、<strong>≥1.8R</strong> 紧贴最优价动态锁盈，避免 1m 噪音交叉频繁割肉。
                       </div>
                       <div class="mb-2">
                         <strong class="text-body">适用场景：</strong><strong>1m 贴均线单边推进与 V 型反转初段</strong>，能在 <code>MA60</code> 尚未拐头前更早切入波段。
@@ -1232,7 +1232,7 @@
                           <td class="text-secondary">
                             • <strong>方案 A</strong>：常规守 <code>max(2.0×HTF_ATR, 0.8%)</code>，1m 极速单守 <code>[0.45%, 0.75%]</code> 紧凑止损；<br/>
                             • <strong>方案 B</strong>：常规守 <code>clamp(max(|入场-HTF_MA60|, 1.8×HTF_ATR), 0.8%, 1.4%)</code> 结构止损；<br/>
-                            • <strong>方案 C</strong>：守 <code>clamp(1.3×|入场-MA25|, 0.45%, 1.0%)</code>，且期间一旦 <code>1m MA7×MA25</code> 反向交叉立即截断小亏离场；<br/>
+                            • <strong>方案 C</strong>：守 <code>clamp(max(1.6×HTF_ATR, 1.5×|入场-MA25|), 0.65%, 1.1%)</code> 结构止损，仅在跌穿 <code>MA60 ± 2.0×ATR</code> 深度破坏时提前截断；<br/>
                             • <strong>经典版</strong>：守小周期 <code>MA60</code> 结构止损（保底 <code>0.3%</code>）。
                           </td>
                         </tr>
@@ -1240,7 +1240,7 @@
                           <td><span class="badge bg-success text-white">2. 阶梯锁盈</span><br/><span class="text-secondary small">浮盈 ≥ 触发R</span></td>
                           <td class="text-secondary">
                             • <strong>方案 A（≥1.0R）/ 方案 B（≥1.2R）</strong>：先锁 <strong>+0.35R</strong> → <code>1.5R</code> 锁 <strong>+0.85R</strong> → <code>≥2.0R</code> 动态紧跟最优价，并沿<strong>高级框架均线</strong>追踪止盈；<br/>
-                            • <strong>方案 C（≥0.9R）</strong>：先锁 <strong>+0.25%</strong> → <code>1.4R</code> 锁 <strong>+0.75R</strong> → <code>≥2.0R</code> 动态紧跟最优价，未触发保护止损则持有至 <strong><code>1m MA7×MA25</code> 交叉</strong>平仓；<br/>
+                            • <strong>方案 C（≥0.9R）</strong>：先锁 <strong>+0.38R</strong> → <code>1.35R</code> 锁 <strong>+0.85R</strong> → <code>≥1.8R</code> 紧贴最优价动态锁盈（免疫 1m 噪音假死叉）；<br/>
                             • <strong>经典版（≥触发R）</strong>：止损移至 <strong>入场价 ± 保本%</strong>，沿<strong>基础周期</strong> <code>MA25/MA60</code> 追踪止盈。
                           </td>
                         </tr>

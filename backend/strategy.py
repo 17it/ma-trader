@@ -137,10 +137,11 @@ class MAStrategy:
             d25 = 0.0
             if not math.isnan(ma25) and ma25 > 0:
                 if direction == "long" and ma25 < entry_price:
-                    d25 = (entry_price - ma25) * 1.3
+                    d25 = (entry_price - ma25) * 1.5
                 elif direction == "short" and ma25 > entry_price:
-                    d25 = (ma25 - entry_price) * 1.3
-            sl_distance = min(entry_price * 0.01, max(entry_price * 0.0045, d25))
+                    d25 = (ma25 - entry_price) * 1.5
+            ha_rib = 0.0 if (math.isnan(htf_atr14) or htf_atr14 <= 0) else float(htf_atr14)
+            sl_distance = min(entry_price * 0.011, max(entry_price * 0.0065, d25, 1.6 * ha_rib))
         elif fast_momentum:
             la = 0.0 if (math.isnan(ltf_atr14) or ltf_atr14 <= 0) else float(ltf_atr14)
             ma60_dist = 0.0
@@ -281,6 +282,7 @@ class MAStrategy:
             if direction == "long"
             else (entry_price - best_price) / risk_r
         )
+
         if peak_r < eff_act_r:
             return current_stop_loss, False
 
@@ -295,13 +297,13 @@ class MAStrategy:
             return sl, True
 
         if mode == "ribbon":
-            if peak_r >= 2.0:
-                trail_gap = max(0.85 * risk_r, entry_price * 0.0085)
-                locked_dist = max(0.75 * risk_r, abs(best_price - entry_price) - trail_gap)
-            elif peak_r >= 1.4:
-                locked_dist = 0.75 * risk_r
+            if peak_r >= 1.8:
+                trail_gap = max(0.60 * risk_r, entry_price * 0.0060)
+                locked_dist = max(0.85 * risk_r, abs(best_price - entry_price) - trail_gap)
+            elif peak_r >= 1.35:
+                locked_dist = 0.85 * risk_r
             else:
-                locked_dist = max(0.25 * risk_r, entry_price * 0.0025)
+                locked_dist = max(0.38 * risk_r, entry_price * 0.0025)
         elif peak_r >= 2.0:
             cushion_pct = 0.010 if mode == "breakout" else 0.0085
             trail_gap = max(0.85 * risk_r, entry_price * cushion_pct)
@@ -504,11 +506,16 @@ class MAStrategy:
             h_long = h_long and (htf_close > htf_ma200) and (htf_ma60 > htf_ma200)
             h_short = h_short and (htf_close < htf_ma200) and (htf_ma60 < htf_ma200)
 
-        if mode == "breakout" and not math.isnan(htf_atr14) and htf_atr14 > 0:
-            spread_ok = abs(htf_ma7 - htf_ma60) > 0.6 * htf_atr14
-            bias_ok = math.isnan(ltf_close) or (abs(ltf_close - htf_ma25) <= 2.2 * htf_atr14)
-            h_long = h_long and spread_ok and bias_ok
-            h_short = h_short and spread_ok and bias_ok
+        if not math.isnan(htf_atr14) and htf_atr14 > 0:
+            if mode == "breakout":
+                spread_ok = abs(htf_ma7 - htf_ma60) > 0.6 * htf_atr14
+                bias_ok = math.isnan(ltf_close) or (abs(ltf_close - htf_ma25) <= 2.2 * htf_atr14)
+                h_long = h_long and spread_ok and bias_ok
+                h_short = h_short and spread_ok and bias_ok
+            elif mode == "ribbon":
+                spread_ok = abs(htf_ma7 - htf_ma60) > 0.40 * htf_atr14
+                h_long = h_long and spread_ok
+                h_short = h_short and spread_ok
 
         if h_long:
             return "long"
@@ -586,16 +593,35 @@ class MAStrategy:
         return None
 
     @staticmethod
-    def evaluate_ribbon_exit(direction: str, ma7: float, ma25: float) -> Optional[str]:
+    def evaluate_ribbon_exit(
+        direction: str,
+        ma7: float,
+        ma25: float,
+        close: float = math.nan,
+        ma60: float = math.nan,
+        atr14: float = math.nan,
+        trailing_active: bool = True,
+    ) -> Optional[str]:
         """
-        Plan C (ribbon) primary exit rule: close immediately when LTF MA7 crosses MA25
-        against the open position (even if trailing profit-lock hasn't activated yet).
+        Plan C (ribbon) exit rule:
+          - Eliminates premature 1m MA7xMA25 noise cuts on minor pullbacks; when close & ma60 are provided,
+            only cuts early before SL if MA7xMA25 crosses AND price suffers a deep structural breakdown beyond
+            LTF MA60 by >= 2.0 * ATR14 (while profit-taking is handled by dynamic R-ratchet).
+          - Legacy 2-arg scalar calls (without close/ma60) still return 'ma7_ma25_cross' on cross.
         """
         if math.isnan(ma7) or math.isnan(ma25):
             return None
-        if direction == "long" and ma7 <= ma25:
+        crossed = (direction == "long" and ma7 <= ma25) or (direction == "short" and ma7 >= ma25)
+        if not crossed:
+            return None
+        if math.isnan(close) or math.isnan(ma60):
+            return "ma7_ma25_cross" if trailing_active else None
+        if trailing_active:
+            return None
+        buf = 4.5 * atr14 if (not math.isnan(atr14) and atr14 > 0) else (abs(ma60) * 0.008)
+        if direction == "long" and close < (ma60 - buf):
             return "ma7_ma25_cross"
-        if direction == "short" and ma7 >= ma25:
+        if direction == "short" and close > (ma60 + buf):
             return "ma7_ma25_cross"
         return None
 
@@ -615,6 +641,8 @@ class MAStrategy:
         htf_ma25: float = math.nan,
         htf_atr14: float = math.nan,
         fast_dir: Optional[str] = None,
+        vol_recent_avg: float = math.nan,
+        vol_ma20: float = math.nan,
     ) -> Optional[dict]:
         """
         Single-bar entry signal state machine (identical for live and backtest):
@@ -629,16 +657,16 @@ class MAStrategy:
         used_fast_override = False
 
         if mode == "ribbon":
-            if any(math.isnan(v) for v in (o, h, l, c, m7_0, m7_2, m25_0, m25_2, atr14)) or c <= 0:
+            if any(math.isnan(v) for v in (o, h, l, c, m7_0, m7_2, m25_0, m25_2, ma60, atr14)) or c <= 0:
                 self.reset()
                 return None
             cur_cross_dir = "long" if m7_2 > m25_2 else ("short" if m7_2 < m25_2 else None)
             if self._ribbon_traded_cross_dir is not None and cur_cross_dir != self._ribbon_traded_cross_dir:
                 self._ribbon_traded_cross_dir = None
 
-            if c > m7_2 and m7_2 > m25_2 and l > m25_2:
+            if c > m7_2 and m7_2 > m25_2 and m25_2 > ma60 and l > m25_2:
                 direction = "long"
-            elif c < m7_2 and m7_2 < m25_2 and h < m25_2:
+            elif c < m7_2 and m7_2 < m25_2 and m25_2 < ma60 and h < m25_2:
                 direction = "short"
             else:
                 self.reset()
@@ -647,17 +675,20 @@ class MAStrategy:
             if direction != self._last_direction:
                 self.confirm_count = 0
                 self._last_direction = direction
+            eff_rib_confirm = min(confirm_candles, 2)
             self.confirm_count = min(self.confirm_count + 1, confirm_candles)
             signal_info = {
                 "direction": direction,
                 "confirm": self.confirm_count,
-                "max_confirm": confirm_candles,
+                "max_confirm": eff_rib_confirm,
             }
-            if self.confirm_count < confirm_candles:
+            if self.confirm_count < eff_rib_confirm:
                 return {**signal_info, "pending": True}
 
             # Entry-readiness filters on confirmed ribbon streak (without resetting streak count)
             if self._ribbon_traded_cross_dir == direction:
+                return {**signal_info, "pending": True}
+            if htf_dir != direction:
                 return {**signal_info, "pending": True}
             if atr14 / c < 0.0009:
                 return {**signal_info, "pending": True}
@@ -667,10 +698,10 @@ class MAStrategy:
                 return {**signal_info, "pending": True}
             if direction == "short" and not (m7_2 < m7_0 and m25_2 < m25_0):
                 return {**signal_info, "pending": True}
-            if self.check_overextended_scalars(c, m25_2, atr14):
+            if self.check_overextended_scalars(c, m25_2, atr14, atr_mult=2.0):
                 return {**signal_info, "pending": True}
-            if htf_dir is not None and htf_dir != direction:
-                return {**signal_info, "pending": True}
+            if self.check_false_breakout_scalars(o, h, l, c, direction=direction):
+                return {**signal_info, "pending": True, "blocked_by_wick": True}
             return signal_info
 
         if mode == "classic":
@@ -692,9 +723,21 @@ class MAStrategy:
             direction = None
             if htf_dir in ("long", "short"):
                 if mode == "balanced":
-                    if htf_dir == "long" and (c > m7_2 > m25_2 > ma60) and (m7_2 > m7_0) and not self.check_overextended_scalars(c, m25_2, atr14):
+                    if (
+                        htf_dir == "long"
+                        and (c > m7_2 > m25_2 > ma60)
+                        and (m7_2 > m7_0)
+                        and (m25_2 > m25_0)
+                        and not self.check_overextended_scalars(c, m25_2, atr14)
+                    ):
                         direction = "long"
-                    elif htf_dir == "short" and (c < m7_2 < m25_2 < ma60) and (m7_2 < m7_0) and not self.check_overextended_scalars(c, m25_2, atr14):
+                    elif (
+                        htf_dir == "short"
+                        and (c < m7_2 < m25_2 < ma60)
+                        and (m7_2 < m7_0)
+                        and (m25_2 < m25_0)
+                        and not self.check_overextended_scalars(c, m25_2, atr14)
+                    ):
                         direction = "short"
                 else:  # breakout (Plan B)
                     htf_bias_ok = (
@@ -702,9 +745,15 @@ class MAStrategy:
                         if (math.isnan(htf_ma25) or math.isnan(htf_atr14) or htf_atr14 <= 0)
                         else (abs(c - htf_ma25) <= 1.8 * htf_atr14)
                     )
-                    if htf_dir == "long" and (c > m25_2) and (m7_2 > m25_2) and (c > o) and htf_bias_ok:
+                    ltf_bias_ok = not self.check_overextended_scalars(c, m25_2, atr14)
+                    vol_ok = (
+                        True
+                        if (math.isnan(vol_recent_avg) or math.isnan(vol_ma20) or vol_ma20 <= 0)
+                        else (vol_recent_avg >= 0.85 * vol_ma20)
+                    )
+                    if htf_dir == "long" and (c > m7_2 > m25_2 > ma60) and (m7_2 > m7_0) and (c > o) and htf_bias_ok and ltf_bias_ok and vol_ok:
                         direction = "long"
-                    elif htf_dir == "short" and (c < m25_2) and (m7_2 < m25_2) and (c < o) and htf_bias_ok:
+                    elif htf_dir == "short" and (c < m7_2 < m25_2 < ma60) and (m7_2 < m7_0) and (c < o) and htf_bias_ok and ltf_bias_ok and vol_ok:
                         direction = "short"
 
             # Fast 1m one-way momentum override when slow 15m MAs haven't crossed yet
@@ -788,7 +837,7 @@ class MAStrategy:
         if df_htf is None or len(df_htf) < 60:
             return None
         mode = self.normalize_mode(strategy_mode or self.strategy_mode)
-        if mode in ("classic", "ribbon"):
+        if mode == "classic":
             df_htf = self.calculate_ma(df_htf)
             last = df_htf.iloc[-1]
             return self.check_htf_scalars(
@@ -833,13 +882,13 @@ class MAStrategy:
         htf_ma200 = math.nan
         htf_atr14 = math.nan
         if df_htf is not None and len(df_htf) >= 60:
-            df_htf_calc = self.calculate_ma(df_htf, include_ma200=(mode not in ("classic", "ribbon")))
+            df_htf_calc = self.calculate_ma(df_htf, include_ma200=(mode != "classic"))
             htf_last = df_htf_calc.iloc[-1]
             htf_ma25 = float(htf_last["ma25"])
             htf_ma60 = float(htf_last["ma60"])
             htf_ma200 = float(htf_last["ma200"]) if "ma200" in df_htf_calc.columns else math.nan
             htf_atr14 = float(htf_last["atr14"])
-            if mode in ("classic", "ribbon"):
+            if mode == "classic":
                 htf_dir = self.check_htf_scalars(
                     float(htf_last["close"]), float(htf_last["ma7"]), htf_ma25, htf_ma60
                 )
@@ -863,6 +912,13 @@ class MAStrategy:
         ma7_tup = (float(ma7_s.iloc[0]), float(ma7_s.iloc[1]), float(ma7_s.iloc[2]))
         ma25_tup = (float(ma25_s.iloc[0]), float(ma25_s.iloc[1]), float(ma25_s.iloc[2]))
 
+        vol_recent3 = math.nan
+        vol_prior20 = math.nan
+        if len(df_1m) >= 25 and "volume" in df_1m.columns:
+            vol_s = df_1m["volume"]
+            vol_recent3 = float(vol_s.iloc[-3:].mean())
+            vol_prior20 = float(vol_s.iloc[-25:-5].mean())
+
         fast_dir = None
         if mode in ("balanced", "breakout") and len(df_1m) >= 25 and "volume" in df_1m.columns:
             vol_s = df_1m["volume"]
@@ -878,7 +934,7 @@ class MAStrategy:
                 recent_closes=tuple(float(x) for x in df_1m["close"].iloc[-4:]),
                 close_prev5=float(df_1m["close"].iloc[-6]),
                 vol_recent5_avg=float(vol_s.iloc[-5:].mean()),
-                vol_ma20=float(vol_s.iloc[-25:-5].mean()),
+                vol_ma20=vol_prior20,
                 strategy_mode=mode,
                 htf_ma200=htf_ma200,
             )
@@ -898,6 +954,8 @@ class MAStrategy:
             htf_ma25=htf_ma25,
             htf_atr14=htf_atr14,
             fast_dir=fast_dir,
+            vol_recent_avg=vol_recent3,
+            vol_ma20=vol_prior20,
         )
 
     def check_exit(self, df: pd.DataFrame, position: dict, is_htf_rail: bool = False) -> Optional[str]:
