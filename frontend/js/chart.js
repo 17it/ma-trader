@@ -1237,7 +1237,7 @@ const TradeKlineModal = (() => {
           position: isBuy ? 'belowBar' : 'aboveBar',
           color: isBuy ? '#16c784' : '#f6465d',
           shape: isBuy ? 'arrowUp' : 'arrowDown',
-          text: `${isBuy ? 'B' : 'S'}`,
+          text: `${isBuy ? 'B' : 'S'}${tr.displayId || ''}`,
         });
       }
 
@@ -1258,7 +1258,7 @@ const TradeKlineModal = (() => {
           position: isBuy ? 'belowBar' : 'aboveBar',
           color: isBuy ? '#16c784' : '#f6465d',
           shape: isBuy ? 'arrowUp' : 'arrowDown',
-          text: `${isBuy ? 'B' : 'S'}`,
+          text: `${isBuy ? 'B' : 'S'}${tr.displayId || ''}`,
         });
       }
     });
