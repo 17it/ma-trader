@@ -7,6 +7,16 @@ const AppController = (() => {
   const IS_DEMO = window.location.pathname.startsWith('/demo');
   const APP_ENV = IS_DEMO ? 'paper' : 'live';
 
+  function _fmtPx(val) {
+    if (typeof window.fmtSmartPrice === 'function') return window.fmtSmartPrice(val);
+    const n = Number(val);
+    if (val == null || val === '' || isNaN(n)) return '—';
+    const a = Math.abs(n);
+    if (a >= 100) return n.toFixed(2);
+    if (a >= 1) return n.toFixed(4).replace(/0{1,2}$/, '');
+    return n.toFixed(6).replace(/0{1,2}$/, '');
+  }
+
   // ─── State ─────────────────────────────────────────────────────────
   const state = {
     currentSymbol: 'BTCUSDT',
@@ -14,6 +24,7 @@ const AppController = (() => {
     currentPrice: null,
     symbols: [],
     trades: [],
+    signalsByMode: {},
     botRunning: false,
     paperRunning: false,
     liveRunning: false,
@@ -415,13 +426,15 @@ const AppController = (() => {
       statsModeSel.style.display = 'none';
     }
 
-    // Settings visibility: hide Binance API keys & live strategy selector on /demo
+    // Settings visibility: hide Binance API keys, live strategy selector & global anomaly settings on /demo
     const bkGrp = document.getElementById('binanceKeyGroup');
     const bsGrp = document.getElementById('binanceSecretGroup');
     const smGrp = document.getElementById('strategyModeGroup');
+    const anomGrp = document.getElementById('anomalySettingsGroup');
     if (bkGrp) bkGrp.style.display = IS_DEMO ? 'none' : '';
     if (bsGrp) bsGrp.style.display = IS_DEMO ? 'none' : '';
     if (smGrp) smGrp.style.display = IS_DEMO ? 'none' : '';
+    if (anomGrp) anomGrp.style.display = IS_DEMO ? 'none' : '';
   }
 
   // ─── Sidebar Collapse / Expand ─────────────────────────────────────
@@ -525,11 +538,11 @@ const AppController = (() => {
     // Update simulation price placeholder
     const simInput = document.getElementById('simEntryPrice');
     if (simInput && state.currentPrice) {
-      simInput.placeholder = state.currentPrice.toFixed(2);
+      simInput.placeholder = _fmtPx(state.currentPrice);
     }
 
-    // Reset indicator displays
-    resetSignalDisplay();
+    // Re-render or reset indicator displays for selected symbol
+    _renderActiveSignalForCurrentSymbol();
 
     // Reload Klines base chart (one-off initial load)
     const p = loadKlines();
@@ -644,9 +657,9 @@ const AppController = (() => {
             const m7  = lastCandle.ma7;
             const m25 = lastCandle.ma25;
             const m60 = lastCandle.ma60;
-            if (m7 != null)  document.getElementById('ma7Val').textContent  = Number(m7).toFixed(1);
-            if (m25 != null) document.getElementById('ma25Val').textContent = Number(m25).toFixed(1);
-            if (m60 != null) document.getElementById('ma60Val').textContent = Number(m60).toFixed(1);
+            if (m7 != null)  document.getElementById('ma7Val').textContent  = _fmtPx(m7);
+            if (m25 != null) document.getElementById('ma25Val').textContent = _fmtPx(m25);
+            if (m60 != null) document.getElementById('ma60Val').textContent = _fmtPx(m60);
 
             const dir = document.getElementById('maDirection');
             if (dir && m7 != null && m25 != null && m60 != null) {
@@ -760,8 +773,13 @@ const AppController = (() => {
       if (sym) url += `&symbol=${encodeURIComponent(sym)}`;
       if (selectedStrats.length === 0) {
         url += '&strategy_modes=none';
-      } else if (selectedStrats.length < 4) {
-        url += `&strategy_modes=${encodeURIComponent(selectedStrats.join(','))}`;
+      } else {
+        if (selectedStrats.length < 4) {
+          url += `&strategy_modes=${encodeURIComponent(selectedStrats.join(','))}`;
+        }
+        if (IS_DEMO) {
+          url += `&initial_equity=${selectedStrats.length * 10000}`;
+        }
       }
 
       const res = await fetch(url);
@@ -1369,9 +1387,9 @@ const AppController = (() => {
           <td class="text-secondary small">#${Number(t.id) || 0}</td>
           <td><strong>${_escapeHtml(t.symbol)}</strong></td>
           <td>${dirBadge}</td>
-          <td>${t.entry_price != null ? Number(t.entry_price).toFixed(2) : '—'}</td>
-          <td>${t.exit_price != null ? Number(t.exit_price).toFixed(2) : '—'}</td>
-          <td class="text-secondary small">${t.stop_loss != null ? Number(t.stop_loss).toFixed(2) : '—'}</td>
+          <td>${t.entry_price != null ? _fmtPx(t.entry_price) : '—'}</td>
+          <td>${t.exit_price != null ? _fmtPx(t.exit_price) : '—'}</td>
+          <td class="text-secondary small">${t.stop_loss != null ? _fmtPx(t.stop_loss) : '—'}</td>
           <td class="${pCls} fw-bold">${pSign}$${pnlVal.toFixed(2)}${pctStr}</td>
           <td class="small text-secondary">${_fmtTradeTime(t.open_time)}</td>
           <td class="small text-secondary">${_fmtTradeTime(t.close_time)}</td>
@@ -1434,10 +1452,12 @@ const AppController = (() => {
     const selStrats = state.archiveDetailStrategies || [];
     const trades = (state.activeArchiveDetail.trades || []).filter(t => _matchTradeStrategy(t, selStrats));
     const prefSym = trades[0]?.symbol || state.currentSymbol || 'BTCUSDT';
+    const symCfg = (state.symbols || []).find(s => s.symbol === prefSym);
+    const tf = trades[0]?.timeframe || symCfg?.timeframe || state.currentTimeframe || '1m';
     TradeKlineModal.open({
       title: `存档 #${arc.id} ${arc.title} · K线买卖点复盘`,
       symbol: prefSym,
-      timeframe: '1m',
+      timeframe: tf,
       trades,
     });
   }
@@ -1565,12 +1585,15 @@ const AppController = (() => {
 
     const el = document.getElementById('currentPrice');
     if (el) {
-      el.textContent = price.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+      const abs = Math.abs(price);
+      const maxFrac = abs >= 100 ? 2 : (abs >= 1 ? 4 : (abs >= 0.01 ? 5 : 6));
+      const minFrac = abs >= 100 ? 2 : 2;
+      el.textContent = price.toLocaleString(undefined, { minimumFractionDigits: minFrac, maximumFractionDigits: maxFrac });
     }
 
     const simInput = document.getElementById('simEntryPrice');
     if (simInput && !simInput.value) {
-      simInput.placeholder = price.toFixed(2);
+      simInput.placeholder = _fmtPx(price);
     }
   }
 
@@ -1581,6 +1604,37 @@ const AppController = (() => {
     if (info) info.textContent = '无信号';
     if (wrap) wrap.style.setProperty('display', 'none', 'important');
     if (bar)  bar.style.width = '0%';
+  }
+
+  function _renderActiveSignalForCurrentSymbol() {
+    const sym = state.currentSymbol;
+    const entries = Object.values(state.signalsByMode || {}).filter(s => s && s.symbol === sym);
+    if (!entries.length) {
+      resetSignalDisplay();
+      return;
+    }
+    // Prefer the signal with highest confirmation ratio
+    entries.sort((a, b) => ((b.confirm / (b.max_confirm || 1)) - (a.confirm / (a.max_confirm || 1))));
+    const top = entries[0];
+    const info = document.getElementById('signalInfo');
+    const wrap = document.getElementById('signalProgressWrap');
+    const bar  = document.getElementById('signalProgressBar');
+
+    const isLong = top.direction === 'long';
+    const dirText = isLong ? '多头信号' : '空头信号';
+    const maxConf = top.max_confirm || 2;
+    const pct = Math.min(100, Math.round((top.confirm / maxConf) * 100));
+    const modePrefix = (IS_DEMO && top.strategy_mode) ? `[${_strategyShortLabel(top.strategy_mode)}] ` : '';
+    const extraCnt = entries.length > 1 ? ` <small class="text-secondary">(+${entries.length - 1})</small>` : '';
+
+    if (info) {
+      info.innerHTML = `${modePrefix}<span class="${isLong ? 'text-success' : 'text-danger'} fw-bold">${dirText}</span> 确认 ${top.confirm}/${maxConf}${extraCnt}`;
+    }
+    if (wrap) wrap.style.setProperty('display', 'flex', 'important');
+    if (bar) {
+      bar.style.width = `${pct}%`;
+      bar.className = 'progress-bar signal-progress-bar ' + (isLong ? 'bg-success' : 'bg-danger');
+    }
   }
 
   function _matchTradeStrategy(trade, selectedList) {
@@ -1670,7 +1724,8 @@ const AppController = (() => {
       return;
     }
 
-    const baseCapital = state.tradesMode === 'live' ? 0 : 10000;
+    const selCount = Math.max(1, (state.tradesStrategies || []).length);
+    const baseCapital = state.tradesMode === 'live' ? 0 : (selCount * 10000);
     let equity = baseCapital;
     const dates = ['起始'];
     const equities = [baseCapital];
@@ -2070,10 +2125,10 @@ const AppController = (() => {
         <td><span class="text-secondary small">#${idNum}</span></td>
         <td><strong>${safeSym}</strong></td>
         <td>${dirBadge}</td>
-        <td>${t.entry_price?.toFixed(2) ?? '—'}</td>
-        <td>${t.exit_price ? t.exit_price.toFixed(2) : '—'}</td>
-        <td class="text-secondary small">${t.stop_loss?.toFixed(2) ?? '—'}</td>
-        <td class="text-secondary small">${(t.take_profit && Math.abs(t.take_profit - t.entry_price) > 1e-8) ? t.take_profit.toFixed(2) : 'MA25追踪'}</td>
+        <td>${t.entry_price != null ? _fmtPx(t.entry_price) : '—'}</td>
+        <td>${t.exit_price ? _fmtPx(t.exit_price) : '—'}</td>
+        <td class="text-secondary small">${t.stop_loss != null ? _fmtPx(t.stop_loss) : '—'}</td>
+        <td class="text-secondary small">${(t.take_profit && Math.abs(t.take_profit - t.entry_price) > 1e-8) ? _fmtPx(t.take_profit) : 'MA25追踪'}</td>
         <td>${pnlText}</td>
         <td>${statusBadge}</td>
         <td class="small text-secondary">${openTimeStr}</td>
@@ -2236,9 +2291,9 @@ const AppController = (() => {
     const el60 = document.getElementById('ma60Val');
     const dir  = document.getElementById('maDirection');
 
-    if (el7 && m7 != null)   el7.textContent  = m7.toFixed(1);
-    if (el25 && m25 != null) el25.textContent = m25.toFixed(1);
-    if (el60 && m60 != null) el60.textContent = m60.toFixed(1);
+    if (el7 && m7 != null)   el7.textContent  = _fmtPx(m7);
+    if (el25 && m25 != null) el25.textContent = _fmtPx(m25);
+    if (el60 && m60 != null) el60.textContent = _fmtPx(m60);
 
     if (dir && m7 != null && m25 != null && m60 != null) {
       if (m7 > m25 && m25 > m60) {
@@ -2341,15 +2396,16 @@ const AppController = (() => {
         if (typeof SettingsManager !== 'undefined' && SettingsManager.updateSymbolDirection) {
           SettingsManager.updateSymbolDirection(msg.symbol, msg.direction);
         }
-        if (msg.symbol === state.currentSymbol) {
+        // A3-B5: Only overwrite right-hand MA panel when backend broadcast matches the chart's selected timeframe
+        if (msg.symbol === state.currentSymbol && (!msg.timeframe || msg.timeframe === state.currentTimeframe)) {
           const m7  = document.getElementById('ma7Val');
           const m25 = document.getElementById('ma25Val');
           const m60 = document.getElementById('ma60Val');
           const dir = document.getElementById('maDirection');
 
-          if (m7)  m7.textContent  = msg.ma7?.toFixed(1)  ?? '—';
-          if (m25) m25.textContent = msg.ma25?.toFixed(1) ?? '—';
-          if (m60) m60.textContent = msg.ma60?.toFixed(1) ?? '—';
+          if (m7)  m7.textContent  = msg.ma7 != null  ? _fmtPx(msg.ma7)  : '—';
+          if (m25) m25.textContent = msg.ma25 != null ? _fmtPx(msg.ma25) : '—';
+          if (m60) m60.textContent = msg.ma60 != null ? _fmtPx(msg.ma60) : '—';
 
           if (dir) {
             if (msg.direction === 'long_aligned') {
@@ -2368,24 +2424,16 @@ const AppController = (() => {
       }
 
       case 'signal': {
+        const modeKey = `${msg.symbol}:${msg.strategy_mode || 'default'}`;
+        state.signalsByMode[modeKey] = {
+          symbol: msg.symbol,
+          strategy_mode: msg.strategy_mode || '',
+          direction: msg.direction,
+          confirm: msg.confirm,
+          max_confirm: msg.max_confirm || 2,
+        };
         if (msg.symbol === state.currentSymbol) {
-          const info = document.getElementById('signalInfo');
-          const wrap = document.getElementById('signalProgressWrap');
-          const bar  = document.getElementById('signalProgressBar');
-
-          const isLong = msg.direction === 'long';
-          const dirText = isLong ? '多头信号' : '空头信号';
-          const maxConf = msg.max_confirm || 2;
-          const pct = Math.min(100, Math.round((msg.confirm / maxConf) * 100));
-
-          if (info) {
-            info.innerHTML = `<span class="${isLong ? 'text-success' : 'text-danger'} fw-bold">${dirText}</span> 确认 ${msg.confirm}/${maxConf}`;
-          }
-          if (wrap) wrap.style.setProperty('display', 'flex', 'important');
-          if (bar) {
-            bar.style.width = `${pct}%`;
-            bar.className = 'progress-bar signal-progress-bar ' + (isLong ? 'bg-success' : 'bg-danger');
-          }
+          _renderActiveSignalForCurrentSymbol();
         }
         let suffix = msg.blocked_by_wick ? '（反向长影线过滤，等待下一根确认）' : '';
         if (msg.cooldown_left_min && msg.cooldown_left_min > 0) {
@@ -2397,14 +2445,25 @@ const AppController = (() => {
       }
 
       case 'signal_reset': {
+        if (msg.strategy_mode) {
+          delete state.signalsByMode[`${msg.symbol}:${msg.strategy_mode}`];
+        } else {
+          Object.keys(state.signalsByMode).forEach(k => {
+            if (k.startsWith(`${msg.symbol}:`)) delete state.signalsByMode[k];
+          });
+        }
         if (msg.symbol === state.currentSymbol) {
-          resetSignalDisplay();
+          _renderActiveSignalForCurrentSymbol();
         }
         break;
       }
 
       case 'trade_opened': {
         const trade = msg.trade;
+        if (trade?.symbol) {
+          delete state.signalsByMode[`${trade.symbol}:${trade.strategy_mode || 'default'}`];
+          if (trade.symbol === state.currentSymbol) _renderActiveSignalForCurrentSymbol();
+        }
         appendLog(`[开仓通知] ${trade.direction.toUpperCase()} ${trade.symbol} 价格:${trade.entry_price} 止损:${trade.stop_loss} 止盈:${trade.take_profit}`, 'success');
         loadTrades();
         break;

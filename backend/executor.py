@@ -15,7 +15,12 @@ import logging
 import secrets
 import time
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Dict, Optional
+
+try:
+    from backend.strategy import DEFAULT_FEE_RATE, DEFAULT_SLIPPAGE_RATE
+except ImportError:
+    from strategy import DEFAULT_FEE_RATE, DEFAULT_SLIPPAGE_RATE
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +70,7 @@ class Executor:
     def __init__(self, exchange, config: dict, is_paper: Optional[bool] = None):
         self.exchange = exchange
         self.config = config
+        self._applied_leverage: Dict[str, int] = {}
         if is_paper is not None:
             self.is_paper = bool(is_paper)
         else:
@@ -373,6 +379,30 @@ class Executor:
         fill_price = float(order.get("average") or order.get("price") or entry)
         entry_fee = self._resolve_order_fee(symbol, order)
 
+        # A3-T2: Recalibrate formatted_sl against actual fill_price so favorable wicks never trigger
+        # Binance -2021 immediate-trigger rejection and adverse slippage never blows past risk tolerance.
+        orig_dist_pct = (abs(entry - stop_loss) / entry) if entry > 0 else 0.0045
+        safe_dist_pct = max(0.003, orig_dist_pct)
+        max_allow_dist_pct = max(orig_dist_pct * 1.35, orig_dist_pct + 0.002)
+        if direction == "long":
+            cur_dist_pct = (fill_price - formatted_sl) / fill_price if fill_price > 0 else 0.0
+            if formatted_sl >= fill_price * 0.9975 or cur_dist_pct > max_allow_dist_pct:
+                recal = self._fmt_price(symbol, fill_price * (1.0 - safe_dist_pct))
+                logger.info(
+                    "[LIVE] Recalibrated long SL for %s from %s -> %s based on fill_price=%s",
+                    symbol, formatted_sl, recal, fill_price,
+                )
+                formatted_sl = recal
+        else:
+            cur_dist_pct = (formatted_sl - fill_price) / fill_price if fill_price > 0 else 0.0
+            if formatted_sl <= fill_price * 1.0025 or cur_dist_pct > max_allow_dist_pct:
+                recal = self._fmt_price(symbol, fill_price * (1.0 + safe_dist_pct))
+                logger.info(
+                    "[LIVE] Recalibrated short SL for %s from %s -> %s based on fill_price=%s",
+                    symbol, formatted_sl, recal, fill_price,
+                )
+                formatted_sl = recal
+
         # Place protective SL order; if it fails, immediately close the position!
         try:
             sl_order = self._place_sl_order(symbol, direction, filled_qty, formatted_sl)
@@ -415,17 +445,20 @@ class Executor:
         is_paper: bool = False,
     ) -> dict:
         if is_paper:
-            logger.info("[PAPER] Open long %s qty=%s @ %s SL=%s TP=%s", symbol, qty, entry, stop_loss, take_profit)
+            fill_price = round(entry * (1.0 + DEFAULT_SLIPPAGE_RATE), 6)
+            entry_fee = round(fill_price * qty * DEFAULT_FEE_RATE, 6)
+            logger.info("[PAPER] Open long %s qty=%s @ %s SL=%s TP=%s fee=%.4f", symbol, qty, fill_price, stop_loss, take_profit, entry_fee)
             return {
                 "symbol": symbol,
                 "direction": "long",
-                "entry_price": entry,
+                "entry_price": fill_price,
                 "stop_loss": stop_loss,
                 "take_profit": take_profit,
                 "quantity": qty,
                 "status": "open",
                 "is_paper": True,
                 "open_time": datetime.now(timezone.utc),
+                "entry_fee": entry_fee,
             }
         return self._open_live_position(symbol, "long", entry, stop_loss, take_profit, qty)
 
@@ -439,17 +472,20 @@ class Executor:
         is_paper: bool = False,
     ) -> dict:
         if is_paper:
-            logger.info("[PAPER] Open short %s qty=%s @ %s SL=%s TP=%s", symbol, qty, entry, stop_loss, take_profit)
+            fill_price = round(entry * (1.0 - DEFAULT_SLIPPAGE_RATE), 6)
+            entry_fee = round(fill_price * qty * DEFAULT_FEE_RATE, 6)
+            logger.info("[PAPER] Open short %s qty=%s @ %s SL=%s TP=%s fee=%.4f", symbol, qty, fill_price, stop_loss, take_profit, entry_fee)
             return {
                 "symbol": symbol,
                 "direction": "short",
-                "entry_price": entry,
+                "entry_price": fill_price,
                 "stop_loss": stop_loss,
                 "take_profit": take_profit,
                 "quantity": qty,
                 "status": "open",
                 "is_paper": True,
                 "open_time": datetime.now(timezone.utc),
+                "entry_fee": entry_fee,
             }
         return self._open_live_position(symbol, "short", entry, stop_loss, take_profit, qty)
 
@@ -473,8 +509,17 @@ class Executor:
         actual_exit_price = float(exit_price)
         exit_fee = 0.0
         already_closed_on_exchange = False
+        sl_triggered = False
 
-        if not trade.get("is_paper") and self.exchange is not None:
+        if trade.get("is_paper"):
+            if reason != "manual":
+                actual_exit_price = (
+                    round(actual_exit_price * (1.0 - DEFAULT_SLIPPAGE_RATE), 6)
+                    if direction == "long"
+                    else round(actual_exit_price * (1.0 + DEFAULT_SLIPPAGE_RATE), 6)
+                )
+            exit_fee = round(actual_exit_price * qty * DEFAULT_FEE_RATE, 6)
+        elif self.exchange is not None:
             sl_order_id = trade.get("sl_order_id")
 
             # 1. Check whether exchange already closed the position (e.g. SL triggered)
@@ -484,6 +529,9 @@ class Executor:
                 logger.info("[LIVE] Position %s already closed on exchange; syncing locally.", symbol)
                 sl_order = self.fetch_order_fill(symbol, sl_order_id, is_stop=True)
                 if isinstance(sl_order, dict):
+                    status_s = str(sl_order.get("status") or "").lower()
+                    if status_s in {"closed", "filled", "triggered"}:
+                        sl_triggered = True
                     avg = float(sl_order.get("average") or sl_order.get("price") or 0.0)
                     if avg > 0:
                         actual_exit_price = avg
@@ -556,12 +604,22 @@ class Executor:
         notional = entry * qty
         pnl_pct = (pnl / notional * 100.0) if notional > 0 else 0.0
 
+        if already_closed_on_exchange:
+            if sl_triggered and reason in {"stop_loss", "trailing_stop", "profit_lock_stop"}:
+                final_close_reason = reason
+            elif sl_triggered:
+                final_close_reason = "trailing_stop" if trade.get("trailing_active") else "stop_loss"
+            else:
+                final_close_reason = "exchange_closed"
+        else:
+            final_close_reason = reason
+
         trade["exit_price"] = actual_exit_price
         trade["pnl"] = round(pnl, 4)
         trade["pnl_pct"] = round(pnl_pct, 4)
         trade["fee"] = round(entry_fee + exit_fee, 6)
         trade["close_time"] = datetime.now(timezone.utc)
-        trade["close_reason"] = "exchange_closed" if already_closed_on_exchange and reason != "manual" else reason
+        trade["close_reason"] = final_close_reason
         trade["status"] = "closed"
         trade["already_closed_on_exchange"] = already_closed_on_exchange
 
@@ -579,11 +637,20 @@ class Executor:
     def set_leverage(self, symbol: str, leverage: int) -> bool:
         if self.exchange is None:
             return False
+        sym_key = _clean_symbol(symbol)
+        lev_int = int(leverage)
+        if self._applied_leverage.get(sym_key) == lev_int:
+            return True
         try:
-            self.exchange.set_leverage(leverage, symbol)
-            logger.info("Leverage set to %dx for %s", leverage, symbol)
+            self.exchange.set_leverage(lev_int, symbol)
+            self._applied_leverage[sym_key] = lev_int
+            logger.info("Leverage set to %dx for %s", lev_int, symbol)
             return True
         except Exception as exc:
+            err_l = str(exc).lower()
+            if "no need to change leverage" in err_l or "-4046" in err_l:
+                self._applied_leverage[sym_key] = lev_int
+                return True
             logger.warning("set_leverage failed for %s: %s", symbol, exc)
             return False
 
@@ -592,6 +659,9 @@ class Executor:
             return None
         try:
             balance = self.exchange.fetch_balance()
+            usdt = balance.get("USDT") if isinstance(balance, dict) else None
+            if isinstance(usdt, dict):
+                return float(usdt.get("total") if usdt.get("total") is not None else usdt.get("free", 0.0))
             return float(balance["USDT"]["free"])
         except Exception as exc:
             logger.warning("get_balance failed: %s", exc)
@@ -611,7 +681,8 @@ class Executor:
         if is_paper is None:
             is_paper = self.is_paper
         if not is_paper and self.exchange is not None:
-            self.set_leverage(symbol, leverage)
+            if not self.set_leverage(symbol, leverage):
+                raise RuntimeError(f"设置交易所杠杆 ({leverage}x) 失败，已安全中止 {symbol} 实盘开仓")
 
         if direction.lower() == "long":
             return self.open_long(symbol, entry_price, stop_loss, take_profit, quantity, is_paper=is_paper)

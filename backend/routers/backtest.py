@@ -117,20 +117,30 @@ async def create_backtest(
             if k not in params or params[k] is None:
                 params[k] = v
 
+    from config import extract_env_settings
+
     cfg_mgr = getattr(request.app.state, "config", None)
-    cfg_dict = cfg_mgr.get_all_cached() if (cfg_mgr is not None and hasattr(cfg_mgr, "get_all_cached")) else {}
+    raw_cfg = cfg_mgr.get_all_cached() if (cfg_mgr is not None and hasattr(cfg_mgr, "get_all_cached")) else {}
+    paper_cfg = extract_env_settings(raw_cfg, "paper")
     if not params.get("strategy_mode"):
-        params["strategy_mode"] = cfg_dict.get("strategy_mode") or "balanced"
+        params["strategy_mode"] = paper_cfg.get("strategy_mode") or raw_cfg.get("strategy_mode") or "balanced"
     if params.get("cooldown_bars") is None:
-        raw_cd = cfg_dict.get("cooldown_bars")
-        params["cooldown_bars"] = int(raw_cd) if (raw_cd is not None and str(raw_cd).strip() != "") else (
+        raw_cd = paper_cfg.get("cooldown_bars")
+        if raw_cd is None or str(raw_cd).strip() == "":
+            raw_cd = raw_cfg.get("cooldown_bars")
+        params["cooldown_bars"] = int(float(raw_cd)) if (raw_cd is not None and str(raw_cd).strip() != "") else (
             30 if params["strategy_mode"] != "classic" else 0
         )
 
-    # V2-B1: Inherit per-symbol leverage & risk_per_trade from SymbolConfig when omitted by UI
+    # A3-B1 / V2-B1: Prefer /demo paper SymbolConfig (is_paper=True), falling back to live SymbolConfig if absent
     if params.get("risk_per_trade") is None or params.get("leverage") is None:
         from database import SymbolConfig
-        sym_cfg = db.query(SymbolConfig).filter(SymbolConfig.symbol == body.symbol.upper()).first()
+        sym_cfg = (
+            db.query(SymbolConfig)
+            .filter(SymbolConfig.symbol == body.symbol.upper())
+            .order_by(SymbolConfig.is_paper.desc())
+            .first()
+        )
         if params.get("risk_per_trade") is None:
             params["risk_per_trade"] = float(sym_cfg.risk_per_trade) if sym_cfg else 0.01
         if params.get("leverage") is None:

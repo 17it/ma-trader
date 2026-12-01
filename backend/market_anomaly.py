@@ -54,12 +54,14 @@ class MarketAnomalyMonitor:
 
         # symbol -> (price, quote_vol_24h, recv_ts)
         self._latest_ticks: Dict[str, Tuple[float, float, float]] = {}
-        # symbol -> (interval_low, interval_high) accumulated between 5s scans
-        self._pending_extremes: Dict[str, Tuple[float, float]] = {}
-        # symbol -> deque[(ts, low, high, last_price)]
-        self._windows: Dict[str, Deque[Tuple[float, float, float, float]]] = {}
-        # symbol -> last alert monotonic/epoch ts
+        # symbol -> (interval_low, low_ts, interval_high, high_ts) accumulated between 5s scans
+        self._pending_extremes: Dict[str, Tuple[float, float, float, float]] = {}
+        # symbol -> deque[(bucket_ts, low, low_ts, high, high_ts, last_price)]
+        self._windows: Dict[str, Deque[Tuple[float, float, float, float, float, float]]] = {}
+        # symbol -> last alert epoch ts
         self._last_alert_ts: Dict[str, float] = {}
+        self._alert_tasks: set[asyncio.Task] = set()
+        self._send_sem = asyncio.Semaphore(4)
 
         self.recent_alerts: Deque[dict] = deque(maxlen=50)
         self.top_movers: List[dict] = []
@@ -113,13 +115,14 @@ class MarketAnomalyMonitor:
     async def stop(self) -> None:
         self._running = False
         self.ws_connected = False
-        for task in (self._ws_task, self._scan_task):
+        for task in (self._ws_task, self._scan_task, *list(self._alert_tasks)):
             if task:
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._alert_tasks.clear()
         self._ws_task = None
         self._scan_task = None
         logger.info("MarketAnomalyMonitor stopped")
@@ -145,9 +148,14 @@ class MarketAnomalyMonitor:
             self._latest_ticks[sym] = (price, qvol, ts)
             prev_ext = self._pending_extremes.get(sym)
             if prev_ext is None:
-                self._pending_extremes[sym] = (price, price)
+                self._pending_extremes[sym] = (price, ts, price, ts)
             else:
-                self._pending_extremes[sym] = (min(prev_ext[0], price), max(prev_ext[1], price))
+                low_v, low_t, high_v, high_t = prev_ext
+                if price < low_v:
+                    low_v, low_t = price, ts
+                if price > high_v:
+                    high_v, high_t = price, ts
+                self._pending_extremes[sym] = (low_v, low_t, high_v, high_t)
             count += 1
         return count
 
@@ -227,23 +235,27 @@ class MarketAnomalyMonitor:
         movers: List[dict] = []
         triggered: List[dict] = []
 
-        # Append latest fresh tick + intra-interval (low, high) extremes and prune expired points
+        # Append latest fresh tick + intra-interval (low, low_ts, high, high_ts) extremes and prune expired points
         for sym, (price, qvol, tick_ts) in list(self._latest_ticks.items()):
             if (now - tick_ts) > max(60.0, window_sec):
                 # Stale symbol (delisted or inactive)
                 self._latest_ticks.pop(sym, None)
                 self._pending_extremes.pop(sym, None)
                 self._windows.pop(sym, None)
+                self._last_alert_ts.pop(sym, None)
                 continue
 
             ext = self._pending_extremes.pop(sym, None)
-            bar_low, bar_high = ext if ext is not None else (price, price)
+            if ext is not None:
+                bar_low, bar_low_ts, bar_high, bar_high_ts = ext
+            else:
+                bar_low, bar_low_ts, bar_high, bar_high_ts = price, now, price, now
 
             dq = self._windows.get(sym)
             if dq is None:
                 dq = deque()
                 self._windows[sym] = dq
-            dq.append((now, bar_low, bar_high, price))
+            dq.append((now, bar_low, bar_low_ts, bar_high, bar_high_ts, price))
 
             cutoff = now - window_sec
             while dq and dq[0][0] < cutoff:
@@ -252,13 +264,25 @@ class MarketAnomalyMonitor:
             if qvol < min_qvol or not dq:
                 continue
 
-            win_low = min(item[1] for item in dq)
-            win_high = max(item[2] for item in dq)
+            low_item = min(dq, key=lambda x: x[1])
+            high_item = max(dq, key=lambda x: x[3])
+            win_low, win_low_ts = low_item[1], low_item[2]
+            win_high, win_high_ts = high_item[3], high_item[4]
             if win_low <= 0 or (len(dq) < 2 and win_high <= win_low):
                 continue
             amp_pct = (win_high - win_low) / win_low * 100.0
-            oldest_price = dq[0][3]
+            oldest_price = dq[0][5]
             net_change_pct = ((price - oldest_price) / oldest_price * 100.0) if oldest_price > 0 else 0.0
+
+            # A3-B7: Determine dominant impulse direction so pump-and-retrace spikes aren't mislabeled as crashes
+            up_exc = max(0.0, win_high - oldest_price)
+            down_exc = max(0.0, oldest_price - win_low)
+            if up_exc > down_exc * 1.15 or (abs(up_exc - down_exc) <= oldest_price * 0.002 and win_low_ts <= win_high_ts and net_change_pct >= 0):
+                impulse_dir = "up"
+                trend_label = "📈 急涨" if net_change_pct >= -0.2 else "📈 急涨插针回落"
+            else:
+                impulse_dir = "down"
+                trend_label = "📉 急跌" if net_change_pct <= 0.2 else "📉 急跌插针反抽"
 
             entry = {
                 "symbol": sym,
@@ -267,6 +291,8 @@ class MarketAnomalyMonitor:
                 "win_high": win_high,
                 "amp_pct": round(amp_pct, 2),
                 "net_change_pct": round(net_change_pct, 2),
+                "direction": impulse_dir,
+                "trend_label": trend_label,
                 "quote_vol_24h": qvol,
                 "ts": now,
             }
@@ -282,27 +308,41 @@ class MarketAnomalyMonitor:
         self.top_movers = movers[:15]
 
         if triggered:
-            notifier = TelegramNotifier(
-                token=cfg["tg_token"],
-                chat_id=cfg["tg_chat_id"],
-                proxy=cfg["proxy"] or None,
-            )
             for item in triggered:
                 self.recent_alerts.appendleft(item)
-                trend = "📈 急涨" if item["net_change_pct"] >= 0 else "📉 急跌"
-                sign = "+" if item["net_change_pct"] >= 0 else ""
-                msg = (
-                    f"⚡ *全市场振幅异动提醒*\n"
-                    f"币种: `{item['symbol']}` ({trend})\n"
-                    f"{cfg['window_minutes']}分钟振幅: *{item['amp_pct']:.2f}%* "
-                    f"(区间净变动: {sign}{item['net_change_pct']:.2f}%)\n"
-                    f"当前价格: `{_format_price(item['price'])}` "
-                    f"(低 `{_format_price(item['win_low'])}` / 高 `{_format_price(item['win_high'])}`)\n"
-                    f"24h 成交额: `{_format_usdt_compact(item['quote_vol_24h'])}`"
-                )
+            if self._running:
+                t = asyncio.create_task(self._dispatch_alerts(triggered, cfg), name="anomaly-tg-dispatch")
+                self._alert_tasks.add(t)
+                t.add_done_callback(self._alert_tasks.discard)
+            else:
+                await self._dispatch_alerts(triggered, cfg)
+
+        return triggered
+
+    async def _dispatch_alerts(self, triggered: List[dict], cfg: dict) -> None:
+        """Send Telegram notifications with bounded concurrency so slow HTTP never stalls 5s sampling."""
+        notifier = TelegramNotifier(
+            token=cfg["tg_token"],
+            chat_id=cfg["tg_chat_id"],
+            proxy=cfg["proxy"] or None,
+        )
+
+        async def _send_one(item: dict) -> None:
+            trend = item.get("trend_label") or ("📈 急涨" if item["net_change_pct"] >= 0 else "📉 急跌")
+            sign = "+" if item["net_change_pct"] >= 0 else ""
+            msg = (
+                f"⚡ *全市场振幅异动提醒*\n"
+                f"币种: `{item['symbol']}` ({trend})\n"
+                f"{cfg['window_minutes']}分钟振幅: *{item['amp_pct']:.2f}%* "
+                f"(区间净变动: {sign}{item['net_change_pct']:.2f}%)\n"
+                f"当前价格: `{_format_price(item['price'])}` "
+                f"(低 `{_format_price(item['win_low'])}` / 高 `{_format_price(item['win_high'])}`)\n"
+                f"24h 成交额: `{_format_usdt_compact(item['quote_vol_24h'])}`"
+            )
+            async with self._send_sem:
                 try:
                     await notifier.send(msg)
                 except Exception as exc:
                     logger.warning("Failed to send anomaly TG alert for %s: %s", item["symbol"], exc)
 
-        return triggered
+        await asyncio.gather(*(_send_one(it) for it in triggered), return_exceptions=True)

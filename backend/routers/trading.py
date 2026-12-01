@@ -43,8 +43,8 @@ from models import (
 )
 from executor import Executor
 from notifier import TelegramNotifier
-from strategy import MAStrategy
-from trader import get_trade_close_lock
+from strategy import DEFAULT_FEE_RATE, MAStrategy
+from trader import get_trade_close_lock, release_trade_close_lock
 
 logger = logging.getLogger(__name__)
 
@@ -505,7 +505,16 @@ async def get_trading_status(
         today_q = today_q.filter(Trade.is_paper == (mode == "paper"))
     today_trades = today_q.all()
     daily_pnl = sum(t.pnl or 0.0 for t in today_trades)
-    base_equity = 10_000.0
+    if mode == "paper":
+        active_paper_n = max(1, sum(1 for v in paper_modes.values() if v))
+        base_equity = 10_000.0 * active_paper_n
+    elif mode == "live":
+        live_eq = getattr(live_bot, "last_known_equity", None) if live_bot is not None else None
+        base_equity = float(live_eq) if (live_eq and live_eq > 0) else 10_000.0
+    else:
+        active_paper_n = max(1, sum(1 for v in paper_modes.values() if v))
+        live_eq = getattr(live_bot, "last_known_equity", None) if live_bot is not None else None
+        base_equity = 10_000.0 * active_paper_n + (float(live_eq) if (live_eq and live_eq > 0) else 0.0)
     daily_pnl_pct = round(daily_pnl / base_equity * 100.0, 2) if base_equity > 0 else 0.0
 
     uptime_seconds = int(time.time() - min(started_at_candidates)) if started_at_candidates else 0
@@ -614,122 +623,136 @@ async def archive_trades(
     and reset that environment's active state back to initial values.
     Refuses if any LIVE position is still open when archiving live/all trades.
     """
-    if is_paper is not True:
-        open_live = db.query(Trade).filter(
-            Trade.status == "open",
-            Trade.is_paper == False,  # noqa: E712
-            Trade.archive_id.is_(None),
-        ).count()
-        if open_live > 0:
-            raise HTTPException(
-                status_code=400,
-                detail=f"当前仍有 {open_live} 笔持仓中的实盘订单，请先平仓后再执行存档！",
-            )
+    bot_lock = _get_bot_lock(request)
+    async with bot_lock:
+        if is_paper is not True:
+            open_live = db.query(Trade).filter(
+                Trade.status == "open",
+                Trade.is_paper == False,  # noqa: E712
+                Trade.archive_id.is_(None),
+            ).count()
+            if open_live > 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"当前仍有 {open_live} 笔持仓中的实盘订单，请先平仓后再执行存档！",
+                )
 
-    arc_q = db.query(Trade).filter(Trade.archive_id.is_(None))
-    if is_paper is not None:
-        arc_q = arc_q.filter(Trade.is_paper == bool(is_paper))
-    active_trades = arc_q.order_by(Trade.open_time.asc()).all()
-    if not active_trades:
-        raise HTTPException(status_code=400, detail="当前暂无可存档的交易记录")
+        arc_q = db.query(Trade).filter(Trade.archive_id.is_(None))
+        if is_paper is not None:
+            arc_q = arc_q.filter(Trade.is_paper == bool(is_paper))
+        active_trades = arc_q.order_by(Trade.open_time.asc()).all()
+        if not active_trades:
+            raise HTTPException(status_code=400, detail="当前暂无可存档的交易记录")
 
-    cfg_mgr = _get_config(request)
-    cfg = cfg_mgr.get_all_cached() if (cfg_mgr is not None and hasattr(cfg_mgr, "get_all_cached")) else {}
-    now_utc = datetime.now(timezone.utc)
+        cfg_mgr = _get_config(request)
+        cfg = cfg_mgr.get_all_cached() if (cfg_mgr is not None and hasattr(cfg_mgr, "get_all_cached")) else {}
+        now_utc = datetime.now(timezone.utc)
 
-    # Settle any still-open paper positions at current live price (fallback entry_price) before archiving
-    price_cache: dict[str, float] = {}
-    for t in active_trades:
-        if t.status == "open" and t.is_paper:
-            if t.symbol not in price_cache:
-                px = await _resolve_live_price(request, t.symbol, cfg, allow_spot=True)
-                price_cache[t.symbol] = float(px) if (px and px > 0) else float(t.entry_price)
-            exit_px = price_cache[t.symbol]
-            gross = (
-                (exit_px - t.entry_price) * t.quantity
-                if t.direction == "long"
-                else (t.entry_price - exit_px) * t.quantity
-            )
-            fee_val = float(t.fee or 0.0)
-            net_pnl = gross - fee_val
-            notional = t.entry_price * t.quantity
-            t.exit_price = exit_px
-            t.pnl = round(net_pnl, 4)
-            t.pnl_pct = round((net_pnl / notional * 100.0) if notional > 0 else 0.0, 4)
-            t.close_time = now_utc
-            t.close_reason = "archived"
-            t.status = "closed"
+        # Settle any still-open paper positions at current live price (with paper exit fee) under per-trade lock
+        price_cache: dict[str, float] = {}
+        settled_ids: list[int] = []
+        for t in active_trades:
+            if t.status == "open" and t.is_paper:
+                t_lock = get_trade_close_lock(t.id)
+                async with t_lock:
+                    db.refresh(t)
+                    if t.status == "open":
+                        if t.symbol not in price_cache:
+                            px = await _resolve_live_price(request, t.symbol, cfg, allow_spot=True)
+                            price_cache[t.symbol] = float(px) if (px and px > 0) else float(t.entry_price)
+                        exit_px = price_cache[t.symbol]
+                        gross = (
+                            (exit_px - t.entry_price) * t.quantity
+                            if t.direction == "long"
+                            else (t.entry_price - exit_px) * t.quantity
+                        )
+                        exit_fee = round(exit_px * t.quantity * DEFAULT_FEE_RATE, 6)
+                        fee_val = round(float(t.fee or 0.0) + exit_fee, 6)
+                        net_pnl = gross - fee_val
+                        notional = t.entry_price * t.quantity
+                        t.exit_price = exit_px
+                        t.fee = fee_val
+                        t.pnl = round(net_pnl, 4)
+                        t.pnl_pct = round((net_pnl / notional * 100.0) if notional > 0 else 0.0, 4)
+                        t.close_time = now_utc
+                        t.close_reason = "archived"
+                        t.status = "closed"
+                        settled_ids.append(t.id)
 
-    total_cnt = len(active_trades)
-    closed_list = [t for t in active_trades if t.status == "closed"]
-    closed_cnt = len(closed_list)
-    win_cnt = sum(1 for t in closed_list if (t.pnl or 0.0) > 0)
-    win_rate = round((win_cnt / closed_cnt * 100.0) if closed_cnt > 0 else 0.0, 2)
-    total_pnl = round(sum(float(t.pnl or 0.0) for t in closed_list), 4)
-    paper_cnt = sum(1 for t in active_trades if t.is_paper)
-    live_cnt = total_cnt - paper_cnt
-    def _utc_naive(dt_val: Optional[datetime]) -> Optional[datetime]:
-        if dt_val is None:
-            return None
-        return dt_val.astimezone(timezone.utc).replace(tzinfo=None) if dt_val.tzinfo else dt_val
+        total_cnt = len(active_trades)
+        closed_list = [t for t in active_trades if t.status == "closed"]
+        closed_cnt = len(closed_list)
+        win_cnt = sum(1 for t in closed_list if (t.pnl or 0.0) > 0)
+        win_rate = round((win_cnt / closed_cnt * 100.0) if closed_cnt > 0 else 0.0, 2)
+        total_pnl = round(sum(float(t.pnl or 0.0) for t in closed_list), 4)
+        paper_cnt = sum(1 for t in active_trades if t.is_paper)
+        live_cnt = total_cnt - paper_cnt
 
-    now_naive = _utc_naive(now_utc)
-    start_dt = min((_utc_naive(t.open_time) for t in active_trades if t.open_time), default=now_naive)
-    end_dt = max(
-        (_utc_naive(t.close_time or t.open_time) for t in active_trades if (t.close_time or t.open_time)),
-        default=now_naive,
-    )
+        def _utc_naive(dt_val: Optional[datetime]) -> Optional[datetime]:
+            if dt_val is None:
+                return None
+            return dt_val.astimezone(timezone.utc).replace(tzinfo=None) if dt_val.tzinfo else dt_val
 
-    bj_now = now_utc.astimezone(timezone(timedelta(hours=8)))
-    raw_title = (body.title or "").strip() if body else ""
-    raw_note = (body.note or "").strip() if body else ""
-    title = raw_title or f"存档 {bj_now.strftime('%Y-%m-%d %H:%M')}"
+        now_naive = _utc_naive(now_utc)
+        start_dt = min((_utc_naive(t.open_time) for t in active_trades if t.open_time), default=now_naive)
+        end_dt = max(
+            (_utc_naive(t.close_time or t.open_time) for t in active_trades if (t.close_time or t.open_time)),
+            default=now_naive,
+        )
 
-    arc_is_paper = bool(is_paper) if is_paper is not None else (paper_cnt == total_cnt and total_cnt > 0)
-    arc = TradeArchive(
-        title=title,
-        note=raw_note or None,
-        is_paper=arc_is_paper,
-        total_trades=total_cnt,
-        closed_trades=closed_cnt,
-        win_trades=win_cnt,
-        win_rate=win_rate,
-        total_pnl=total_pnl,
-        paper_trades=paper_cnt,
-        live_trades=live_cnt,
-        start_time=start_dt,
-        end_time=end_dt,
-        created_at=now_utc,
-    )
-    db.add(arc)
-    db.flush()
+        bj_now = now_utc.astimezone(timezone(timedelta(hours=8)))
+        raw_title = (body.title or "").strip() if body else ""
+        raw_note = (body.note or "").strip() if body else ""
+        title = raw_title or f"存档 {bj_now.strftime('%Y-%m-%d %H:%M')}"
 
-    for t in active_trades:
-        t.archive_id = arc.id
-    db.commit()
-    db.refresh(arc)
+        arc_is_paper = bool(is_paper) if is_paper is not None else (paper_cnt == total_cnt and total_cnt > 0)
+        arc = TradeArchive(
+            title=title,
+            note=raw_note or None,
+            is_paper=arc_is_paper,
+            total_trades=total_cnt,
+            closed_trades=closed_cnt,
+            win_trades=win_cnt,
+            win_rate=win_rate,
+            total_pnl=total_pnl,
+            paper_trades=paper_cnt,
+            live_trades=live_cnt,
+            start_time=start_dt,
+            end_time=end_dt,
+            created_at=now_utc,
+        )
+        db.add(arc)
+        db.flush()
 
-    # Reset matching bots' in-memory positions, cooldowns, and signal state back to initial state
-    bots = _get_bots(request)
-    for slot_key, bot in bots.items():
-        if bot is None:
-            continue
-        bot_is_paper = getattr(bot, "is_paper", True)
-        if is_paper is not None and bot_is_paper != bool(is_paper):
-            continue
-        if bot_is_paper and hasattr(bot, "positions"):
-            bot.positions.clear()
-        if hasattr(bot, "cooldown_until_ts"):
-            bot.cooldown_until_ts.clear()
-        if hasattr(bot, "cooldown_last_dir"):
-            bot.cooldown_last_dir.clear()
-        if hasattr(bot, "confirm_counts"):
-            for k in list(bot.confirm_counts.keys()):
-                bot.confirm_counts[k] = 0
-        if hasattr(bot, "strategies"):
-            for st in bot.strategies.values():
-                st.reset()
-                st._ribbon_traded_cross_dir = None
+        for t in active_trades:
+            t.archive_id = arc.id
+        db.commit()
+        db.refresh(arc)
+        for sid in settled_ids:
+            release_trade_close_lock(sid)
+
+        # Reset matching paper bots' in-memory positions, cooldowns, and signal state (A3-B4: NEVER wipe live post-close cooldown!)
+        bots = _get_bots(request)
+        for slot_key, bot in bots.items():
+            if bot is None:
+                continue
+            bot_is_paper = getattr(bot, "is_paper", True)
+            if is_paper is not None and bot_is_paper != bool(is_paper):
+                continue
+            if bot_is_paper:
+                if hasattr(bot, "positions"):
+                    bot.positions.clear()
+                if hasattr(bot, "cooldown_until_ts"):
+                    bot.cooldown_until_ts.clear()
+                if hasattr(bot, "cooldown_last_dir"):
+                    bot.cooldown_last_dir.clear()
+                if hasattr(bot, "confirm_counts"):
+                    for k in list(bot.confirm_counts.keys()):
+                        bot.confirm_counts[k] = 0
+                if hasattr(bot, "strategies"):
+                    for st in bot.strategies.values():
+                        st.reset()
+                        st._ribbon_traded_cross_dir = None
 
     pnl_sign = "+" if total_pnl >= 0 else ""
     op_mode = "paper" if arc_is_paper else "live"
@@ -775,9 +798,14 @@ async def simulate_trade(
     direction = body.direction
     entry_price = body.entry_price
 
+    from config import extract_env_settings
+
     config_mgr = getattr(request.app.state, "config", None)
     cfg = config_mgr.get_all_cached() if (config_mgr is not None and hasattr(config_mgr, "get_all_cached")) else {}
-    strategy_mode = MAStrategy.normalize_mode(body.strategy_mode or cfg.get("strategy_mode") or "balanced")
+    paper_cfg = extract_env_settings(cfg, "paper")
+    strategy_mode = MAStrategy.normalize_mode(
+        body.strategy_mode or paper_cfg.get("strategy_mode") or cfg.get("strategy_mode") or "balanced"
+    )
 
     # Prevent duplicate open paper position on the same symbol within the same strategy_mode
     dup_q = db.query(Trade).filter(
@@ -797,7 +825,13 @@ async def simulate_trade(
             detail=f"{symbol} 在该策略({strategy_mode})下已有一笔持仓中的模拟订单 (#{existing_open.id})，请先平仓后再开新仓",
         )
 
-    sym_cfg = db.query(SymbolConfig).filter(SymbolConfig.symbol == symbol).first()
+    # A3-B1: Prefer /demo paper SymbolConfig (is_paper=True), falling back to live SymbolConfig if absent
+    sym_cfg = (
+        db.query(SymbolConfig)
+        .filter(SymbolConfig.symbol == symbol)
+        .order_by(SymbolConfig.is_paper.desc())
+        .first()
+    )
     rr = sym_cfg.rr_ratio if sym_cfg else 1.5
     risk_pct = sym_cfg.risk_per_trade if sym_cfg else 0.01
     leverage = sym_cfg.leverage if sym_cfg else 5
@@ -841,6 +875,7 @@ async def simulate_trade(
         raise HTTPException(status_code=400, detail="计算得到的开仓数量无效")
 
     now = datetime.now(timezone.utc)
+    entry_fee = round(entry_price * qty * DEFAULT_FEE_RATE, 6)
     trade = Trade(
         symbol=symbol,
         direction=direction,
@@ -853,12 +888,13 @@ async def simulate_trade(
         open_time=now,
         timeframe=timeframe,
         confirm_count=confirm_count,
+        best_price=entry_price,
         initial_risk=price_risk,
         trailing_activate_r=trailing_activate_r,
         breakeven_buffer=breakeven_buffer,
         trailing_ma=trailing_ma,
         strategy_mode=strategy_mode,
-        fee=0.0,
+        fee=entry_fee,
     )
     db.add(trade)
     db.commit()
@@ -885,11 +921,13 @@ async def simulate_trade(
             "sl_order_id": None,
             "trailing_active": False,
             "trailing_activated_at": None,
+            "best_price": trade.entry_price,
             "risk_r": price_risk,
             "trailing_activate_r": trailing_activate_r,
             "breakeven_buffer": breakeven_buffer,
             "trailing_ma": trailing_ma,
             "strategy_mode": strategy_mode,
+            "entry_fee": entry_fee,
         }
 
     dir_label = "做多" if direction == "long" else "做空"
@@ -914,9 +952,11 @@ async def simulate_trade(
     if ws_manager is not None:
         await ws_manager.broadcast({
             "type": "trade_opened",
+            "is_paper": True,
+            "mode": "paper",
             "trade": TradeResponse.model_validate(trade).model_dump(mode="json"),
         })
-        await ws_manager.broadcast({"type": "operation_log"})
+        await ws_manager.broadcast({"type": "operation_log", "is_paper": True, "mode": "paper"})
 
     return TradeResponse.model_validate(trade)
 
@@ -1015,6 +1055,7 @@ async def manual_close_trade(
                         status_code=503,
                         detail=f"无法获取 {trade.symbol} 当前实时市价，请稍后重试或手动传入 exit_price",
                     )
+            close_fee = round(close_fee + float(exit_price) * float(trade.quantity) * DEFAULT_FEE_RATE, 6)
 
         # Re-check open status inside lock before writing final P&L
         db.refresh(trade)
@@ -1038,6 +1079,7 @@ async def manual_close_trade(
         trade.status = "closed"
         db.commit()
         db.refresh(trade)
+    release_trade_close_lock(trade_id)
 
     pnl_sign = "+" if trade.pnl >= 0 else ""
     record_operation_log(
@@ -1068,19 +1110,24 @@ async def manual_close_trade(
                 trade.symbol, trade.timeframe, close_dt=trade.close_time, direction=trade.direction
             )
 
+    env_mode = "paper" if trade.is_paper else "live"
     ws_manager = _get_ws_manager(request)
     if ws_manager is not None:
         await ws_manager.broadcast({
             "type": "trade_closed",
+            "is_paper": trade.is_paper,
+            "mode": env_mode,
             "trade": TradeResponse.model_validate(trade).model_dump(mode="json"),
         })
-        await ws_manager.broadcast({"type": "operation_log"})
+        await ws_manager.broadcast({"type": "operation_log", "is_paper": trade.is_paper, "mode": env_mode})
 
     try:
+        from config import extract_env_settings
+        env_cfg = extract_env_settings(cfg, env_mode)
         notifier = TelegramNotifier(
-            token=cfg.get("telegram_token"),
-            chat_id=cfg.get("telegram_chat_id"),
-            proxy=cfg.get("http_proxy") or None,
+            token=env_cfg.get("telegram_token"),
+            chat_id=env_cfg.get("telegram_chat_id"),
+            proxy=env_cfg.get("http_proxy") or cfg.get("http_proxy") or None,
         )
         mode_tag = "PAPER" if trade.is_paper else "LIVE"
         emoji = "✅" if trade.pnl >= 0 else "❌"
@@ -1126,38 +1173,40 @@ def delete_trade(trade_id: int, request: Request, db: Session = Depends(get_db))
 
 @router.delete("/trades")
 @router.post("/trades/clear")
-def clear_trades(
+async def clear_trades(
     request: Request,
     is_paper: Optional[bool] = Query(None),
     db: Session = Depends(get_db),
 ):
     """Delete active unarchived trade records (scoped to is_paper when given; preserves saved archives)."""
-    if is_paper is not True:
-        open_live = db.query(Trade).filter(
-            Trade.status == "open",
-            Trade.is_paper == False,  # noqa: E712
-            Trade.archive_id.is_(None),
-        ).count()
-        if open_live > 0:
-            raise HTTPException(
-                status_code=400,
-                detail=f"当前仍有 {open_live} 笔持仓中的实盘订单，禁止清空全部记录，请先平仓！",
-            )
+    bot_lock = _get_bot_lock(request)
+    async with bot_lock:
+        if is_paper is not True:
+            open_live = db.query(Trade).filter(
+                Trade.status == "open",
+                Trade.is_paper == False,  # noqa: E712
+                Trade.archive_id.is_(None),
+            ).count()
+            if open_live > 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"当前仍有 {open_live} 笔持仓中的实盘订单，禁止清空全部记录，请先平仓！",
+                )
 
-    del_q = db.query(Trade).filter(Trade.archive_id.is_(None))
-    if is_paper is not None:
-        del_q = del_q.filter(Trade.is_paper == bool(is_paper))
-    deleted_count = del_q.delete()
-    db.commit()
+        del_q = db.query(Trade).filter(Trade.archive_id.is_(None))
+        if is_paper is not None:
+            del_q = del_q.filter(Trade.is_paper == bool(is_paper))
+        deleted_count = del_q.delete()
+        db.commit()
 
-    bots = _get_bots(request)
-    for bot in bots.values():
-        if bot is None or not hasattr(bot, "positions"):
-            continue
-        if is_paper is None or getattr(bot, "is_paper", True) == bool(is_paper):
-            bot.positions.clear()
+        bots = _get_bots(request)
+        for bot in bots.values():
+            if bot is None or not hasattr(bot, "positions"):
+                continue
+            if is_paper is None or getattr(bot, "is_paper", True) == bool(is_paper):
+                bot.positions.clear()
 
-    return {"status": "cleared", "deleted": deleted_count}
+        return {"status": "cleared", "deleted": deleted_count}
 
 
 # ---------------------------------------------------------------------------
@@ -1244,10 +1293,10 @@ async def get_klines(
         if n < period:
             return result
         window_sum = sum(closes[:period])
-        result[period - 1] = round(window_sum / period, 4)
+        result[period - 1] = round(window_sum / period, 6)
         for i in range(period, n):
             window_sum += closes[i] - closes[i - period]
-            result[i] = round(window_sum / period, 4)
+            result[i] = round(window_sum / period, 6)
         return result
 
     ma7 = _ma(7)
@@ -1355,10 +1404,10 @@ async def get_klines_range(
         if n < period:
             return res
         w_sum = sum(closes[:period])
-        res[period - 1] = round(w_sum / period, 2)
+        res[period - 1] = round(w_sum / period, 6)
         for idx in range(period, n):
             w_sum += closes[idx] - closes[idx - period]
-            res[idx] = round(w_sum / period, 2)
+            res[idx] = round(w_sum / period, 6)
         return res
 
     ma7 = _ma(7)
@@ -1501,3 +1550,16 @@ def clear_system_logs(
     deleted = q.delete()
     db.commit()
     return {"status": "cleared", "deleted": deleted}
+
+
+@router.get("/market-anomalies")
+def get_market_anomalies(request: Request):
+    """Return real-time all-market volatility top movers and recent anomaly alerts (A3-B7)."""
+    mon = getattr(request.app.state, "anomaly_monitor", None)
+    if mon is None:
+        return {"ws_connected": False, "top_movers": [], "recent_alerts": []}
+    return {
+        "ws_connected": bool(getattr(mon, "ws_connected", False)),
+        "top_movers": list(getattr(mon, "top_movers", []) or []),
+        "recent_alerts": list(getattr(mon, "recent_alerts", []) or []),
+    }

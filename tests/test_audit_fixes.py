@@ -552,6 +552,7 @@ class TestBacktesterParityAndCache(unittest.TestCase):
             end_date="2025-01-02T03:00:00Z",
             confirm_candles=2,
             rr_ratio=1.5,
+            strategy_mode="classic",
             initial_capital=10_000.0,
             risk_per_trade=0.01,
             leverage=5,
@@ -572,6 +573,7 @@ class TestBacktesterParityAndCache(unittest.TestCase):
             end_date="2025-01-02T03:00:00Z",
             confirm_candles=2,
             rr_ratio=1.5,
+            strategy_mode="classic",
             initial_capital=10_000.0,
             risk_per_trade=0.01,
             leverage=5,
@@ -598,6 +600,7 @@ class TestBacktesterParityAndCache(unittest.TestCase):
             end_date="2025-01-02T03:00:00Z",
             confirm_candles=2,
             rr_ratio=1.5,
+            strategy_mode="classic",
             initial_capital=10_000.0,
             risk_per_trade=0.01,
             leverage=5,
@@ -616,24 +619,24 @@ class TestBacktesterParityAndCache(unittest.TestCase):
         ltf = self._build_uptrend_df(80, t0, 60_000, base=100.0, slope=0.04)
         htf = self._build_uptrend_df(70, t0 - 60 * 900_000, 900_000, base=90.0, slope=0.1)
 
-        s_live = MAStrategy()
-        sig_live = s_live.get_signal(ltf, htf, confirm_candles=2)
+        s_live = MAStrategy(strategy_mode="classic")
+        sig_live = s_live.get_signal(ltf, htf, confirm_candles=2, strategy_mode="classic")
 
-        df_ma = MAStrategy().calculate_ma(ltf)
-        htf_ma = MAStrategy().calculate_ma(htf)
+        df_ma = MAStrategy(strategy_mode="classic").calculate_ma(ltf)
+        htf_ma = MAStrategy(strategy_mode="classic").calculate_ma(htf)
         htf_dir = MAStrategy.check_htf_scalars(
             float(htf_ma.iloc[-1]["close"]),
             float(htf_ma.iloc[-1]["ma7"]),
             float(htf_ma.iloc[-1]["ma25"]),
             float(htf_ma.iloc[-1]["ma60"]),
         )
-        s_bt = MAStrategy()
+        s_bt = MAStrategy(strategy_mode="classic")
         last = df_ma.iloc[-1]
         sig_bt = s_bt.evaluate_bar(
             float(last["open"]), float(last["high"]), float(last["low"]), float(last["close"]),
             (float(df_ma.iloc[-3]["ma7"]), float(df_ma.iloc[-2]["ma7"]), float(last["ma7"])),
             (float(df_ma.iloc[-3]["ma25"]), float(df_ma.iloc[-2]["ma25"]), float(last["ma25"])),
-            float(last["ma60"]), float(last["atr14"]), htf_dir, confirm_candles=2,
+            float(last["ma60"]), float(last["atr14"]), htf_dir, confirm_candles=2, strategy_mode="classic",
         )
         self.assertEqual(sig_live, sig_bt)
 
@@ -650,7 +653,7 @@ class TestBacktesterParityAndCache(unittest.TestCase):
         self.assertTrue(MAStrategy.check_false_breakout_scalars(o=101.0, h=101.2, l=97.0, c=100.0, direction="short"))
 
         # 3. Entry-bar-only wick check does NOT reset confirm_count mid-sequence
-        st = MAStrategy()
+        st = MAStrategy(strategy_mode="classic")
         ma7_seq = (100.0, 100.5, 101.0)
         ma25_seq = (99.0, 99.3, 99.6)
         # Bar 1: clean long -> 1/3
@@ -742,6 +745,7 @@ class TestBacktesterParityAndCache(unittest.TestCase):
             end_date="2025-01-02T00:50:00Z",
             confirm_candles=2,
             rr_ratio=0.0,
+            strategy_mode="classic",
             initial_capital=10_000.0,
             risk_per_trade=0.01,
             leverage=5,
@@ -1207,8 +1211,8 @@ class TestThirdAuditFixes(unittest.TestCase):
         self.assertTrue(chop_sig["pending"])
 
         st.reset()
-        # 2. With aligned HTF ('long') and MA25 > MA60, ribbon confirms in min(confirm_candles, 2) = 2 bars
-        res_p = st.evaluate_bar(
+        # 2. With aligned HTF ('long') and MA25 > MA60, ribbon respects confirm_candles (e.g. 3 bars -> 1/3, 2/3, 3/3)
+        res_p1 = st.evaluate_bar(
             o=60020.0, h=60090.0, l=59980.0, c=60060.0,
             ma7_seq=(59990.0, 60005.0, 60025.0),
             ma25_seq=(59950.0, 59955.0, 59960.0),
@@ -1218,8 +1222,23 @@ class TestThirdAuditFixes(unittest.TestCase):
             confirm_candles=3,
             strategy_mode="ribbon",
         )
-        self.assertTrue(res_p["pending"])
-        self.assertEqual(res_p["confirm"], 1)
+        self.assertTrue(res_p1["pending"])
+        self.assertEqual(res_p1["confirm"], 1)
+        self.assertEqual(res_p1["max_confirm"], 3)
+
+        res_p2 = st.evaluate_bar(
+            o=60040.0, h=60110.0, l=59995.0, c=60085.0,
+            ma7_seq=(59995.0, 60012.0, 60038.0),
+            ma25_seq=(59951.0, 59956.0, 59964.0),
+            ma60=59900.0,
+            atr14=75.0,
+            htf_dir="long",
+            confirm_candles=3,
+            strategy_mode="ribbon",
+        )
+        self.assertTrue(res_p2["pending"])
+        self.assertEqual(res_p2["confirm"], 2)
+        self.assertEqual(res_p2["max_confirm"], 3)
 
         sig = st.evaluate_bar(
             o=60060.0, h=60130.0, l=60010.0, c=60110.0,
@@ -1234,6 +1253,8 @@ class TestThirdAuditFixes(unittest.TestCase):
         self.assertIsNotNone(sig)
         self.assertFalse(sig.get("pending", False))
         self.assertEqual(sig["direction"], "long")
+        self.assertEqual(sig["confirm"], 3)
+        self.assertEqual(sig["max_confirm"], 3)
 
         # 3. Once marked traded in this cross cycle, same-side bars stay pending until MA7 crosses below MA25
         st.mark_ribbon_traded("long")
@@ -1526,6 +1547,282 @@ class TestThirdAuditFixes(unittest.TestCase):
             self.assertEqual([x["symbol"] for x in triggered3], ["EVAAUSDT"])
             self.assertGreaterEqual(triggered3[0]["amp_pct"], 30.0)
             self.assertEqual(mock_send.await_count, 2)
+
+
+class TestZFourthAuditFixes(unittest.TestCase):
+    """Comprehensive verification for 2026-12-01 audit fixes (A3-T1~T4, A3-B1~B7, A3-P1~D1)."""
+
+    def test_a3_t1_equity_vs_free_margin_prevents_false_daily_breaker(self):
+        # Simulate $10,000 total account equity where open positions occupy $8,800 margin (free=$1,200)
+        feed = DataFeed.__new__(DataFeed)
+        feed._authenticated = True
+        mock_ex = MagicMock()
+        mock_ex.fetch_balance.return_value = {
+            "USDT": {"free": 1200.0, "used": 8800.0, "total": 10000.0},
+            "info": {"assets": [{"asset": "USDT", "availableBalance": "1200.0", "marginBalance": "10000.0"}]},
+        }
+        feed._exchange = mock_ex
+        funds = feed.get_account_funds()
+        self.assertAlmostEqual(funds["equity"], 10000.0)
+        self.assertAlmostEqual(funds["free"], 1200.0)
+        self.assertAlmostEqual(feed.get_account_balance(), 10000.0)
+
+        # Position sizing uses $10,000 for risk_pct, but clamps max notional inside $1,200 * leverage * 0.95
+        qty = MAStrategy.calc_position_size(
+            capital=10000.0, risk_pct=0.015, entry_price=50000.0, sl_distance=100.0, leverage=5, free_margin=1200.0
+        )
+        self.assertLessEqual(qty * 50000.0, 1200.0 * 5 * 0.95 + 1.0)
+        self.assertEqual(MAStrategy.calc_position_size(10000.0, 0.01, 50000.0, 250.0, leverage=5, free_margin=0.0), 0.0)
+
+    def test_a3_t2_set_leverage_enforced_and_fill_price_sl_recalibrated(self):
+        # 1. set_leverage failure MUST block live entry before market order is sent
+        ex_fail = MagicMock()
+        ex_fail.set_leverage.side_effect = RuntimeError("-4028 Leverage not valid")
+        exec_fail = Executor(exchange=ex_fail, config={}, is_paper=False)
+        with self.assertRaises(RuntimeError):
+            exec_fail.open_trade("BTCUSDT", "long", 60000.0, 59500.0, 60800.0, 0.1, leverage=20, is_paper=False)
+        ex_fail.create_market_buy_order.assert_not_called()
+
+        # 2. Favorable wick fill below preset tight SL recalibrates SL safely instead of triggering -2021 emergency close
+        ex_ok = MagicMock()
+        ex_ok.markets = {"BTCUSDT": {}}
+        ex_ok.amount_to_precision.side_effect = lambda sym, qty: f"{qty:.3f}"
+        ex_ok.price_to_precision.side_effect = lambda sym, price: f"{price:.2f}"
+        # Preset entry=50000, tight SL=49775 (0.45%), but market buy fills on favorable dip at 49760 (< 49775!)
+        ex_ok.create_market_buy_order.return_value = {"id": "ord_dip", "average": 49760.0, "filled": 0.1}
+        placed_sl_prices = []
+        ex_ok.create_order.side_effect = lambda sym, otype, side, qty, price, params: (
+            placed_sl_prices.append(float(params["stopPrice"])),
+            {"id": "sl_recal"},
+        )[1]
+
+        exec_ok = Executor(exchange=ex_ok, config={}, is_paper=False)
+        res = exec_ok.open_trade("BTCUSDT", "long", 50000.0, 49775.0, 50450.0, 0.1, leverage=5, is_paper=False)
+        self.assertEqual(res["sl_order_id"], "sl_recal")
+        self.assertLess(placed_sl_prices[0], 49760.0 * 0.997)
+        ex_ok.create_market_sell_order.assert_not_called()
+        # Cached leverage avoids duplicate HTTP call on second trade
+        exec_ok.open_trade("BTCUSDT", "long", 50000.0, 49500.0, 50750.0, 0.1, leverage=5, is_paper=False)
+        self.assertEqual(ex_ok.set_leverage.call_count, 1)
+
+    def test_a3_t3_best_price_persisted_across_bot_restart(self):
+        now_utc = datetime.now(timezone.utc) - timedelta(minutes=30)
+        db = db_mod.SessionLocal()
+        try:
+            tr = db_mod.Trade(
+                symbol="ETHUSDT",
+                direction="long",
+                entry_price=3000.0,
+                stop_loss=2970.0,
+                take_profit=3045.0,
+                quantity=1.0,
+                status="open",
+                is_paper=True,
+                open_time=now_utc,
+                timeframe="1m",
+                confirm_count=2,
+                best_price=3000.0,
+                initial_risk=30.0,
+                strategy_mode="balanced",
+            )
+            db.add(tr)
+            db.commit()
+            tid = tr.id
+        finally:
+            db.close()
+
+        feed = MagicMock()
+        feed.get_ticker.return_value = 3066.0  # +2.2R peak!
+        feed.get_ohlcv.return_value = pd.DataFrame()
+
+        bot1 = TradingBot(
+            db_session_factory=db_mod.SessionLocal,
+            data_feed=feed,
+            executor=MagicMock(is_paper=True),
+            notifier=MagicMock(),
+            ws_streamer=MagicMock(),
+            is_paper=True,
+            fixed_strategy_mode="balanced",
+        )
+        bot1.positions["ETHUSDT"] = {
+            "id": tid,
+            "symbol": "ETHUSDT",
+            "direction": "long",
+            "entry_price": 3000.0,
+            "stop_loss": 2970.0,
+            "take_profit": 3045.0,
+            "quantity": 1.0,
+            "status": "open",
+            "is_paper": True,
+            "open_time": now_utc,
+            "timeframe": "1m",
+            "htf_timeframe": "15m",
+            "trailing_active": False,
+            "trailing_activated_at": None,
+            "best_price": 3000.0,
+            "risk_r": 30.0,
+            "strategy_mode": "balanced",
+        }
+        asyncio.run(bot1._check_exits())
+
+        db = db_mod.SessionLocal()
+        try:
+            saved = db.query(db_mod.Trade).filter_by(id=tid).first()
+            self.assertAlmostEqual(saved.best_price, 3066.0)
+        finally:
+            db.close()
+
+        # Simulate bot restart when live price pulled back to 3032.0: restored bot MUST remember 3066.0 best_price!
+        feed2 = MagicMock()
+        feed2.get_ticker.return_value = 3032.0
+        feed2.get_ohlcv.return_value = pd.DataFrame()
+        bot2 = TradingBot(
+            db_session_factory=db_mod.SessionLocal,
+            data_feed=feed2,
+            executor=MagicMock(is_paper=True),
+            notifier=MagicMock(),
+            ws_streamer=MagicMock(_running=True),
+            is_paper=True,
+            fixed_strategy_mode="balanced",
+        )
+        with patch.object(bot2, "_load_symbol_configs", return_value=[]):
+            asyncio.run(bot2.start())
+            self.assertAlmostEqual(bot2.positions["ETHUSDT"]["best_price"], 3066.0)
+            asyncio.run(bot2.stop())
+
+        db = db_mod.SessionLocal()
+        try:
+            db.query(db_mod.Trade).filter_by(id=tid).delete()
+            db.commit()
+        finally:
+            db.close()
+
+    def test_a3_t4_fast_momentum_respects_macro_ma200_and_ma99(self):
+        # Bullish 1m burst above HTF MA60 (60000), BUT below macro HTF MA200 (62000) -> MUST be rejected!
+        blocked_long = MAStrategy.check_fast_momentum_scalars(
+            o=60100.0,
+            c=60500.0,
+            ma7_seq=(60050.0, 60180.0, 60350.0),
+            ma25_seq=(59980.0, 60020.0, 60120.0),
+            ma60=59950.0,
+            atr14=80.0,
+            htf_ma60=60000.0,
+            recent_opens=(60020.0, 60100.0, 60200.0, 60100.0),
+            recent_closes=(60150.0, 60250.0, 60380.0, 60500.0),
+            close_prev5=60050.0,
+            vol_recent5_avg=300.0,
+            vol_ma20=100.0,
+            strategy_mode="balanced",
+            htf_ma200=62000.0,
+        )
+        self.assertIsNone(blocked_long)
+
+        # Breakout mode checks htf_ma99 when provided
+        blocked_breakout = MAStrategy.check_fast_momentum_scalars(
+            o=60100.0,
+            c=60500.0,
+            ma7_seq=(60050.0, 60180.0, 60350.0),
+            ma25_seq=(59980.0, 60020.0, 60120.0),
+            ma60=59950.0,
+            atr14=80.0,
+            htf_ma60=60000.0,
+            recent_opens=(60020.0, 60100.0, 60200.0, 60100.0),
+            recent_closes=(60150.0, 60250.0, 60380.0, 60500.0),
+            close_prev5=60050.0,
+            vol_recent5_avg=300.0,
+            vol_ma20=100.0,
+            strategy_mode="breakout",
+            htf_ma200=58000.0,
+            htf_ma99=61200.0,
+        )
+        self.assertIsNone(blocked_breakout)
+
+    def test_a3_b1_b2_b4_b7_and_sri_isolation(self):
+        from market_anomaly import MarketAnomalyMonitor
+
+        # 1. Pump-and-retrace (+31% spike then retrace to -0.7%) must be labeled upward spike, NOT crash!
+        cfg_mgr = main_mod.ConfigManager(ttl_seconds=0.1)
+        cfg_mgr.set("anomaly_alert_enabled", "1")
+        cfg_mgr.set("anomaly_amp_threshold_pct", "20")
+        cfg_mgr.set("anomaly_min_quote_vol_usdt", "10000000")
+        mon = MarketAnomalyMonitor(cfg_mgr)
+        t0 = 1_700_500_000.0
+        with patch("market_anomaly.TelegramNotifier.send", new_callable=unittest.mock.AsyncMock, return_value=True):
+            mon._ingest_mini_tickers([{"s": "SPIKEUSDT", "c": "10.0", "q": "50000000"}], now_ts=t0)
+            asyncio.run(mon.scan_once(now_ts=t0))
+            mon._ingest_mini_tickers([{"s": "SPIKEUSDT", "c": "13.2", "q": "52000000"}], now_ts=t0 + 1.5)
+            mon._ingest_mini_tickers([{"s": "SPIKEUSDT", "c": "9.93", "q": "55000000"}], now_ts=t0 + 4.0)
+            trig = asyncio.run(mon.scan_once(now_ts=t0 + 5.0))
+            self.assertEqual(len(trig), 1)
+            self.assertEqual(trig[0]["direction"], "up")
+            self.assertIn("急涨", trig[0]["trend_label"])
+
+        # 2. Verify /demo paper SymbolConfig & paper:cooldown_bars take precedence in backtest & simulate,
+        #    paper trades record fees, live cooldown survives archive, and index.html includes SRI hashes
+        index_html = (ROOT_DIR / "frontend" / "index.html").read_text(encoding="utf-8")
+        self.assertGreaterEqual(index_html.count('integrity="sha384-'), 7)
+
+        auth_mod._login_fails.clear()
+        with TestClient(main_mod.app) as client:
+            r_login = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"})
+            if r_login.status_code != 200:
+                r_init = client.post("/api/auth/login", json={"username": "admin", "password": "InitPass123"})
+                tok = r_init.json()["token"]
+                client.post(
+                    "/api/auth/change-password",
+                    headers={"Authorization": f"Bearer {tok}"},
+                    json={"old_password": "InitPass123", "new_password": "StrongPass99"},
+                )
+                r_login = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"})
+            headers = {"Authorization": f"Bearer {r_login.json()['token']}"}
+
+            # Configure different leverage/risk/cooldown between live and paper for BTCUSDT
+            syms_live = client.get("/api/symbols?is_paper=false", headers=headers).json()
+            syms_paper = client.get("/api/symbols?is_paper=true", headers=headers).json()
+            btc_live = next(s for s in syms_live if s["symbol"] == "BTCUSDT")
+            btc_paper = next(s for s in syms_paper if s["symbol"] == "BTCUSDT")
+            client.put(f"/api/symbols/{btc_live['id']}", json={"leverage": 3, "risk_per_trade": 0.005}, headers=headers)
+            client.put(f"/api/symbols/{btc_paper['id']}", json={"leverage": 10, "risk_per_trade": 0.02}, headers=headers)
+            client.put("/api/settings?env=live", json={"cooldown_bars": "10"}, headers=headers)
+            client.put("/api/settings?env=paper", json={"cooldown_bars": "42"}, headers=headers)
+
+            async def _noop_bt(*_a, **_kw):
+                return None
+
+            with patch("routers.backtest._run_backtest_task", side_effect=_noop_bt):
+                r_bt = client.post(
+                    "/api/backtest",
+                    headers=headers,
+                    json={"symbol": "BTCUSDT", "timeframe": "1m", "htf_timeframe": "15m", "start_date": "2026-11-01", "end_date": "2026-11-02"},
+                )
+            self.assertEqual(r_bt.status_code, 202)
+            import json as _json
+            bt_params = _json.loads(r_bt.json()["params"])
+            self.assertEqual(bt_params["leverage"], 10)
+            self.assertAlmostEqual(bt_params["risk_per_trade"], 0.02)
+            self.assertEqual(bt_params["cooldown_bars"], 42)
+
+            # Paper simulate + manual close deduct realistic trading fees
+            client.post("/api/trades/clear?is_paper=true", headers=headers)
+            sim_tr = client.post(
+                "/api/simulate",
+                headers=headers,
+                json={"symbol": "BTCUSDT", "direction": "long", "entry_price": 60000.0, "strategy_mode": "balanced"},
+            ).json()
+            self.assertGreater(sim_tr["fee"], 0.0)
+            closed_tr = client.post(
+                f"/api/trades/{sim_tr['id']}/close",
+                headers=headers,
+                json={"exit_price": 60600.0},
+            ).json()
+            self.assertGreater(closed_tr["fee"], sim_tr["fee"])
+
+            # Market anomalies endpoint accessible
+            r_anom = client.get("/api/market-anomalies", headers=headers)
+            self.assertEqual(r_anom.status_code, 200)
+            self.assertIn("top_movers", r_anom.json())
+
+            client.post("/api/trades/clear", headers=headers)
 
 
 def tearDownModule():

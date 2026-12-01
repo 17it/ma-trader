@@ -178,9 +178,11 @@ class Backtester:
             df_tmp = df_ltf.copy()
             df_tmp["dt"] = pd.to_datetime(df_tmp["ts"], unit="ms")
             rule = htf_timeframe.replace("m", "min")
-            df_htf = df_tmp.set_index("dt").resample(rule).agg({
-                "ts": "first", "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
-            }).dropna().reset_index(drop=True)
+            res_df = df_tmp.set_index("dt").resample(rule).agg({
+                "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+            }).dropna()
+            res_df["ts"] = (res_df.index.astype("int64") // 10**6).astype(np.int64)
+            df_htf = res_df[["ts", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
         # Compute MAs & ATR(14) on both LTF and HTF (+ MA200 on HTF for Plan A/B macro trend gate)
         df_ltf["ma7"], df_ltf["ma25"], df_ltf["ma60"] = _compute_mas(df_ltf["close"])
@@ -447,6 +449,7 @@ class Backtester:
             htf_dir = get_closed_htf_direction(htf_idx, c)
             h_ma25 = htf_ma25_arr[htf_idx] if htf_idx >= 0 else math.nan
             h_ma60 = htf_ma60_arr[htf_idx] if htf_idx >= 0 else math.nan
+            h_ma99 = htf_ma99_arr[htf_idx] if (htf_idx >= 0 and htf_ma99_arr is not None) else math.nan
             h_ma200 = htf_ma200_arr[htf_idx] if (htf_idx >= 0 and htf_ma200_arr is not None) else math.nan
             h_atr = htf_atr14_arr[htf_idx] if htf_idx >= 0 else math.nan
             ma7_tup = (ltf_ma7[i - 2], ltf_ma7[i - 1], ma7)
@@ -469,6 +472,7 @@ class Backtester:
                     vol_ma20=ltf_vol_prior20[i],
                     strategy_mode=mode,
                     htf_ma200=h_ma200,
+                    htf_ma99=h_ma99,
                 )
 
             sig = strategy.evaluate_bar(

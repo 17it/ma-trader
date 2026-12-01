@@ -289,26 +289,67 @@ class DataFeed:
             return None
 
     # ------------------------------------------------------------------
-    # Account balance
+    # Account balance & margin funds
     # ------------------------------------------------------------------
-    def get_account_balance(self) -> Optional[float]:
+    def get_account_funds(self) -> Optional[dict]:
+        """
+        Return both total account equity (margin/wallet balance) and free available margin in USDT:
+            {"equity": float, "free": float}
+        Separating total equity from free margin prevents open positions' margin usage from
+        shrinking the daily-loss circuit breaker denominator or subsequent risk-per-trade sizing.
+        """
         if self._exchange is None:
             return None
         if not self._authenticated:
-            logger.warning("get_account_balance called without API credentials")
+            logger.warning("get_account_funds called without API credentials")
             return None
         try:
             balance = self._exchange.fetch_balance()
-            usdt = balance.get("USDT") or balance.get("free", {}).get("USDT")
-            if usdt is None:
-                assets = balance.get("info", {}).get("assets", [])
-                for asset in assets if isinstance(assets, list) else []:
-                    if asset.get("asset") == "USDT":
-                        return float(asset.get("availableBalance", 0))
-                return None
+            free_val: Optional[float] = None
+            total_val: Optional[float] = None
+
+            assets = balance.get("info", {}).get("assets", []) if isinstance(balance, dict) else []
+            if isinstance(assets, list):
+                for asset in assets:
+                    if isinstance(asset, dict) and asset.get("asset") == "USDT":
+                        if asset.get("availableBalance") is not None:
+                            free_val = float(asset["availableBalance"])
+                        mb = asset.get("marginBalance") if asset.get("marginBalance") is not None else asset.get("walletBalance")
+                        if mb is not None:
+                            total_val = float(mb)
+                        break
+
+            usdt = balance.get("USDT") if isinstance(balance, dict) else None
             if isinstance(usdt, dict):
-                return float(usdt.get("free", 0))
-            return float(usdt)
+                if free_val is None and usdt.get("free") is not None:
+                    free_val = float(usdt["free"])
+                if total_val is None and usdt.get("total") is not None:
+                    total_val = float(usdt["total"])
+            elif isinstance(usdt, (int, float)):
+                free_val = float(usdt) if free_val is None else free_val
+                total_val = float(usdt) if total_val is None else total_val
+
+            if free_val is None and isinstance(balance, dict):
+                raw_free = (balance.get("free") or {}).get("USDT")
+                if raw_free is not None:
+                    free_val = float(raw_free)
+            if total_val is None and isinstance(balance, dict):
+                raw_tot = (balance.get("total") or {}).get("USDT")
+                if raw_tot is not None:
+                    total_val = float(raw_tot)
+
+            if total_val is None and free_val is None:
+                return None
+            eff_free = max(0.0, float(free_val if free_val is not None else total_val or 0.0))
+            eff_equity = max(eff_free, float(total_val if (total_val is not None and total_val > 0) else eff_free))
+            return {"equity": eff_equity, "free": eff_free}
         except Exception as exc:
-            logger.error("get_account_balance error: %s", exc)
+            logger.error("get_account_funds error: %s", exc)
             return None
+
+    def get_account_balance(self) -> Optional[float]:
+        """Return total USDT account equity (margin/wallet balance)."""
+        funds = self.get_account_funds()
+        if funds is None:
+            return None
+        return float(funds["equity"])

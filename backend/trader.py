@@ -10,7 +10,9 @@ notifications via *notifier*.
 import asyncio
 import logging
 import math
+import queue
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
@@ -21,6 +23,8 @@ sys.modules.setdefault("backend.trader", sys.modules[__name__])
 from strategy import (
     BREAKEVEN_BUFFER,
     DEFAULT_COOLDOWN_BARS,
+    DEFAULT_FEE_RATE,
+    DEFAULT_SLIPPAGE_RATE,
     MAStrategy,
     TRAILING_ACTIVATE_R,
     TRAILING_MA_DEFAULT,
@@ -35,15 +39,97 @@ logger = logging.getLogger(__name__)
 _RECENT_SIGNAL_EVENTS: Dict[str, tuple] = {}
 # Shared per-trade asyncio locks preventing concurrent auto-close and manual-close races
 _TRADE_CLOSE_LOCKS: Dict[int, asyncio.Lock] = {}
+# Single-consumer batch queue preventing SQLite thread storms at minute bar-close boundaries
+_SYSLOG_QUEUE: "queue.SimpleQueue[tuple]" = queue.SimpleQueue()
+_SYSLOG_WORKER_LOCK = threading.Lock()
+_SYSLOG_WORKER_ACTIVE = False
 
 
 def get_trade_close_lock(trade_id: Optional[int]) -> asyncio.Lock:
     key = int(trade_id or 0)
     lock = _TRADE_CLOSE_LOCKS.get(key)
     if lock is None:
+        if len(_TRADE_CLOSE_LOCKS) > 512:
+            for old_k, old_lk in list(_TRADE_CLOSE_LOCKS.items()):
+                if not old_lk.locked():
+                    _TRADE_CLOSE_LOCKS.pop(old_k, None)
+                    if len(_TRADE_CLOSE_LOCKS) <= 256:
+                        break
         lock = asyncio.Lock()
         _TRADE_CLOSE_LOCKS[key] = lock
     return lock
+
+
+def release_trade_close_lock(trade_id: Optional[int]) -> None:
+    if not trade_id:
+        return
+    key = int(trade_id)
+    lk = _TRADE_CLOSE_LOCKS.get(key)
+    if lk is not None and not lk.locked():
+        _TRADE_CLOSE_LOCKS.pop(key, None)
+
+
+def _drain_syslog_queue() -> None:
+    global _SYSLOG_WORKER_ACTIVE
+    from database import SystemLog
+    from sqlalchemy import text
+
+    try:
+        while True:
+            batch = []
+            try:
+                batch.append(_SYSLOG_QUEUE.get_nowait())
+            except queue.Empty:
+                break
+            while len(batch) < 64:
+                try:
+                    batch.append(_SYSLOG_QUEUE.get_nowait())
+                except queue.Empty:
+                    break
+
+            by_factory: Dict[object, list] = {}
+            for item in batch:
+                by_factory.setdefault(item[0], []).append(item[1:])
+
+            for factory, rows in by_factory.items():
+                if not callable(factory):
+                    continue
+                session = factory()
+                try:
+                    last_entry = None
+                    for msg, level, sym, mode in rows:
+                        norm_lv = (level or "info").lower()
+                        if norm_lv == "danger":
+                            norm_lv = "error"
+                        if norm_lv not in {"info", "success", "warning", "error"}:
+                            norm_lv = "info"
+                        last_entry = SystemLog(
+                            level=norm_lv,
+                            mode=mode,
+                            symbol=sym.upper() if sym else None,
+                            message=str(msg),
+                            created_at=datetime.now(timezone.utc),
+                        )
+                        session.add(last_entry)
+                    session.commit()
+                    if last_entry is not None and last_entry.id and (last_entry.id // 200 != (last_entry.id - len(rows)) // 200):
+                        session.execute(
+                            text("DELETE FROM system_logs WHERE id <= :cutoff"),
+                            {"cutoff": last_entry.id - 20_000},
+                        )
+                        session.commit()
+                except Exception:
+                    session.rollback()
+                finally:
+                    session.close()
+    finally:
+        with _SYSLOG_WORKER_LOCK:
+            _SYSLOG_WORKER_ACTIVE = False
+        if not _SYSLOG_QUEUE.empty():
+            with _SYSLOG_WORKER_LOCK:
+                if not _SYSLOG_WORKER_ACTIVE:
+                    _SYSLOG_WORKER_ACTIVE = True
+                    threading.Thread(target=_drain_syslog_queue, daemon=True, name="syslog-batch-writer").start()
 
 # Maximum polling interval per timeframe (seconds); actual sleep also aligns to bar-close + 2s.
 _TF_SECONDS: Dict[str, int] = {
@@ -162,6 +248,7 @@ class TradingBot:
         )
         self.running: bool = False
         self._started_at: Optional[float] = None
+        self.last_known_equity: Optional[float] = None
         self.strategy_mode: str = self.fixed_strategy_mode or "balanced"
         self.cooldown_bars: int = DEFAULT_COOLDOWN_BARS
         self.cooldown_until_ts: Dict[str, float] = {}
@@ -312,6 +399,12 @@ class TradingBot:
                         "sl_order_id": getattr(ot, "sl_order_id", None),
                         "trailing_active": bool(getattr(ot, "trailing_active", False)),
                         "trailing_activated_at": getattr(ot, "trailing_activated_at", None),
+                        "best_price": (
+                            float(ot.best_price)
+                            if getattr(ot, "best_price", None) and float(ot.best_price) > 0
+                            else float(ot.entry_price)
+                        ),
+                        "needs_best_backfill": getattr(ot, "best_price", None) is None,
                         "risk_r": saved_risk,
                         "trailing_activate_r": (
                             float(ot.trailing_activate_r)
@@ -629,13 +722,19 @@ class TradingBot:
                     else "neutral"
                 )
                 ma_fp = (ma7, ma25, ma60, close, direction_label)
-                if _LAST_MA_BROADCAST.get(symbol) != ma_fp:
-                    _LAST_MA_BROADCAST[symbol] = ma_fp
+                ma_cache_key = (self.is_paper, timeframe, symbol)
+                if len(_LAST_MA_BROADCAST) > 256:
+                    _LAST_MA_BROADCAST.clear()
+                if _LAST_MA_BROADCAST.get(ma_cache_key) != ma_fp:
+                    _LAST_MA_BROADCAST[ma_cache_key] = ma_fp
                     if price is not None:
                         self.broadcast({"type": "ticker", "symbol": symbol, "price": price})
                     self.broadcast({
                         "type": "ma_update",
                         "symbol": symbol,
+                        "timeframe": timeframe,
+                        "is_paper": self.is_paper,
+                        "mode": "paper" if self.is_paper else "live",
                         "ma7": ma7,
                         "ma25": ma25,
                         "ma60": ma60,
@@ -665,6 +764,8 @@ class TradingBot:
                                 "type": "signal_reset",
                                 "symbol": symbol,
                                 "strategy_mode": self.strategy_mode,
+                                "is_paper": self.is_paper,
+                                "mode": "paper" if self.is_paper else "live",
                             })
                     elif signal.get("pending"):
                         self.confirm_counts[symbol] = signal["confirm"]
@@ -833,17 +934,28 @@ class TradingBot:
             return
 
         is_paper = self.is_paper
+        free_margin: Optional[float] = None
 
         if is_paper:
             from database import get_paper_equity
             balance = get_paper_equity(strategy_mode=self.fixed_strategy_mode)
         else:
-            balance = await asyncio.to_thread(self.data_feed.get_account_balance)
-            if balance is None or balance <= 0:
-                msg = f"[{symbol}] 实盘余额获取失败或为 0，已中止开仓"
+            funds = None
+            if hasattr(self.data_feed, "get_account_funds"):
+                res_f = await asyncio.to_thread(self.data_feed.get_account_funds)
+                if isinstance(res_f, dict) and "equity" in res_f:
+                    funds = res_f
+            if funds is not None:
+                balance = float(funds.get("equity") or 0.0)
+                free_margin = float(funds.get("free") if funds.get("free") is not None else balance)
+            else:
+                balance = await asyncio.to_thread(self.data_feed.get_account_balance)
+            if balance is None or balance <= 0 or (free_margin is not None and free_margin <= 0):
+                msg = f"[{symbol}] 实盘权益或可用保证金不足（equity={balance}, free={free_margin}），已中止开仓"
                 logger.error(msg)
                 self.broadcast({"type": "log", "level": "error", "message": msg})
                 return
+            self.last_known_equity = float(balance)
 
         quantity = MAStrategy.calc_position_size(
             capital=balance,
@@ -851,6 +963,7 @@ class TradingBot:
             entry_price=entry_price,
             sl_distance=sl_distance,
             leverage=leverage,
+            free_margin=free_margin,
         )
         if quantity <= 0:
             return
@@ -891,8 +1004,11 @@ class TradingBot:
                         sl_order_id = result.get("sl_order_id")
                         entry_fee = float(result.get("entry_fee") or 0.0)
 
-                        # Recompute actual 1R distance & TP from actual fill price and formatted SL
-                        actual_r = abs(entry_price - stop_loss)
+                        # Recompute actual 1R distance & TP from actual fill price and formatted SL (only when SL is on valid side)
+                        valid_side = (direction == "long" and stop_loss < entry_price) or (
+                            direction == "short" and stop_loss > entry_price
+                        )
+                        actual_r = abs(entry_price - stop_loss) if valid_side else sl_distance
                         if actual_r > 0:
                             sl_distance = actual_r
                             take_profit = (
@@ -919,6 +1035,7 @@ class TradingBot:
                     exchange_order_id=exchange_order_id,
                     sl_order_id=sl_order_id,
                     trailing_active=False,
+                    best_price=entry_price,
                     initial_risk=sl_distance,
                     trailing_activate_r=trailing_activate_r,
                     breakeven_buffer=breakeven_buffer,
@@ -947,6 +1064,7 @@ class TradingBot:
                     "sl_order_id": sl_order_id,
                     "trailing_active": False,
                     "trailing_activated_at": None,
+                    "best_price": trade.entry_price,
                     "risk_r": sl_distance,
                     "trailing_activate_r": trailing_activate_r,
                     "breakeven_buffer": breakeven_buffer,
@@ -1132,6 +1250,12 @@ class TradingBot:
                     else:
                         close_reason = "stop_loss"
 
+        # A3-P2: Clean up any residual resting reduceOnly SL orders even on the skip_exchange_order reconciliation path
+        if sl_order_id and hasattr(self.executor, "_cancel_sl_order"):
+            await asyncio.to_thread(self.executor._cancel_sl_order, symbol, sl_order_id)
+        if hasattr(self.executor, "_cancel_all_open_sl_orders"):
+            await asyncio.to_thread(self.executor._cancel_all_open_sl_orders, symbol)
+
         logger.info(
             "[LIVE] Reconciled %s: exchange position is 0; marking trade #%s closed (%s @ %s)",
             symbol, pos.get("id"), close_reason, fill_price,
@@ -1183,12 +1307,15 @@ class TradingBot:
                     else (f"{htf_timeframe} {pos_trail_ma.upper()}" if use_htf_rail else pos_trail_ma.upper())
                 )
 
-                # Track post-entry peak excursion from both live price and recent closed 1m wicks (prevents 15s missed-wick bug)
-                best_price = float(pos.get("best_price") or entry_price)
+                # Track post-entry peak excursion from live price, recent closed wicks, and persisted DB best_price (A3-T3)
+                prev_best = float(pos.get("best_price") or entry_price)
+                best_price = prev_best
                 if price is not None and price > 0:
                     best_price = max(best_price, price) if direction == "long" else min(best_price, price)
                 try:
-                    df_1m_chk = await asyncio.to_thread(self.data_feed.get_ohlcv, symbol, "1m", 5)
+                    chk_tf = timeframe if pos.get("needs_best_backfill") else "1m"
+                    chk_limit = 200 if pos.get("needs_best_backfill") else 5
+                    df_1m_chk = await asyncio.to_thread(self.data_feed.get_ohlcv, symbol, chk_tf, chk_limit)
                     if df_1m_chk is not None and len(df_1m_chk) >= 2 and "timestamp" in df_1m_chk.columns:
                         open_ts_sec = _to_utc_ts(open_time)
                         for _, r_bar in df_1m_chk.iloc[:-1].iterrows():
@@ -1197,9 +1324,11 @@ class TradingBot:
                                     best_price = max(best_price, float(r_bar["high"]))
                                 else:
                                     best_price = min(best_price, float(r_bar["low"]))
+                        pos["needs_best_backfill"] = False
                 except Exception:
                     pass
                 pos["best_price"] = best_price
+                best_moved = risk_r > 0 and abs(best_price - prev_best) >= 0.05 * risk_r
 
                 if price is not None and risk_r > 0:
                     pos_act_r = float(
@@ -1355,18 +1484,20 @@ class TradingBot:
                                     )
                                     continue
 
-                # 3. Persist updated SL & sync exchange SL order (only if SL moved meaningfully >= 0.02% or trailing toggled)
-                if sl_updated:
-                    moved_enough = (prev_sl <= 0) or (abs(stop_loss - prev_sl) / prev_sl >= 0.0002)
-                    if moved_enough and not pos.get("is_paper", True):
-                        stop_loss = await self._sync_exchange_sl(symbol, pos, stop_loss)
-                    pos["stop_loss"] = stop_loss
+                # 3. Persist updated SL / best_price & sync exchange SL order (only if SL moved meaningfully >= 0.02% or trailing toggled)
+                if sl_updated or best_moved:
+                    if sl_updated:
+                        moved_enough = (prev_sl <= 0) or (abs(stop_loss - prev_sl) / prev_sl >= 0.0002)
+                        if moved_enough and not pos.get("is_paper", True):
+                            stop_loss = await self._sync_exchange_sl(symbol, pos, stop_loss)
+                        pos["stop_loss"] = stop_loss
                     self._persist_trailing_update(
                         pos["id"],
                         stop_loss,
                         trailing_active,
                         pos.get("sl_order_id"),
                         pos.get("trailing_activated_at"),
+                        best_price=best_price,
                     )
 
             except Exception as exc:
@@ -1379,8 +1510,9 @@ class TradingBot:
         trailing_active: bool,
         sl_order_id: Optional[str] = None,
         trailing_activated_at: Optional[datetime] = None,
+        best_price: Optional[float] = None,
     ):
-        """Persist updated trailing stop_loss / trailing_active / sl_order_id to SQLite."""
+        """Persist updated trailing stop_loss / trailing_active / sl_order_id / best_price to SQLite."""
         try:
             from database import Trade
             session = self.db_session_factory()
@@ -1393,6 +1525,8 @@ class TradingBot:
                     updates["sl_order_id"] = sl_order_id
                 if trailing_activated_at is not None:
                     updates["trailing_activated_at"] = trailing_activated_at
+                if best_price is not None and best_price > 0:
+                    updates["best_price"] = best_price
                 session.query(Trade).filter_by(id=trade_id, status="open").update(updates)
                 session.commit()
             finally:
@@ -1432,7 +1566,16 @@ class TradingBot:
                 finally:
                     pre_s.close()
 
-                if not is_paper and not skip_exchange_order and self.executor is not None:
+                if is_paper and not skip_exchange_order:
+                    pos_dir_tmp = pos.get("direction") if isinstance(pos, dict) else getattr(pos, "direction", "long")
+                    pos_qty_tmp = float(pos.get("quantity") if isinstance(pos, dict) else getattr(pos, "quantity", 0.0) or 0.0)
+                    exit_price = (
+                        round(float(exit_price) * (1.0 - DEFAULT_SLIPPAGE_RATE), 6)
+                        if pos_dir_tmp == "long"
+                        else round(float(exit_price) * (1.0 + DEFAULT_SLIPPAGE_RATE), 6)
+                    )
+                    total_fee += round(exit_price * pos_qty_tmp * DEFAULT_FEE_RATE, 6)
+                elif not is_paper and not skip_exchange_order and self.executor is not None:
                     close_res = await asyncio.to_thread(
                         self.executor.close_trade, pos, exit_price, reason
                     )
@@ -1549,6 +1692,7 @@ class TradingBot:
                         await self.notifier.notify_error(f"[{symbol}] 实盘平仓失败 ({reason}): {exc}")
                     except Exception:
                         pass
+        release_trade_close_lock(trade_id)
 
     # ------------------------------------------------------------------
     # WebSocket broadcasting & Status
@@ -1614,20 +1758,26 @@ class TradingBot:
                 log_msg = f"[平仓通知] {log_symbol} ({t.get('close_reason') or '平仓'}) 盈亏:{pnl_str}"
 
             if log_msg:
-                def _write_log():
+                log_mode = message.get("mode") or ("paper" if self.is_paper else "live")
+                try:
+                    asyncio.get_running_loop()
+                    global _SYSLOG_WORKER_ACTIVE
+                    _SYSLOG_QUEUE.put((self.db_session_factory, log_msg, log_level, log_symbol, log_mode))
+                    with _SYSLOG_WORKER_LOCK:
+                        if not _SYSLOG_WORKER_ACTIVE:
+                            _SYSLOG_WORKER_ACTIVE = True
+                            threading.Thread(
+                                target=_drain_syslog_queue,
+                                daemon=True,
+                                name="syslog-batch-writer",
+                            ).start()
+                except RuntimeError:
                     session = self.db_session_factory() if callable(self.db_session_factory) else None
                     try:
-                        log_mode = message.get("mode") or ("paper" if self.is_paper else "live")
                         record_system_log(log_msg, level=log_level, symbol=log_symbol, mode=log_mode, db=session)
                     finally:
                         if session is not None:
                             session.close()
-
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.run_in_executor(None, _write_log)
-                except RuntimeError:
-                    _write_log()
         except Exception as exc:
             logger.debug("Failed to persist system log event: %s", exc)
 

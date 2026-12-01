@@ -17,14 +17,14 @@
   </script>
 
   <!-- Bootstrap 5 (Grid & JS behavior) -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous" />
   <!-- Element Plus (Element UI) Design System & Dark Theme -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/element-plus@2.7.6/dist/index.css" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/element-plus@2.7.6/theme-chalk/dark/css-vars.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/element-plus@2.7.6/dist/index.css" integrity="sha384-2kAF6We+DNUm9VEtqkOvZFNaW8FxF3xbM2dLhHbJ9vp/+9qaxEq2az/3bc/9pBmK" crossorigin="anonymous" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/element-plus@2.7.6/theme-chalk/dark/css-vars.css" integrity="sha384-bjv6ark+Bulscj20uWBU4KZ/+OC6YIR4B0k5s7JEWztuGLocovmkpIMVqa7Fp1n1" crossorigin="anonymous" />
   <!-- FontAwesome 6 -->
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha384-PPIZEGYM1v8zp5Py7UjFb79S58UeqCL9pYVnVPURKEqvioPROaVAJKKLzvH2rDnI" crossorigin="anonymous" />
   <!-- Custom Element-UI themed styles -->
-  <link rel="stylesheet" href="css/style.css?v=20261127_4" />
+  <link rel="stylesheet" href="css/style.css?v=20261201_1" />
 </head>
 <body>
 
@@ -338,7 +338,7 @@
                       <div class="form-text text-secondary" style="font-size:11px">当日超限暂停开新单</div>
                     </div>
                   </div>
-                  <div class="mb-3 p-2 rounded border border-secondary-subtle bg-body-tertiary">
+                  <div class="mb-3 p-2 rounded border border-secondary-subtle bg-body-tertiary" id="anomalySettingsGroup">
                     <div class="d-flex justify-content-between align-items-center mb-2">
                       <label class="form-label small fw-semibold mb-0" for="anomalyAlertEnabled">
                         <i class="fa-solid fa-bolt text-warning me-1"></i>全市场振幅异动推送 (TG)
@@ -981,7 +981,7 @@
             <div class="col-6 col-lg-3">
               <div class="bt-metric-card h-100">
                 <div class="bt-metric-label">大周期趋势门禁</div>
-                <div class="bt-metric-value text-blue" style="font-size:16px;">排列 + 斜率 + MA200</div>
+                <div class="bt-metric-value text-blue" style="font-size:16px;">排列 + 斜率 + MA99/200</div>
                 <div class="small text-secondary mt-1">震荡纠缠期空仓，不逆大势接飞刀</div>
               </div>
             </div>
@@ -1050,7 +1050,7 @@
                     </div>
                     <div class="small text-secondary" style="line-height:1.65;">
                       <div class="mb-2">
-                        <strong class="text-body">核心含义：</strong>「大周期强发散过滤 + 1m 灵敏放量极速突破 + 动态阶梯锁盈博大浪」。常规要求大周期三线强发散（<code>|HTF_MA7 - HTF_MA60| &gt; 0.6 × HTF_ATR14</code>）过滤窄幅盘整；同时内置更灵敏的 <strong>1m 极速单边通道</strong>（5分钟波幅 <code>≥2.8×ATR</code> 且 <code>≥0.4%</code>、均量 <code>≥1.7x</code> 且破大周期 <code>MA60</code>）第一时间捕捉 V 型暴跌/暴拉；浮盈达 <strong>1.2R</strong> 锁 <strong>+0.35R</strong>、<strong>1.5R</strong> 锁 <strong>+0.85R</strong>、<strong>≥2.0R</strong> 动态紧跟最优价。
+                        <strong class="text-body">核心含义：</strong>「大周期强发散过滤 + MA99顺势 + 1m 灵敏放量极速突破 + 动态阶梯锁盈博大浪」。常规要求大周期三线强发散（<code>|HTF_MA7 - HTF_MA60| &gt; 0.6 × HTF_ATR14</code>）且位于大周期 <code>MA99</code> 顺势侧过滤窄幅盘整；同时内置更灵敏的 <strong>1m 极速单边通道</strong>（5分钟波幅 <code>≥2.8×ATR</code> 且 <code>≥0.4%</code>、均量 <code>≥1.7x</code> 且破大周期 <code>MA60 &amp; MA99</code>）第一时间捕捉 V 型暴跌/暴拉；浮盈达 <strong>1.2R</strong> 锁 <strong>+0.35R</strong>、<strong>1.5R</strong> 锁 <strong>+0.85R</strong>、<strong>≥2.0R</strong> 动态紧跟最优价。
                       </div>
                       <div class="mb-2">
                         <strong class="text-body">适用场景：</strong><strong>破位单边大行情 / 宏观驱动主升主跌浪</strong>。出手次数比方案 A 更少、更克制，在流畅单边趋势中爆发力强。
@@ -1075,7 +1075,7 @@
                     </div>
                     <div class="small text-secondary" style="line-height:1.65;">
                       <div class="mb-2">
-                        <strong class="text-body">核心含义：</strong>「15m 趋势共振过滤 + 1m 连续贴 MA7 单侧推进 + 紧凑阶梯锁盈」。要求 <code>15m</code> 满足三线顺排、斜率发散（<code>|HTF_MA7 - HTF_MA60| &gt; 0.4×HTF_ATR</code>）且位于 <code>MA200</code> 顺势侧，彻底屏蔽大周期盘整与逆势单；基础周期 <code>MA25</code> 位于 <code>MA60</code> 顺势侧、K 线连续 <code>2</code> 根收在 <code>MA7</code> 单侧且影线未破 <code>MA25</code>、乖离 <code>≤2.0×ATR</code> 时早一步切入（每轮交叉周期限做 1 单）；初始止损锚定 <code>clamp(max(1.6×HTF_ATR, 1.5×|Entry-MA25|), 0.65%, 1.1%)</code>，浮盈达 <strong>0.9R</strong> 锁 <strong>+0.38R</strong>、<strong>1.35R</strong> 锁 <strong>+0.85R</strong>、<strong>≥1.8R</strong> 紧贴最优价动态锁盈，避免 1m 噪音交叉频繁割肉。
+                        <strong class="text-body">核心含义：</strong>「15m 趋势共振过滤 + 1m 连续贴 MA7 单侧推进 + 紧凑阶梯锁盈」。要求 <code>15m</code> 满足三线顺排、斜率发散（<code>|HTF_MA7 - HTF_MA60| &gt; 0.4×HTF_ATR</code>）且位于 <code>MA200</code> 顺势侧，彻底屏蔽大周期盘整与逆势单；基础周期 <code>MA25</code> 位于 <code>MA60</code> 顺势侧、K 线连续 <code>N</code> 根收在 <code>MA7</code> 单侧且影线未破 <code>MA25</code>、乖离 <code>≤2.0×ATR</code> 时早一步切入（每轮交叉周期限做 1 单）；初始止损锚定 <code>clamp(max(1.6×HTF_ATR, 1.5×|Entry-MA25|), 0.65%, 1.1%)</code>，浮盈达 <strong>0.9R</strong> 锁 <strong>+0.38R</strong>、<strong>1.35R</strong> 锁 <strong>+0.85R</strong>、<strong>≥1.8R</strong> 紧贴最优价动态锁盈，避免 1m 噪音交叉频繁割肉。
                       </div>
                       <div class="mb-2">
                         <strong class="text-body">适用场景：</strong><strong>1m 贴均线单边推进与 V 型反转初段</strong>，能在 <code>MA60</code> 尚未拐头前更早切入波段。
@@ -1083,7 +1083,7 @@
                       <div class="pt-2 border-top border-secondary-subtle mt-auto">
                         <strong class="text-body">推荐配置：</strong><br/>
                         • 周期组合：<code>1m</code>（基础）/ <code>15m</code>（高级过滤）<br/>
-                        • 确认K线：<code>3</code> 根 ｜ 离场信号：<code>MA7×MA25 交叉</code><br/>
+                        • 确认K线：<code>2 ~ 3</code> 根 ｜ 离场机制：<code>R-Ratchet 动态锁盈</code><br/>
                         • 平仓冷却：<code>20 ~ 30</code> 根<br/>
                         • 杠杆 / 风险：<code>5x ~ 8x</code> ｜ 单笔风险 <code>1.0% ~ 1.2%</code>
                       </div>
@@ -1232,7 +1232,7 @@
                           <td class="text-secondary">
                             • <strong>方案 A</strong>：常规守 <code>max(2.0×HTF_ATR, 0.8%)</code>，1m 极速单守 <code>[0.45%, 0.75%]</code> 紧凑止损；<br/>
                             • <strong>方案 B</strong>：常规守 <code>clamp(max(|入场-HTF_MA60|, 1.8×HTF_ATR), 0.8%, 1.4%)</code> 结构止损；<br/>
-                            • <strong>方案 C</strong>：守 <code>clamp(max(1.6×HTF_ATR, 1.5×|入场-MA25|), 0.65%, 1.1%)</code> 结构止损，仅在跌穿 <code>MA60 ± 2.0×ATR</code> 深度破坏时提前截断；<br/>
+                            • <strong>方案 C</strong>：守 <code>clamp(max(1.6×HTF_ATR, 1.5×|入场-MA25|), 0.65%, 1.1%)</code> 结构止损，仅在跌穿 <code>MA60 ± 4.5×ATR</code> 深度破坏时提前截断；<br/>
                             • <strong>经典版</strong>：守小周期 <code>MA60</code> 结构止损（保底 <code>0.3%</code>）。
                           </td>
                         </tr>
@@ -1333,7 +1333,7 @@
           <div class="d-flex align-items-center justify-content-between pt-2 border-top">
             <div>
               <label class="form-label small mb-0" for="symEnabled">启用交易</label>
-              <div class="text-secondary" style="font-size:11px">关闭后在模拟与实盘中均不参与监控和开单</div>
+              <div class="text-secondary" style="font-size:11px">关闭后在当前环境（实盘与模拟盘独立配置）中不参与监控和开单</div>
             </div>
             <div class="form-check form-switch m-0">
               <input class="form-check-input" type="checkbox" role="switch" id="symEnabled" checked style="width: 2.4em; height: 1.25em; cursor: pointer;" />
@@ -1579,13 +1579,13 @@
 </div>
 
 <!-- Scripts -->
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
-<script src="js/auth.js?v=20261129_1"></script>
-<script src="js/chart.js?v=20261130_1"></script>
-<script src="js/settings.js?v=20261130_1"></script>
-<script src="js/backtest.js?v=20261129_1"></script>
-<script src="js/app.js?v=20261129_2"></script>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js" integrity="sha384-o5uz97et3bErHvpKfD4Jz4n0JfhJDWABFuF4NP+iEEDxE1VwMWJ19QGR0lqFZnr6" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js" integrity="sha384-6pZys+XyCH0tACkmBDDBmI3cqbXjHWKKPtaZLx45PUShrKwmpQljmRsBkU58Ln1F" crossorigin="anonymous"></script>
+<script src="js/auth.js?v=20261201_1"></script>
+<script src="js/chart.js?v=20261201_1"></script>
+<script src="js/settings.js?v=20261201_1"></script>
+<script src="js/backtest.js?v=20261201_1"></script>
+<script src="js/app.js?v=20261201_1"></script>
 </body>
 </html>

@@ -106,8 +106,9 @@ def get_me(user: UserModel = Depends(get_current_user)):
 
 
 @router.post("/change-password", summary="修改当前用户密码")
-def change_password(
+async def change_password(
     body: ChangePasswordRequest,
+    request: Request,
     user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -135,6 +136,9 @@ def change_password(
         pass
 
     revoke_all_tokens_for_user(user.id)
+    ws_mgr = getattr(request.app.state, "ws_manager", None)
+    if ws_mgr is not None and hasattr(ws_mgr, "revoke_ws_sessions"):
+        await ws_mgr.revoke_ws_sessions()
     new_token = create_token_for_user(user)
 
     return {
@@ -146,8 +150,11 @@ def change_password(
 
 
 @router.post("/logout", summary="退出登录")
-def logout(request: Request, user: UserModel = Depends(get_current_user)):
+async def logout(request: Request, user: UserModel = Depends(get_current_user)):
     token = get_token_from_request(request)
     if token:
         revoke_token(token)
+        ws_mgr = getattr(request.app.state, "ws_manager", None)
+        if ws_mgr is not None and hasattr(ws_mgr, "revoke_ws_sessions"):
+            await ws_mgr.revoke_ws_sessions()
     return {"success": True, "message": "已成功退出登录"}

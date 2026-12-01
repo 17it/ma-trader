@@ -26,7 +26,7 @@ TRAILING_ACTIVATE_R = 0.88
 BREAKEVEN_BUFFER = 0.003  # +0.3% / -0.3% profit-lock buffer
 TRAILING_MA_DEFAULT = "ma25"
 VALID_TRAILING_MAS = {"ma25", "ma60"}
-STRATEGY_MODE_DEFAULT = "classic"
+STRATEGY_MODE_DEFAULT = "balanced"
 VALID_STRATEGY_MODES = {"balanced", "breakout", "classic", "ribbon"}
 DEFAULT_COOLDOWN_BARS = 30
 DEFAULT_FEE_RATE = 0.0004
@@ -181,19 +181,25 @@ class MAStrategy:
         leverage: int = 5,
         fee_rate: float = DEFAULT_FEE_RATE,
         slippage_rate: float = DEFAULT_SLIPPAGE_RATE,
+        free_margin: Optional[float] = None,
     ) -> float:
         """
         Fee- and slippage-aware risk-based position sizing (shared by live & backtest).
         Includes estimated round-trip trading fees + slippage in per-unit risk so a
         stop-loss hit never exceeds the configured *risk_pct* of account capital even
-        when the stop distance is tight.
+        when the stop distance is tight. When *free_margin* is provided (live multi-symbol
+        trading), risk is still sized against total *capital* while max notional is safely
+        capped by available *free_margin*.
         """
         if capital <= 0 or risk_pct <= 0 or entry_price <= 0 or sl_distance <= 0:
+            return 0.0
+        if free_margin is not None and free_margin <= 0:
             return 0.0
         round_trip_friction = entry_price * (2.0 * max(0.0, fee_rate) + 2.0 * max(0.0, slippage_rate))
         effective_risk_per_unit = sl_distance + round_trip_friction
         raw_qty = (capital * risk_pct) / effective_risk_per_unit
-        max_notional = capital * leverage * 0.95
+        avail_cap = capital if free_margin is None else min(capital, float(free_margin))
+        max_notional = avail_cap * leverage * 0.95
         if raw_qty * entry_price > max_notional:
             raw_qty = max_notional / entry_price
         return round(raw_qty, 6)
@@ -342,13 +348,14 @@ class MAStrategy:
         vol_ma20: float,
         strategy_mode: str = "balanced",
         htf_ma200: float = math.nan,
+        htf_ma99: float = math.nan,
     ) -> Optional[str]:
         """
         1m Fast One-Way Momentum Override (captures sudden high-volume waterfalls/breakouts
-        when slow 15m MAs haven't finished crossing yet, while still respecting HTF MA60 & MA200 price side):
-          - Plan A (balanced): >=3.8*ATR & >=0.5% 5-bar move, >=2.0x 20-bar volume, 3-line LTF alignment
-          - Plan B (breakout): >=2.8*ATR & >=0.4% 5-bar move, >=1.7x 20-bar volume, LTF MA7/MA25 alignment
-          - Both require: >=3/4 directional 1m candles, current candle directional, and price beyond HTF MA60 (& MA200 if available).
+        when slow 15m MAs haven't finished crossing yet, while still respecting HTF MA60 & macro MA99/MA200 side):
+          - Plan A (balanced): >=3.8*ATR & >=0.5% 5-bar move, >=2.0x 20-bar volume, 3-line LTF alignment, c beyond HTF MA60 & MA200
+          - Plan B (breakout): >=2.8*ATR & >=0.4% 5-bar move, >=1.7x 20-bar volume, LTF MA7/MA25 alignment, c beyond HTF MA60 & MA99
+          - Both require: >=3/4 directional 1m candles, current candle directional, and price beyond HTF MA60 (& macro MA if available).
         """
         m7_0, m7_1, m7_2 = ma7_seq
         m25_0, _m25_1, m25_2 = ma25_seq
@@ -366,11 +373,13 @@ class MAStrategy:
             min_pct = 0.005
             min_vol_mult = 2.0
             max_bias_mult = 5.3
+            macro_ma = htf_ma200
         elif mode == "breakout":
             min_atr_mult = 2.8
             min_pct = 0.004
             min_vol_mult = 1.7
             max_bias_mult = 4.5
+            macro_ma = htf_ma99 if not math.isnan(htf_ma99) else htf_ma200
         else:
             return None
 
@@ -382,9 +391,11 @@ class MAStrategy:
         bull_bars = sum(1 for ro, rc in zip(recent_opens[-4:], recent_closes[-4:]) if rc > ro)
         bear_bars = sum(1 for ro, rc in zip(recent_opens[-4:], recent_closes[-4:]) if rc < ro)
         req_move = max(min_atr_mult * atr14, c * min_pct)
+        macro_long_ok = math.isnan(macro_ma) or (c > macro_ma)
+        macro_short_ok = math.isnan(macro_ma) or (c < macro_ma)
 
-        # Fast LONG check (price broke above HTF MA60 lifeline with high-volume 1m burst)
-        if c > o and bull_bars >= 3 and (c - close_prev5) >= req_move and c > htf_ma60:
+        # Fast LONG check (price broke above HTF MA60 & macro MA lifeline with high-volume 1m burst)
+        if c > o and bull_bars >= 3 and (c - close_prev5) >= req_move and c > htf_ma60 and macro_long_ok:
             if mode == "balanced":
                 if c > m7_2 > m25_2 > ma60 and m7_0 < m7_1 < m7_2 and m25_2 > m25_0:
                     return "long"
@@ -392,8 +403,8 @@ class MAStrategy:
                 if c > m7_2 > m25_2 and c > ma60 and m7_2 > m7_0 and m25_2 > m25_0:
                     return "long"
 
-        # Fast SHORT check (price broke below HTF MA60 lifeline with high-volume 1m burst)
-        if c < o and bear_bars >= 3 and (close_prev5 - c) >= req_move and c < htf_ma60:
+        # Fast SHORT check (price broke below HTF MA60 & macro MA lifeline with high-volume 1m burst)
+        if c < o and bear_bars >= 3 and (close_prev5 - c) >= req_move and c < htf_ma60 and macro_short_ok:
             if mode == "balanced":
                 if c < m7_2 < m25_2 < ma60 and m7_0 > m7_1 > m7_2 and m25_2 < m25_0:
                     return "short"
@@ -613,7 +624,7 @@ class MAStrategy:
         Plan C (ribbon) exit rule:
           - Eliminates premature 1m MA7xMA25 noise cuts on minor pullbacks; when close & ma60 are provided,
             only cuts early before SL if MA7xMA25 crosses AND price suffers a deep structural breakdown beyond
-            LTF MA60 by >= 2.0 * ATR14 (while profit-taking is handled by dynamic R-ratchet).
+            LTF MA60 by >= 4.5 * ATR14 (while profit-taking is handled by dynamic R-ratchet).
           - Legacy 2-arg scalar calls (without close/ma60) still return 'ma7_ma25_cross' on cross.
         """
         if math.isnan(ma7) or math.isnan(ma25):
@@ -682,8 +693,8 @@ class MAStrategy:
             if direction != self._last_direction:
                 self.confirm_count = 0
                 self._last_direction = direction
-            eff_rib_confirm = min(confirm_candles, 2)
-            self.confirm_count = min(self.confirm_count + 1, confirm_candles)
+            eff_rib_confirm = max(1, int(confirm_candles))
+            self.confirm_count = min(self.confirm_count + 1, eff_rib_confirm)
             signal_info = {
                 "direction": direction,
                 "confirm": self.confirm_count,
@@ -776,8 +787,8 @@ class MAStrategy:
             self.confirm_count = 0
             self._last_direction = direction
 
-        eff_confirm = min(confirm_candles, 2) if used_fast_override else confirm_candles
-        self.confirm_count = min(self.confirm_count + 1, confirm_candles)
+        eff_confirm = min(confirm_candles, 2) if used_fast_override else max(1, int(confirm_candles))
+        self.confirm_count = min(self.confirm_count + 1, eff_confirm)
 
         signal_info = {
             "direction": direction,
@@ -887,6 +898,7 @@ class MAStrategy:
         htf_dir = None
         htf_ma25 = math.nan
         htf_ma60 = math.nan
+        htf_ma99 = math.nan
         htf_ma200 = math.nan
         htf_atr14 = math.nan
         if df_htf is not None and len(df_htf) >= 60:
@@ -947,6 +959,7 @@ class MAStrategy:
                 vol_ma20=vol_prior20,
                 strategy_mode=mode,
                 htf_ma200=htf_ma200,
+                htf_ma99=htf_ma99,
             )
 
         return self.evaluate_bar(

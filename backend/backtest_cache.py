@@ -281,16 +281,22 @@ def _resample_from_1m_cache(symbol: str, target_timeframe: str, since_ms: int, u
         df["dt"] = pd.to_datetime(df["ts"], unit="ms")
         rule = target_timeframe.replace("m", "min")
         resampled = df.set_index("dt").resample(rule).agg({
-            "ts": "first",
             "open": "first",
             "high": "max",
             "low": "min",
             "close": "last",
             "volume": "sum",
-        }).dropna().reset_index(drop=True)
+        }).dropna()
         return [
-            [int(r["ts"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"])]
-            for _, r in resampled.iterrows()
+            [
+                int(idx_dt.timestamp() * 1000),
+                float(r["open"]),
+                float(r["high"]),
+                float(r["low"]),
+                float(r["close"]),
+                float(r["volume"]),
+            ]
+            for idx_dt, r in resampled.iterrows()
         ]
     except Exception as exc:
         logger.warning("[Cache] Resample from 1m failed: %s", exc)

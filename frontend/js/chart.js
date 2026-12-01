@@ -27,6 +27,48 @@ function getThemeConfig() {
   };
 }
 
+function _fmtSmartPrice(val) {
+  const n = Number(val);
+  if (val == null || val === '' || isNaN(n)) return '—';
+  const abs = Math.abs(n);
+  if (abs === 0) return '0.00';
+  if (abs >= 100) return n.toFixed(2);
+  if (abs >= 1) return n.toFixed(4).replace(/0{1,2}$/, '');
+  if (abs >= 0.01) return n.toFixed(5).replace(/0{1,2}$/, '');
+  return n.toFixed(6).replace(/0{1,2}$/, '');
+}
+window.fmtSmartPrice = _fmtSmartPrice;
+
+function _applyAdaptivePriceFormat(candleSeries, bars) {
+  if (!candleSeries || !bars || !bars.length) return;
+  const ref = Math.abs(Number(bars[bars.length - 1].close) || 0);
+  if (ref <= 0) return;
+  let precision = 2;
+  let minMove = 0.01;
+  if (ref < 0.01) {
+    precision = 6;
+    minMove = 0.000001;
+  } else if (ref < 1) {
+    precision = 5;
+    minMove = 0.00001;
+  } else if (ref < 100) {
+    precision = 4;
+    minMove = 0.0001;
+  }
+  candleSeries.applyOptions({ priceFormat: { type: 'price', precision, minMove } });
+}
+
+function _inferStepSec(bars) {
+  if (!bars || bars.length < 2) return 60;
+  let minDiff = Infinity;
+  const lim = Math.min(bars.length - 1, 12);
+  for (let i = 0; i < lim; i++) {
+    const d = bars[i + 1].time - bars[i].time;
+    if (d > 0 && d < minDiff) minDiff = d;
+  }
+  return Number.isFinite(minDiff) && minDiff >= 60 ? minDiff : 60;
+}
+
 function _fmtLwcLocalTime(unixSec) {
   if (unixSec == null || isNaN(unixSec)) return '';
   const d = new Date(Number(unixSec) * 1000);
@@ -155,9 +197,9 @@ function _computeMaLineData(bars, period, precomputedKey) {
     if (i >= period) sum -= bars[i - period].close;
     const pre = precomputedKey ? b[precomputedKey] : null;
     if (pre != null && pre !== '-' && !isNaN(Number(pre))) {
-      out.push({ time: b.time, value: +Number(pre).toFixed(4) });
+      out.push({ time: b.time, value: +Number(pre).toFixed(6) });
     } else if (i >= period - 1) {
-      out.push({ time: b.time, value: +(sum / period).toFixed(4) });
+      out.push({ time: b.time, value: +(sum / period).toFixed(6) });
     }
   }
   return out;
@@ -177,10 +219,11 @@ function _snapTimeToBarSec(secArr, targetMs, stepSec = 60) {
     }
   }
   if (ans < 0) return Math.abs(secArr[0] - targetSec) <= stepSec * 2 ? secArr[0] : null;
-  if (targetSec - secArr[ans] > stepSec * 3 && ans + 1 < secArr.length && Math.abs(secArr[ans + 1] - targetSec) < Math.abs(secArr[ans] - targetSec)) {
+  // Only snap forward to ans+1 when targetSec fell into a missing gap beyond [secArr[ans], secArr[ans] + stepSec)
+  if (targetSec >= secArr[ans] + stepSec && ans + 1 < secArr.length && Math.abs(secArr[ans + 1] - targetSec) < Math.abs(secArr[ans] - targetSec)) {
     return secArr[ans + 1];
   }
-  if (Math.abs(targetSec - secArr[ans]) > stepSec * 6 && ans === secArr.length - 1 && targetSec > secArr[ans]) {
+  if (targetSec - secArr[ans] > stepSec * 6 && ans === secArr.length - 1 && targetSec > secArr[ans]) {
     return null;
   }
   return secArr[ans];
@@ -280,10 +323,11 @@ const ChartManager = (() => {
   function _applyMarkers(trades) {
     if (!bundle?.candleSeries || !lwcBars.length) return;
     const secArr = lwcBars.map(b => b.time);
+    const stepSec = _inferStepSec(lwcBars);
     const markers = [];
     (trades || []).forEach((tr) => {
       const openMs = new Date(tr.open_time).getTime();
-      const eSec = _snapTimeToBarSec(secArr, openMs, 60);
+      const eSec = _snapTimeToBarSec(secArr, openMs, stepSec);
       if (eSec != null) {
         const isLong = String(tr.direction || '').toLowerCase() === 'long';
         markers.push({
@@ -296,7 +340,7 @@ const ChartManager = (() => {
       }
       if (tr.close_time) {
         const closeMs = new Date(tr.close_time).getTime();
-        const xSec = _snapTimeToBarSec(secArr, closeMs, 60);
+        const xSec = _snapTimeToBarSec(secArr, closeMs, stepSec);
         if (xSec != null) {
           const isLong = String(tr.direction || '').toLowerCase() === 'long';
           markers.push({
@@ -320,6 +364,7 @@ const ChartManager = (() => {
 
     lwcBars = _normBarsForLwc(currentData.klines);
     barMap = new Map(lwcBars.map(b => [b.time, b]));
+    _applyAdaptivePriceFormat(bundle.candleSeries, lwcBars);
 
     const ma7Data  = _computeMaLineData(lwcBars, 7, 'ma7');
     const ma25Data = _computeMaLineData(lwcBars, 25, 'ma25');
@@ -382,7 +427,8 @@ const ChartManager = (() => {
     }
     if (!trade || !trade.open_time) return;
     const secArr = lwcBars.map(b => b.time);
-    const eSec = _snapTimeToBarSec(secArr, new Date(trade.open_time).getTime(), 60);
+    const stepSec = _inferStepSec(lwcBars);
+    const eSec = _snapTimeToBarSec(secArr, new Date(trade.open_time).getTime(), stepSec);
     if (eSec == null) return;
     const idx = secArr.indexOf(eSec);
     if (idx < 0) return;
@@ -448,7 +494,7 @@ const ChartManager = (() => {
       if (lwcBars.length < period) return null;
       let s = 0;
       for (let j = lwcBars.length - period; j < lwcBars.length; j++) s += lwcBars[j].close;
-      const val = +(s / period).toFixed(4);
+      const val = +(s / period).toFixed(6);
       series.update({ time: tail.time, value: val });
       const cur = maMap.get(tail.time) || {};
       cur[key] = val;
@@ -1189,6 +1235,7 @@ const TradeKlineModal = (() => {
 
     st.lwcBars = _normBarsForLwc(st.bars);
     st.barMap = new Map(st.lwcBars.map(b => [b.time, b]));
+    _applyAdaptivePriceFormat(bundle.candleSeries, st.lwcBars);
     const secArr = st.lwcBars.map(b => b.time);
 
     const ma7Data  = _computeMaLineData(st.lwcBars, 7, 'ma7');
@@ -1230,7 +1277,7 @@ const TradeKlineModal = (() => {
         const stratSuffix = tr.strategyMode ? ` [${tr.strategyMode}]` : '';
         pushEv(
           eSec,
-          `<span style="color:${isBuy ? '#16c784' : '#f6465d'};font-weight:700">${isBuy ? 'B' : 'S'} ${actionLabel}</span> <b>${_esc(tr.displayId)}</b>@${tr.entryPrice.toFixed(2)}${_esc(stratSuffix)}`
+          `<span style="color:${isBuy ? '#16c784' : '#f6465d'};font-weight:700">${isBuy ? 'B' : 'S'} ${actionLabel}</span> <b>${_esc(tr.displayId)}</b>@${_fmtSmartPrice(tr.entryPrice)}${_esc(stratSuffix)}`
         );
         markers.push({
           time: eSec,
@@ -1251,7 +1298,7 @@ const TradeKlineModal = (() => {
         const rsnStr = tr.closeReason ? ` (${REASON_LABELS[tr.closeReason] || tr.closeReason})` : '';
         pushEv(
           xSec,
-          `<span style="color:${isBuy ? '#16c784' : '#f6465d'};font-weight:700">${isBuy ? 'B' : 'S'} ${actionLabel}</span> <b>${_esc(tr.displayId)}</b>@${tr.exitPrice.toFixed(2)}${pnlStr}${_esc(rsnStr)}`
+          `<span style="color:${isBuy ? '#16c784' : '#f6465d'};font-weight:700">${isBuy ? 'B' : 'S'} ${actionLabel}</span> <b>${_esc(tr.displayId)}</b>@${_fmtSmartPrice(tr.exitPrice)}${pnlStr}${_esc(rsnStr)}`
         );
         markers.push({
           time: xSec,

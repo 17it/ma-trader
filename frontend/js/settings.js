@@ -21,9 +21,9 @@ const SettingsManager = (() => {
   }
 
   const STRATEGY_MODE_DESCS = {
-    balanced: '严格大周期三线+斜率+MA200顺势 · 2.0×HTF_ATR波段止损 · 1.0R锁+0.35R后沿大周期均线追踪（1m/15m 建议确认K线=2~3）',
-    breakout: '大周期均线强发散+MA200顺势 · 小周期顺势突破MA25 · HTF_MA60结构止损 · 1.2R锁+0.35R后沿大周期均线追踪',
-    ribbon:   '1m连续N根收在MA7单侧且未破MA25 · 均线开口发散+波动率过滤+15m不逆势 · 阶梯锁盈后持有至MA7×MA25交叉平仓（建议确认K线=3）',
+    balanced: '严格大周期三线+斜率+MA200顺势 · 2.0×HTF_ATR波段止损 · 1.0R锁+0.35R后阶梯追踪（1m/15m 建议确认K线=2~3）',
+    breakout: '大周期均线强发散+MA99顺势 · 1m放量极速突破 · HTF_MA60结构止损 · 1.2R锁+0.35R后沿大周期均线追踪',
+    ribbon:   '15m趋势共振+1m连续N根贴MA7单侧且未破MA25 · 0.9R起多级动态阶梯锁盈 · 深度破MA60±4.5×ATR保护（建议确认K线=2~3）',
     classic:  '经典三线排列+斜率确认 · 小周期MA60结构止损 · 按交易对触发R/保本%与小周期均线追踪（适合 1h/4h 大周期）'
   };
 
@@ -304,16 +304,16 @@ const SettingsManager = (() => {
       telegram_chat_id: document.getElementById('telegramChatId').value.trim(),
       max_daily_loss:   document.getElementById('maxDailyLoss').value.trim() || '5',
       cooldown_bars:    (document.getElementById('cooldownBars')?.value ?? '30').toString().trim() || '30',
-      anomaly_alert_enabled:      document.getElementById('anomalyAlertEnabled')?.checked ? '1' : '0',
-      anomaly_window_minutes:     (document.getElementById('anomalyWindowMinutes')?.value ?? '5').toString().trim() || '5',
-      anomaly_amp_threshold_pct:  (document.getElementById('anomalyAmpThresholdPct')?.value ?? '20').toString().trim() || '20',
-      anomaly_min_quote_vol_usdt: String(Math.max(0, Math.round((parseFloat(document.getElementById('anomalyMinQuoteVolWan')?.value ?? '1000') || 0) * 10000))),
-      anomaly_cooldown_minutes:   (document.getElementById('anomalyCooldownMinutes')?.value ?? '15').toString().trim() || '15',
     };
     if (!IS_DEMO) {
       payload.binance_key = document.getElementById('binanceKey').value.trim();
       payload.binance_secret = document.getElementById('binanceSecret').value.trim();
       payload.strategy_mode = document.getElementById('strategyMode')?.value || 'balanced';
+      payload.anomaly_alert_enabled = document.getElementById('anomalyAlertEnabled')?.checked ? '1' : '0';
+      payload.anomaly_window_minutes = (document.getElementById('anomalyWindowMinutes')?.value ?? '5').toString().trim() || '5';
+      payload.anomaly_amp_threshold_pct = (document.getElementById('anomalyAmpThresholdPct')?.value ?? '20').toString().trim() || '20';
+      payload.anomaly_min_quote_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('anomalyMinQuoteVolWan')?.value ?? '1000') || 0) * 10000)));
+      payload.anomaly_cooldown_minutes = (document.getElementById('anomalyCooldownMinutes')?.value ?? '15').toString().trim() || '15';
     }
 
     try {
@@ -486,12 +486,18 @@ const SettingsManager = (() => {
 
   async function deleteSymbol(id) {
     if (!confirm('确定要删除该交易对吗？')) return;
+    const removed = symbols.find(s => s.id === id);
     try {
       const res = await fetch(`/api/symbols/${id}`, { method: 'DELETE' });
       if (res.ok) {
         symbols = symbols.filter(s => s.id !== id);
         renderSymbolTable();
         renderSidebarSymbols();
+        updateBacktestSymbolSelect();
+        updateStatsSymbolSelect();
+        if (removed && symbols.length > 0 && typeof AppController !== 'undefined' && AppController.switchSymbol) {
+          AppController.switchSymbol(symbols[0].symbol);
+        }
       }
     } catch (err) {
       console.error('删除失败', err);
@@ -538,6 +544,8 @@ const SettingsManager = (() => {
         }
         renderSymbolTable();
         renderSidebarSymbols();
+        updateBacktestSymbolSelect();
+        updateStatsSymbolSelect();
         modalInstance.hide();
       } else {
         const err = await res.json().catch(() => ({}));
@@ -554,7 +562,9 @@ const SettingsManager = (() => {
   // ─── Live update sidebar price / direction ────────────────────────────
   function updateSymbolPrice(symbol, price) {
     const el = document.getElementById(`price-${symbol}`);
-    if (el) el.textContent = price.toLocaleString();
+    if (!el || price == null) return;
+    const fmt = typeof window.fmtSmartPrice === 'function' ? window.fmtSmartPrice(price) : price.toLocaleString();
+    el.textContent = fmt;
   }
 
   function updateSymbolDirection(symbol, direction) {

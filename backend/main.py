@@ -44,29 +44,44 @@ FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 
 
 class ConnectionManager:
-    """Manages WebSocket connections with optional per-client env ('live' | 'paper') filtering."""
+    """Manages WebSocket connections with optional per-client env ('live' | 'paper') filtering and token revocation."""
 
     def __init__(self):
         self.active_connections: list[WebSocket] = []
         self._client_envs: dict[WebSocket, str] = {}
+        self._client_tokens: dict[WebSocket, str] = {}
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
         self.active_connections.append(websocket)
         logger.info(f"WebSocket client connected. Total: {len(self.active_connections)}")
 
-    def register_accepted(self, websocket: WebSocket, env: str = "all"):
+    def register_accepted(self, websocket: WebSocket, env: str = "all", token: Optional[str] = None):
         if websocket not in self.active_connections:
             self.active_connections.append(websocket)
         norm_env = env if env in ("live", "paper") else "all"
         self._client_envs[websocket] = norm_env
+        if token:
+            self._client_tokens[websocket] = token
         logger.info(f"WebSocket client authenticated (env={norm_env}). Total: {len(self.active_connections)}")
 
     def disconnect(self, websocket: WebSocket):
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
         self._client_envs.pop(websocket, None)
+        self._client_tokens.pop(websocket, None)
         logger.info(f"WebSocket client disconnected. Total: {len(self.active_connections)}")
+
+    async def revoke_ws_sessions(self) -> None:
+        """Close any active WebSocket connections whose session token was revoked or invalidated (A3-S1)."""
+        for ws, tok in list(self._client_tokens.items()):
+            user = validate_token(tok)
+            if not user or getattr(user, "must_change_password", False):
+                self.disconnect(ws)
+                try:
+                    await ws.close(code=4401)
+                except Exception:
+                    pass
 
     def _matches_env(self, websocket: WebSocket, msg_env: Optional[str]) -> bool:
         if not msg_env:
@@ -75,10 +90,10 @@ class ConnectionManager:
         return client_env == "all" or client_env == msg_env
 
     async def broadcast(self, message: dict):
-        """Broadcast a JSON message to matching connected clients (market data goes to all)."""
+        """Broadcast a JSON message to matching connected clients (shared ticker/status go to all; ma_update/signals/logs scoped by env)."""
         msg_type = message.get("type") if isinstance(message, dict) else None
         msg_env: Optional[str] = None
-        if isinstance(message, dict) and msg_type not in {"ticker", "ma_update", "bot_status", "pong"}:
+        if isinstance(message, dict) and msg_type not in {"ticker", "bot_status", "pong"}:
             if message.get("mode") in ("live", "paper"):
                 msg_env = message["mode"]
             elif "is_paper" in message and message["is_paper"] is not None:
@@ -299,7 +314,7 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=4401)
         return
 
-    ws_manager.register_accepted(websocket, env=client_env)
+    ws_manager.register_accepted(websocket, env=client_env, token=token)
 
     bots = getattr(websocket.app.state, "bots", {}) or {}
     await ws_manager.send_personal(websocket, trading_router._bot_status_payload(bots))

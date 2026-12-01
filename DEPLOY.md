@@ -25,12 +25,12 @@ chmod +x install.sh
 ```
 
 **该脚本会自动完成：**
-1. 自动检测并安装 Python3、pip、venv、curl、ufw 等系统包。
-2. 自动创建 Python 虚拟环境并安装所有依赖（带国内高速镜像与官方源自动回退）。
-3. 自动生成默认 `.env` 配置文件与持久化数据目录。
-4. 自动放行 8080 端口。
+1. 自动检测并安装 Python3、pip、venv、git、curl 等系统包。
+2. 自动创建 Python 虚拟环境并安装所有依赖（带清华镜像与官方源自动回退）。
+3. 自动生成默认 `.env` 配置文件与最小权限（`0700/0600`）持久化数据目录。
+4. 默认安全绑定本机 `127.0.0.1:8080`（防止明文 HTTP 直接暴露公网）。
 5. 自动注册并启动 Systemd 服务（开机自启、崩溃自动拉起）。
-6. 输出服务器外网访问地址与日常维护命令。
+6. 输出初始管理员密码路径、Nginx/SSH 访问方式与日常维护命令。
 
 ---
 
@@ -119,14 +119,14 @@ chmod +x run.sh
 
 控制台看到如下输出即表示启动成功：
 ```
-[run.sh] Dependencies already satisfied.
+[run.sh] Dependencies already satisfied. Skipping pip install.
 INFO:     Started server process [...]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
-INFO:     Uvicorn running on http://0.0.0.0:8080 (Press CTRL+C to quit)
+INFO:     Uvicorn running on http://127.0.0.1:8080 (Press CTRL+C to quit)
 ```
 
-此时打开浏览器，访问 `http://<你的服务器公网IP>:8080` 即可看到实时交易与回测控制台！
+此时可通过 SSH 隧道（`ssh -L 8080:127.0.0.1:8080 user@服务器IP`）或 Nginx 反向代理访问 `http://127.0.0.1:8080`（实盘）与 `http://127.0.0.1:8080/demo`（模拟盘与历史回测）！
 
 *(按 `Ctrl + C` 可停止前台测试进程)*
 

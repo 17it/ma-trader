@@ -2,7 +2,7 @@
 # ---------------------------------------------------------------------------
 # MA Auto Trader — startup script
 # Usage:
-#   ./run.sh           — production mode (listens on 127.0.0.1:8888 by default, override via PORT=8080)
+#   ./run.sh           — production mode (listens on 127.0.0.1:8080 by default, override via PORT=8888)
 #   ./run.sh --reload  — development mode (auto-reload on file changes)
 #   HOST=0.0.0.0 ./run.sh — override bind address explicitly
 # ---------------------------------------------------------------------------
@@ -22,7 +22,7 @@ fi
 # shellcheck source=/dev/null
 source "$VENV_DIR/bin/activate"
 
-if python -c "import fastapi, uvicorn, sqlalchemy, pydantic, ccxt, pandas, httpx" &>/dev/null; then
+if python -c "import fastapi, uvicorn, sqlalchemy, pydantic, ccxt, pandas, httpx, websockets, python_socks, socks" &>/dev/null; then
     echo "[run.sh] Dependencies already satisfied. Skipping pip install."
 else
     echo "[run.sh] Installing dependencies from requirements.txt ..."

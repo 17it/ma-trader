@@ -1,6 +1,6 @@
 # MA 均线单边趋势自动交易系统 (MA Auto Trader)
 
-基于 FastAPI + WebSocket + CCXT + ECharts 构建的加密货币自动化量化交易与回测监控系统。专为捕捉 **BTC / ETH 等主流币单边趋势（K线紧贴 MA7/MA25、不破 MA60）** 的短线交易策略设计。
+基于 FastAPI + WebSocket + CCXT + TradingView Lightweight Charts + ECharts 构建的加密货币自动化量化交易、多策略模拟演练与历史回测系统。支持 **实盘（`/`）与模拟盘（`/demo`）双环境隔离**、**四套均线趋势策略热切换与 4 路独立 `$10,000` 模拟盘并行对比** 以及 **全市场合约振幅异动监控推送**。
 
 ---
 
@@ -28,35 +28,43 @@
 ```
 ma-trader/
 ├── backend/
-│   ├── main.py              # FastAPI 主程序入口 + WebSocket 实时广播
-│   ├── database.py          # SQLite 数据库模型与初始化
+│   ├── main.py              # FastAPI 入口、安全响应头与双环境 WebSocket 广播中心
+│   ├── auth.py              # PBKDF2 密码哈希、会话 Token 与防暴力破解限流
+│   ├── database.py          # SQLite WAL 数据库模型、自动迁移与复利权益核算
 │   ├── models.py            # Pydantic API 请求与响应数据结构
-│   ├── config.py            # 配置管理中心
-│   ├── strategy.py          # MA7/MA25/MA60 均线策略与假突破过滤引擎
-│   ├── data_feed.py         # Binance K线数据与实时行情获取模块 (CCXT)
-│   ├── executor.py          # 交易执行器（支持实盘与模拟 Paper 交易）
-│   ├── trader.py            # 多标的并行监控与异步执行调度
-│   ├── backtester.py        # 历史数据回测引擎与绩效指标计算
-│   ├── notifier.py          # Telegram 机器人推送通知
+│   ├── config.py            # 全局与模拟盘（paper:*）双环境配置缓存管理
+│   ├── strategy.py          # 四套策略内核（方案A/方案B/方案C/经典）+ 动态阶梯锁盈引擎
+│   ├── data_feed.py         # Binance 合约 K 线、账户总权益/可用保证金与行情模块
+│   ├── binance_ws.py        # Binance 官方实时 Ticker WebSocket 流与代理管理
+│   ├── market_anomaly.py    # 全市场 !miniTicker@arr 振幅异动实时扫描与 TG 推送
+│   ├── executor.py          # 交易执行器（原生 Algo 条件止损同步、对账与模拟撮合）
+│   ├── trader.py            # 多标的/多机器人异步调度与退出监控
+│   ├── backtester.py        # 零未来函数历史回测引擎
+│   ├── backtest_cache.py    # SQLite 历史已收盘 K 线增量缓存
+│   ├── notifier.py          # Telegram 机器人推送通知（自动敏感信息脱敏）
 │   └── routers/
-│       ├── settings.py      # 系统与交易对参数配置 API
-│       ├── trading.py       # 实时交易控制、模拟下单与 K 线 API
-│       ├── backtest.py      # 异步回测管理与详情 API
-│       └── stats.py         # 收益率与报表统计 API
+│       ├── auth.py          # 登录、登出与改密路由
+│       ├── settings.py      # 双环境设置、交易对管理与服务器资源监控 API
+│       ├── trading.py       # 实盘/4路模拟盘启停、交易存档与 K 线复盘 API
+│       ├── backtest.py      # 异步回测任务管理与详情 API
+│       └── stats.py         # 收益率、利润因子与最大回撤统计 API
 ├── frontend/
-│   ├── index.html           # Web 控制面板单页面
+│   ├── index.html           # Web 控制面板单页面（`/` 实盘与 `/demo` 模拟盘自适应）
 │   ├── css/
-│   │   └── style.css        # 响应式深色 TradingView 风格样式
+│   │   └── style.css        # 响应式深色/浅色主题样式
 │   └── js/
-│       ├── app.js           # 前端主控制器与 WebSocket 处理
-│       ├── chart.js         # ECharts K线图、均线与交易标记
-│       ├── settings.js      # 全局设置与交易对增删改查
-│       └── backtest.js      # 回测参数设置与结果渲染
-├── data/                    # SQLite 数据库持久化目录
+│       ├── auth.js          # 登录态拦截与强制改密控制
+│       ├── app.js           # 前端主控制器、多模拟盘调度与 WebSocket 处理
+│       ├── chart.js         # Lightweight Charts K线/买卖点复盘弹窗 & ECharts 统计图
+│       ├── settings.js      # 全局设置、服务器监控与交易对管理
+│       └── backtest.js      # 回测参数联动与结果渲染
+├── tests/                   # 自动化安全与交易逻辑回归单测套件
+├── data/                    # SQLite 数据库持久化目录 (0700)
 ├── logs/                    # 运行日志保存目录
 ├── requirements.txt         # Python 依赖清单
 ├── .env.example             # 环境变量示例
-├── run.sh                   # 自动化一键启动脚本
+├── install.sh               # Ubuntu 一键安装与 Systemd 部署脚本
+├── run.sh                   # 本地/生产启动脚本 (默认 127.0.0.1:8080)
 └── README.md
 ```
 
@@ -130,16 +138,16 @@ journalctl -u ma-trader -f
 
 ## ⚙️ 策略与风控逻辑说明
 
-### 1. 入场规则 (以做多为例)
-- **大周期对齐**：高时间框架（如 15m）必须满足 MA7 > MA25 > MA60。
-- **当前周期排列**：小周期（如 1m）收盘价 > MA7 > MA25 > MA60，且 MA7、MA25 斜率持续向上。
-- **连续确认**：连续满足上述条件达到设定次数（例如 2 根 K 线）。
-- **假突破过滤**：K 线影线未超过实体的 1.5 倍（避免冲高回落的上影线扫止损）。
+### 1. 四大内置策略方案
+- **方案 A：高胜率均衡版（`balanced`，默认）**：高级框架 `MA7/25/60` 顺排 + 斜率向上 + `MA200` 顺势过滤，配合 `1m` 爆量极速单边通道与 `2.0×HTF_ATR` 波段止损。
+- **方案 B：单边爆发版（`breakout`）**：高级框架均线强发散（`|MA7 - MA60| > 0.6×HTF_ATR`）+ `MA99` 顺势过滤 + `1m` 灵敏放量突破，专注流畅主升/主跌浪。
+- **方案 C：双均线贴线版（`ribbon`）**：`15m` 趋势共振过滤 + `1m` 连续贴 `MA7` 单侧推进且不破 `MA25`（单轮交叉周期限做 1 单），提早捕捉波段初段。
+- **经典多均线版（`classic`）**：标准双周期三线共振 + 小周期 `MA60` 结构止损，支持按交易对自定义触发 R 与均线轨道（适合 `1h/4h` 低频波段）。
 
-### 2. 止损与止盈
-- **硬止损 (Hard SL)**：入场时以 MA60 下方（或信号 K 线低点）作为严格止损线，破位无条件市价离场。
-- **动态止盈 (TP)**：依据盈亏比（默认 1.5 倍风险距离）挂出止盈单。
-- **时间止损**：入场后若超过设定时间（如 5 分钟）价格未能按预期脱离成本区，则平仓观望。
+### 2. 风控与动态阶梯锁盈（R-Ratchet）
+- **含摩擦以损定仓**：将预估双边手续费与滑点计入单笔风险分母，实盘按账户总权益计风险额并用可用保证金限制最大名义仓位。
+- **原生条件止损保护**：实盘开仓成交即挂币安 `STOP_MARKET (reduceOnly)` 条件单（挂单失败自动紧急市价平仓，移动止损“先挂新单、再撤旧单”零裸露窗口）。
+- **无上限动态追踪止盈**：浮盈达激活阈值后自动锁定正收益，随浮盈峰值（`best_price` 持久化落库）逐级上移锁盈线，并结合大周期/本周期均线追踪吃满单边趋势。
 
 ---
 
