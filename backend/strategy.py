@@ -413,6 +413,7 @@ class MAStrategy:
         df["ma25"] = df["close"].rolling(window=25, min_periods=1).mean()
         df["ma60"] = df["close"].rolling(window=60, min_periods=1).mean()
         if include_ma200:
+            df["ma99"] = df["close"].rolling(window=99, min_periods=99).mean()
             df["ma200"] = df["close"].rolling(window=200, min_periods=200).mean()
 
         prev_close = df["close"].shift(1)
@@ -485,12 +486,13 @@ class MAStrategy:
         htf_ma200: float = math.nan,
         htf_atr14: float = math.nan,
         strategy_mode: str = STRATEGY_MODE_DEFAULT,
+        htf_ma99: float = math.nan,
     ) -> Optional[str]:
         """
         Mode-aware HTF gate:
           - classic : MA7 > MA25 > MA60 (or reverse)
           - balanced: strict MA7/25/60 alignment + 2-bar MA25/MA60 slope + HTF MA200 macro filter
-          - breakout: balanced + strong MA spread (|MA7 - MA60| > 0.6 * HTF_ATR14) & |ltf_close - HTF_MA25| <= 2.2 * HTF_ATR14
+          - breakout: balanced + strong MA spread (|MA7 - MA60| > 0.6 * HTF_ATR14) & |ltf_close - HTF_MA25| <= 2.2 * HTF_ATR14 + HTF MA99
         """
         mode = cls.normalize_mode(strategy_mode)
         if mode == "classic":
@@ -502,13 +504,14 @@ class MAStrategy:
         h_long = (htf_ma7 > htf_ma25 > htf_ma60) and (htf_ma25 > htf_ma25_prev2) and (htf_ma60 > htf_ma60_prev2)
         h_short = (htf_ma7 < htf_ma25 < htf_ma60) and (htf_ma25 < htf_ma25_prev2) and (htf_ma60 < htf_ma60_prev2)
 
-        if not math.isnan(htf_ma200):
-            if mode == "breakout":
-                h_long = h_long and (htf_close > htf_ma200)
-                h_short = h_short and (htf_close < htf_ma200)
-            else:
-                h_long = h_long and (htf_close > htf_ma200) and (htf_ma60 > htf_ma200)
-                h_short = h_short and (htf_close < htf_ma200) and (htf_ma60 < htf_ma200)
+        if mode == "breakout":
+            macro_ma = htf_ma99 if not math.isnan(htf_ma99) else htf_ma200
+            if not math.isnan(macro_ma):
+                h_long = h_long and (htf_close > macro_ma)
+                h_short = h_short and (htf_close < macro_ma)
+        elif not math.isnan(htf_ma200):
+            h_long = h_long and (htf_close > htf_ma200) and (htf_ma60 > htf_ma200)
+            h_short = h_short and (htf_close < htf_ma200) and (htf_ma60 < htf_ma200)
 
         if not math.isnan(htf_atr14) and htf_atr14 > 0:
             if mode == "breakout":
@@ -863,6 +866,7 @@ class MAStrategy:
             htf_ma200=float(last["ma200"]) if "ma200" in df_htf.columns else math.nan,
             htf_atr14=float(last["atr14"]),
             strategy_mode=mode,
+            htf_ma99=float(last["ma99"]) if "ma99" in df_htf.columns else math.nan,
         )
 
     def get_signal(
@@ -890,6 +894,7 @@ class MAStrategy:
             htf_last = df_htf_calc.iloc[-1]
             htf_ma25 = float(htf_last["ma25"])
             htf_ma60 = float(htf_last["ma60"])
+            htf_ma99 = float(htf_last["ma99"]) if "ma99" in df_htf_calc.columns else math.nan
             htf_ma200 = float(htf_last["ma200"]) if "ma200" in df_htf_calc.columns else math.nan
             htf_atr14 = float(htf_last["atr14"])
             if mode == "classic":
@@ -909,6 +914,7 @@ class MAStrategy:
                     htf_ma200=htf_ma200,
                     htf_atr14=htf_atr14,
                     strategy_mode=mode,
+                    htf_ma99=htf_ma99,
                 )
 
         ma7_s = df_1m["ma7"].iloc[-3:]

@@ -196,6 +196,7 @@ class Backtester:
         df_ltf["atr14"] = tr.rolling(ATR_PERIOD).mean()
 
         df_htf["ma7"], df_htf["ma25"], df_htf["ma60"] = _compute_mas(df_htf["close"])
+        df_htf["ma99"] = df_htf["close"].rolling(99).mean()
         df_htf["ma200"] = df_htf["close"].rolling(200).mean()
         htf_prev_c = df_htf["close"].shift(1)
         htf_tr = pd.concat(
@@ -214,6 +215,7 @@ class Backtester:
         htf_ma7_arr = df_htf["ma7"].to_numpy(dtype=float)
         htf_ma25_arr = df_htf["ma25"].to_numpy(dtype=float)
         htf_ma60_arr = df_htf["ma60"].to_numpy(dtype=float)
+        htf_ma99_arr = df_htf["ma99"].to_numpy(dtype=float)
         htf_ma200_arr = df_htf["ma200"].to_numpy(dtype=float)
         htf_atr14_arr = df_htf["atr14"].to_numpy(dtype=float)
 
@@ -248,6 +250,7 @@ class Backtester:
                 htf_ma200=htf_ma200_arr[htf_idx],
                 htf_atr14=htf_atr14_arr[htf_idx],
                 strategy_mode=mode,
+                htf_ma99=htf_ma99_arr[htf_idx],
             )
 
         # Extract LTF columns to numpy arrays for fast iteration
