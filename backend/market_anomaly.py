@@ -54,8 +54,10 @@ class MarketAnomalyMonitor:
 
         # symbol -> (price, quote_vol_24h, recv_ts)
         self._latest_ticks: Dict[str, Tuple[float, float, float]] = {}
-        # symbol -> deque[(ts, price)]
-        self._windows: Dict[str, Deque[Tuple[float, float]]] = {}
+        # symbol -> (interval_low, interval_high) accumulated between 5s scans
+        self._pending_extremes: Dict[str, Tuple[float, float]] = {}
+        # symbol -> deque[(ts, low, high, last_price)]
+        self._windows: Dict[str, Deque[Tuple[float, float, float, float]]] = {}
         # symbol -> last alert monotonic/epoch ts
         self._last_alert_ts: Dict[str, float] = {}
 
@@ -141,6 +143,11 @@ class MarketAnomalyMonitor:
             if price <= 0:
                 continue
             self._latest_ticks[sym] = (price, qvol, ts)
+            prev_ext = self._pending_extremes.get(sym)
+            if prev_ext is None:
+                self._pending_extremes[sym] = (price, price)
+            else:
+                self._pending_extremes[sym] = (min(prev_ext[0], price), max(prev_ext[1], price))
             count += 1
         return count
 
@@ -220,34 +227,37 @@ class MarketAnomalyMonitor:
         movers: List[dict] = []
         triggered: List[dict] = []
 
-        # Append latest fresh tick for each symbol and prune expired points
+        # Append latest fresh tick + intra-interval (low, high) extremes and prune expired points
         for sym, (price, qvol, tick_ts) in list(self._latest_ticks.items()):
             if (now - tick_ts) > max(60.0, window_sec):
                 # Stale symbol (delisted or inactive)
                 self._latest_ticks.pop(sym, None)
+                self._pending_extremes.pop(sym, None)
                 self._windows.pop(sym, None)
                 continue
+
+            ext = self._pending_extremes.pop(sym, None)
+            bar_low, bar_high = ext if ext is not None else (price, price)
 
             dq = self._windows.get(sym)
             if dq is None:
                 dq = deque()
                 self._windows[sym] = dq
-            dq.append((now, price))
+            dq.append((now, bar_low, bar_high, price))
 
             cutoff = now - window_sec
             while dq and dq[0][0] < cutoff:
                 dq.popleft()
 
-            if qvol < min_qvol or len(dq) < 2:
+            if qvol < min_qvol or not dq:
                 continue
 
-            prices = [p for _, p in dq]
-            win_low = min(prices)
-            win_high = max(prices)
-            if win_low <= 0:
+            win_low = min(item[1] for item in dq)
+            win_high = max(item[2] for item in dq)
+            if win_low <= 0 or (len(dq) < 2 and win_high <= win_low):
                 continue
             amp_pct = (win_high - win_low) / win_low * 100.0
-            oldest_price = prices[0]
+            oldest_price = dq[0][3]
             net_change_pct = ((price - oldest_price) / oldest_price * 100.0) if oldest_price > 0 else 0.0
 
             entry = {

@@ -1516,6 +1516,17 @@ class TestThirdAuditFixes(unittest.TestCase):
             self.assertEqual(triggered2, [])
             self.assertEqual(mock_send.await_count, 1)
 
+            # Fourth test: 1-second wick spike inside a 5-second interval (like EVAA) is NOT missed
+            t4 = base_ts + 70.0
+            mon._ingest_mini_tickers([{"s": "EVAAUSDT", "c": "14.50", "q": "50000000"}], now_ts=t4)
+            asyncio.run(mon.scan_once(now_ts=t4))
+            mon._ingest_mini_tickers([{"s": "EVAAUSDT", "c": "18.97", "q": "52000000"}], now_ts=t4 + 2.0)  # instant spike
+            mon._ingest_mini_tickers([{"s": "EVAAUSDT", "c": "17.15", "q": "53000000"}], now_ts=t4 + 4.5)  # retraces to +18.3% before 5s scan
+            triggered3 = asyncio.run(mon.scan_once(now_ts=t4 + 5.0))
+            self.assertEqual([x["symbol"] for x in triggered3], ["EVAAUSDT"])
+            self.assertGreaterEqual(triggered3[0]["amp_pct"], 30.0)
+            self.assertEqual(mock_send.await_count, 2)
+
 
 def tearDownModule():
     db_mod.engine.dispose()
