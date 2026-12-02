@@ -53,6 +53,10 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_amp_threshold_pct",
     "anomaly_min_quote_vol_usdt",
     "anomaly_cooldown_minutes",
+    "macro_filter_enabled",
+    "us_session_boost_enabled",
+    "macro_override_mode",
+    "macro_override_until",
 }
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 _MASK_PREFIX = "****"
@@ -182,6 +186,26 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="异动推送冷却时间必须在 1 到 1440 分钟之间",
+                )
+        if k in {"macro_filter_enabled", "us_session_boost_enabled"}:
+            val = "0" if val.lower() in {"0", "false", "no", "off"} else "1"
+        if k == "macro_override_mode":
+            val = (val or "auto").lower()
+            if val not in {"auto", "strong_bullish", "bullish", "neutral", "bearish", "strong_bearish"}:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="macro_override_mode 仅支持 auto/strong_bullish/bullish/neutral/bearish/strong_bearish",
+                )
+        if k == "macro_override_until" and val != "":
+            try:
+                ts_num = int(float(val))
+                if ts_num < 0:
+                    raise ValueError()
+                val = str(ts_num)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="macro_override_until 必须为非负整数时间戳",
                 )
         cleaned[k] = val
     return cleaned

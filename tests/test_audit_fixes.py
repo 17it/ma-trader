@@ -170,6 +170,95 @@ class TestSecurityAndAPI(unittest.TestCase):
         finally:
             db.close()
 
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
+
         # Invalid proxy scheme rejected
         r_bad_proxy = self.client.post(
             "/api/settings",
@@ -327,6 +416,95 @@ class TestSecurityAndAPI(unittest.TestCase):
         finally:
             db.close()
 
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
+
         self.assertEqual(self.client.delete(f"/api/trades/{live_id}", headers=self.auth_headers).status_code, 400)
         self.assertEqual(self.client.post("/api/trades/clear", headers=self.auth_headers).status_code, 400)
 
@@ -338,6 +516,95 @@ class TestSecurityAndAPI(unittest.TestCase):
             db.commit()
         finally:
             db.close()
+
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
         r_clear = self.client.post("/api/trades/clear", headers=self.auth_headers)
         self.assertEqual(r_clear.status_code, 200)
         self.assertEqual(r_clear.json()["status"], "cleared")
@@ -835,6 +1102,95 @@ class TestSecondAuditFixes(unittest.TestCase):
         finally:
             db.close()
 
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
+
         ex_partial = self._mock_exchange()
         ex_partial.fetch_positions.return_value = [{"symbol": "BTCUSDT", "info": {"symbol": "BTCUSDT", "positionAmt": "0.1"}}]
         ex_partial.create_order.return_value = {"id": "sl_synced_qty"}
@@ -865,6 +1221,95 @@ class TestSecondAuditFixes(unittest.TestCase):
             db.commit()
         finally:
             db.close()
+
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
 
     def test_nt5_live_fee_from_my_trades_and_manual_close_deducts_fee(self):
         ex = self._mock_exchange()
@@ -925,6 +1370,95 @@ class TestThirdAuditFixes(unittest.TestCase):
         finally:
             db.close()
 
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
+
         # Construct 15m klines where the LAST CLOSED 15m bar closed 2 minutes BEFORE open_time
         # AND closed BELOW MA25 (pullback bar), while the current 15m bar is still forming.
         closed_before_open = now_utc - timedelta(minutes=17)  # closes at now_utc - 2m < open_time!
@@ -984,6 +1518,95 @@ class TestThirdAuditFixes(unittest.TestCase):
             db.commit()
         finally:
             db.close()
+
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
 
     def test_v2_t2_failed_sl_sync_preserves_old_sl_for_retry(self):
         from trader import TradingBot
@@ -1631,6 +2254,95 @@ class TestZFourthAuditFixes(unittest.TestCase):
         finally:
             db.close()
 
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
+
         feed = MagicMock()
         feed.get_ticker.return_value = 3066.0  # +2.2R peak!
         feed.get_ohlcv.return_value = pd.DataFrame()
@@ -1672,6 +2384,95 @@ class TestZFourthAuditFixes(unittest.TestCase):
         finally:
             db.close()
 
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
+
         # Simulate bot restart when live price pulled back to 3032.0: restored bot MUST remember 3066.0 best_price!
         feed2 = MagicMock()
         feed2.get_ticker.return_value = 3032.0
@@ -1696,6 +2497,95 @@ class TestZFourthAuditFixes(unittest.TestCase):
             db.commit()
         finally:
             db.close()
+
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
 
     def test_a3_t4_fast_momentum_respects_macro_ma200_and_ma99(self):
         # Bullish 1m burst above HTF MA60 (60000), BUT below macro HTF MA200 (62000) -> MUST be rejected!
@@ -1941,6 +2831,100 @@ class TestZFourthAuditFixes(unittest.TestCase):
             self.assertIn("等待大周期趋势共振", latest_log.message)
         finally:
             db.close()
+
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        import numpy as np
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+    def test_macro_regime_us_session_dst_and_soft_suppression(self):
+        from macro_regime import MacroRegimeEngine, check_us_equity_session, save_macro_series
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import main as main_mod
+
+        # 1. US Equity session DST/EST & holiday checks
+        # Summer EDT (July): 09:30 ET = 13:30 UTC (21:30 Beijing) -> us_open
+        self.assertEqual(check_us_equity_session(datetime(2026, 7, 15, 13, 30, tzinfo=timezone.utc)), ("us_open", True))
+        # Winter EST (Dec): 09:30 ET = 14:30 UTC (22:30 Beijing) -> us_open; 15:30 ET = 20:30 UTC -> us_close
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)), ("us_open", True))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc)), ("us_close", True))
+        # Outside window & weekend & Christmas holiday -> (None, False)
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 5, 14, 30, tzinfo=timezone.utc)), (None, False))
+        self.assertEqual(check_us_equity_session(datetime(2026, 12, 25, 14, 30, tzinfo=timezone.utc)), (None, False))
+
+        # 2. Macro soft suppression ('bullish' -> short needs +1 confirm & 0.5x size) & 'strong_bullish' -> short blocked
+        st = MAStrategy(strategy_mode="balanced")
+        bar_kwargs = dict(
+            o=60200.0, h=60210.0, l=60100.0, c=60110.0,
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=2, strategy_mode="balanced",
+            vol_recent_avg=200.0, vol_ma20=100.0,
+        )
+        # With 'bullish' macro, 2nd bar is still pending (max_confirm=3), 3rd bar confirms with macro_size_mult=0.5
+        s1 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        s2 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertTrue(s2.get("pending"))
+        self.assertEqual(s2.get("max_confirm"), 3)
+        s3 = st.evaluate_bar(**bar_kwargs, macro_tier="bullish")
+        self.assertFalse(s3.get("pending", False))
+        self.assertEqual(s3.get("macro_size_mult"), 0.5)
+
+        # With 'strong_bullish' macro, short is strictly blocked
+        st.reset()
+        s_blk = st.evaluate_bar(**bar_kwargs, macro_tier="strong_bullish")
+        self.assertTrue(s_blk.get("pending"))
+        self.assertEqual(s_blk.get("pending_reason"), "macro_blocked")
+
+        # 3. US session boost relaxes bias cap (2.8*ATR allowed) but STILL rejects adverse long lower wick on short
+        st.reset()
+        ext_ok = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=60070.0, c=60075.0,  # |60075-60300|/80 = 2.81 ATR (>2.5, <=3.2)
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertFalse(ext_ok.get("pending", False))
+        self.assertTrue(ext_ok.get("us_session_boost"))
+
+        st.reset()
+        wick_blk = st.evaluate_bar(
+            o=60150.0, h=60160.0, l=59900.0, c=60110.0,  # lower wick 210 > 1.5*40
+            ma7_seq=(60280.0, 60240.0, 60190.0),
+            ma25_seq=(60340.0, 60320.0, 60300.0),
+            ma60=60400.0, atr14=80.0, htf_dir="short",
+            confirm_candles=1, strategy_mode="balanced", us_session_boost=True,
+        )
+        self.assertTrue(wick_blk.get("blocked_by_wick"))
+
+        # 4. Zero-lookahead historical array lookup & /api/macro/status endpoint
+        base_ms = int(datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        nq_rows = [(base_ms - (25 - k) * 3600_000, 20000.0, 20010.0, 19990.0, 20000.0 + k * 40.0, 100.0) for k in range(25)]
+        save_macro_series("NQ_1H", nq_rows)
+        eng = MacroRegimeEngine()
+        tiers, sess = eng.build_historical_arrays(
+            np.array([base_ms], dtype=np.int64),
+            base_ms - 86400_000,
+            base_ms + 3600_000,
+            use_macro_filter=True,
+            use_us_session_boost=True,
+            sync_remote=False,
+        )
+        self.assertTrue(bool(sess[0]))
+        self.assertIn(tiers[0], ("neutral", "bullish", "strong_bullish", "bearish", "strong_bearish"))
+
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                r_m = client.get("/api/macro/status?env=paper", headers=headers)
+                self.assertEqual(r_m.status_code, 200)
+                self.assertIn("effective_tier", r_m.json())
 
 
 def tearDownModule():

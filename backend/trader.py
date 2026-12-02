@@ -231,11 +231,13 @@ class TradingBot:
         ws_streamer: Optional[BinanceWSStreamer] = None,
         is_paper: Optional[bool] = None,
         fixed_strategy_mode: Optional[str] = None,
+        macro_engine=None,
     ):
         self.db_session_factory = db_session_factory
         self.data_feed = data_feed
         self.executor = executor
         self.notifier = notifier
+        self.macro_engine = macro_engine
         if is_paper is not None:
             self.is_paper = bool(is_paper)
         elif executor is not None and hasattr(executor, "is_paper"):
@@ -753,8 +755,22 @@ class TradingBot:
                     first_cycle = False
                 elif last_closed_bar_ts != closed_candle_ts:
                     last_closed_bar_ts = closed_candle_ts
+                    cur_macro_tier = "neutral"
+                    cur_us_boost = False
+                    if self.macro_engine is not None:
+                        try:
+                            reg = self.macro_engine.get_effective_regime("paper" if self.is_paper else "live")
+                            cur_macro_tier = str(reg.get("effective_tier") or "neutral")
+                            cur_us_boost = bool(reg.get("us_session_boost"))
+                        except Exception:
+                            pass
                     signal = strategy.get_signal(
-                        closed_df, closed_htf, confirm_candles, strategy_mode=self.strategy_mode
+                        closed_df,
+                        closed_htf,
+                        confirm_candles,
+                        strategy_mode=self.strategy_mode,
+                        macro_tier=cur_macro_tier,
+                        us_session_boost=cur_us_boost,
                     )
 
                     if signal is None:
@@ -967,9 +983,10 @@ class TradingBot:
                 return
             self.last_known_equity = float(balance)
 
+        eff_risk_pct = risk_pct * float(signal.get("macro_size_mult", 1.0) or 1.0)
         quantity = MAStrategy.calc_position_size(
             capital=balance,
-            risk_pct=risk_pct,
+            risk_pct=eff_risk_pct,
             entry_price=entry_price,
             sl_distance=sl_distance,
             leverage=leverage,
@@ -1112,10 +1129,16 @@ class TradingBot:
                         from database import record_operation_log
                     dir_label = "做多" if direction == "long" else "做空"
                     strat_suffix = f" ({STRATEGY_SHORT_NAMES.get(cur_mode, cur_mode)})" if is_paper else ""
+                    regime_tags = []
+                    if float(signal.get("macro_size_mult", 1.0) or 1.0) < 1.0:
+                        regime_tags.append("逆宏观半仓")
+                    if signal.get("us_session_boost"):
+                        regime_tags.append("美股开收盘窗口")
+                    regime_note = f" | 标记: {'·'.join(regime_tags)}" if regime_tags else ""
                     record_operation_log(
                         log_type="open",
                         title=f"{symbol} {dir_label}开仓{strat_suffix}",
-                        message=f"入场价: {entry_price} | 止损: {stop_loss:.4f} | 止盈: {take_profit:.4f} | 数量: {quantity}",
+                        message=f"入场价: {entry_price} | 止损: {stop_loss:.4f} | 止盈: {take_profit:.4f} | 数量: {quantity}{regime_note}",
                         level="info",
                         symbol=symbol,
                         mode="paper" if is_paper else "live",
@@ -1752,6 +1775,8 @@ class TradingBot:
                     "slope_wait": "均线斜率未共振，暂缓开仓",
                     "bias_wait": "偏离均线过大防追单，暂缓开仓",
                     "wick_wait": "反向长影线拦截，暂缓开仓",
+                    "macro_blocked": "宏观强趋势反向禁开，暂缓开仓",
+                    "macro_vol_wait": "逆宏观方向需放量确认，暂缓开仓",
                 }
                 if p_reason in reason_map:
                     suffix = f"（{reason_map[p_reason]}）"

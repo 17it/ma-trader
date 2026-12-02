@@ -277,6 +277,7 @@ async def start_trading(
                 notifier=notifier,
                 ws_streamer=shared_ws,
                 is_paper=False,
+                macro_engine=getattr(app.state, "macro_engine", None),
             )
             if ws_manager is not None:
                 bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
@@ -322,6 +323,7 @@ async def start_trading(
                 ws_streamer=shared_ws,
                 is_paper=True,
                 fixed_strategy_mode=sm,
+                macro_engine=getattr(app.state, "macro_engine", None),
             )
             if ws_manager is not None:
                 bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
@@ -1563,3 +1565,19 @@ def get_market_anomalies(request: Request):
         "top_movers": list(getattr(mon, "top_movers", []) or []),
         "recent_alerts": list(getattr(mon, "recent_alerts", []) or []),
     }
+
+
+@router.get("/macro/status")
+async def get_macro_status(
+    request: Request,
+    env: str = Query("live", pattern="^(live|paper)$"),
+    refresh: bool = Query(False),
+):
+    """Return current macro factor scores, manual override state, and US equity session status."""
+    engine = getattr(request.app.state, "macro_engine", None)
+    if engine is None:
+        from macro_regime import MacroRegimeEngine
+        engine = MacroRegimeEngine(getattr(request.app.state, "config", None))
+    if refresh:
+        await asyncio.to_thread(engine.refresh_now, True)
+    return engine.get_effective_regime(env=env)

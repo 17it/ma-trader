@@ -141,6 +141,9 @@ class Backtester:
         slippage_rate: float = 0.0001,
         df_ltf_override: Optional[pd.DataFrame] = None,
         df_htf_override: Optional[pd.DataFrame] = None,
+        use_macro_filter: bool = True,
+        use_us_session_boost: bool = True,
+        macro_sync_remote: bool = True,
     ) -> dict:
         start_dt = _parse_dt(start_date, is_end=False)
         end_dt = _parse_dt(end_date, is_end=True)
@@ -230,7 +233,7 @@ class Backtester:
                 return -1 if mode != "classic" else (idx if 59 <= idx < len(htf_ts_arr) else -1)
             return idx
 
-        def get_closed_htf_direction(htf_idx: int, ltf_c: float) -> Optional[str]:
+        def get_closed_htf_direction(htf_idx: int, ltf_c: float, us_boost: bool = False) -> Optional[str]:
             """
             Return HTF direction using ONLY the latest HTF candle that has FULLY CLOSED
             at or before the current LTF candle's close time (ltf_open_ts + tf_ms).
@@ -253,6 +256,7 @@ class Backtester:
                 htf_atr14=htf_atr14_arr[htf_idx],
                 strategy_mode=mode,
                 htf_ma99=htf_ma99_arr[htf_idx],
+                us_session_boost=us_boost,
             )
 
         # Extract LTF columns to numpy arrays for fast iteration
@@ -269,6 +273,21 @@ class Backtester:
         ltf_ma25 = df_ltf["ma25"].to_numpy(dtype=float)
         ltf_ma60 = df_ltf["ma60"].to_numpy(dtype=float)
         ltf_atr14 = df_ltf["atr14"].to_numpy(dtype=float)
+
+        if use_macro_filter or use_us_session_boost:
+            from macro_regime import MacroRegimeEngine
+            macro_engine = MacroRegimeEngine()
+            macro_tier_arr, us_session_arr = macro_engine.build_historical_arrays(
+                ltf_ts,
+                since_ms,
+                until_ms,
+                use_macro_filter=use_macro_filter,
+                use_us_session_boost=use_us_session_boost,
+                sync_remote=macro_sync_remote,
+            )
+        else:
+            macro_tier_arr = ["neutral"] * len(ltf_ts)
+            us_session_arr = np.zeros(len(ltf_ts), dtype=bool)
 
         strategy = MAStrategy(strategy_mode=mode)
 
@@ -446,7 +465,9 @@ class Backtester:
                 last_seen_htf_idx = htf_idx
 
             # ---- 2. Always feed MAStrategy bar-close signal state machine ----
-            htf_dir = get_closed_htf_direction(htf_idx, c)
+            cur_macro_tier = macro_tier_arr[i]
+            cur_us_boost = bool(us_session_arr[i])
+            htf_dir = get_closed_htf_direction(htf_idx, c, us_boost=cur_us_boost)
             h_ma25 = htf_ma25_arr[htf_idx] if htf_idx >= 0 else math.nan
             h_ma60 = htf_ma60_arr[htf_idx] if htf_idx >= 0 else math.nan
             h_ma99 = htf_ma99_arr[htf_idx] if (htf_idx >= 0 and htf_ma99_arr is not None) else math.nan
@@ -473,6 +494,7 @@ class Backtester:
                     strategy_mode=mode,
                     htf_ma200=h_ma200,
                     htf_ma99=h_ma99,
+                    us_session_boost=cur_us_boost,
                 )
 
             sig = strategy.evaluate_bar(
@@ -492,6 +514,8 @@ class Backtester:
                 fast_dir=fast_dir,
                 vol_recent_avg=ltf_vol_ma3[i] if i >= 3 else math.nan,
                 vol_ma20=ltf_vol_prior20[i] if i >= 25 else math.nan,
+                macro_tier=cur_macro_tier,
+                us_session_boost=cur_us_boost,
             )
 
             cooldown_ok = (i >= cooldown_until_idx) or bool(
@@ -516,9 +540,10 @@ class Backtester:
                     ma25=ma25,
                 )
                 if risk_r > 0:
+                    eff_risk_pct = risk_per_trade * float(sig.get("macro_size_mult", 1.0) or 1.0)
                     qty = MAStrategy.calc_position_size(
                         capital=capital,
-                        risk_pct=risk_per_trade,
+                        risk_pct=eff_risk_pct,
                         entry_price=entry_fill,
                         sl_distance=risk_r,
                         leverage=leverage,

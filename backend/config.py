@@ -120,6 +120,10 @@ PAPER_SCOPED_SETTING_KEYS = (
     "max_daily_loss",
     "telegram_token",
     "telegram_chat_id",
+    "macro_filter_enabled",
+    "us_session_boost_enabled",
+    "macro_override_mode",
+    "macro_override_until",
 )
 
 

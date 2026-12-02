@@ -79,6 +79,8 @@ def _run_backtest_sync(run_id: int, params: dict, exchange):
             leverage=params.get("leverage", 5),
             fee_rate=params.get("fee_rate", 0.0004),
             slippage_rate=params.get("slippage_rate", 0.0001),
+            use_macro_filter=bool(params.get("use_macro_filter", True)),
+            use_us_session_boost=bool(params.get("use_us_session_boost", True)),
         )
 
         run.results = json.dumps(result, ensure_ascii=False, default=str)

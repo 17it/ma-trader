@@ -29,6 +29,7 @@ from config import ConfigManager
 from auth import PASSWORD_CHANGE_ALLOWED_PATHS, validate_token, get_token_from_request
 from binance_ws import BinanceWSStreamer
 from market_anomaly import MarketAnomalyMonitor
+from macro_regime import MacroRegimeEngine
 from routers import auth as auth_router
 from routers import settings as settings_router
 from routers import trading as trading_router
@@ -140,6 +141,9 @@ async def lifespan(app: FastAPI):
     anomaly_monitor = MarketAnomalyMonitor(app.state.config)
     anomaly_monitor.start()
     app.state.anomaly_monitor = anomaly_monitor
+    macro_engine = MacroRegimeEngine(app.state.config)
+    macro_engine.start(broadcast_cb=ws_manager.broadcast)
+    app.state.macro_engine = macro_engine
     app.state.bots = {
         "paper:balanced": None,
         "paper:breakout": None,
@@ -159,6 +163,10 @@ async def lifespan(app: FastAPI):
                 await bot.stop()
             except Exception as exc:
                 logger.warning(f"Error stopping bot on shutdown: {exc}")
+    try:
+        await macro_engine.stop()
+    except Exception as exc:
+        logger.warning(f"Error stopping macro_engine on shutdown: {exc}")
     try:
         await anomaly_monitor.stop()
     except Exception as exc:

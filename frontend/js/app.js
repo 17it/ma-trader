@@ -104,6 +104,8 @@ const AppController = (() => {
     try { await loadSettings(); } catch (e) { console.warn(e); }
     try { await loadSymbols(); } catch (e) { console.warn(e); }
     try { await checkBotStatus(); } catch (e) { console.warn(e); }
+    try { await loadMacroStatus(); } catch (e) { console.warn(e); }
+    setInterval(() => loadMacroStatus(false), 300000);
     try { await loadTrades(); } catch (e) { console.warn(e); }
     try { await loadArchivesList(); } catch (e) { console.warn(e); }
     try { await loadStats(); } catch (e) { console.warn(e); }
@@ -321,6 +323,11 @@ const AppController = (() => {
     const btnToggleSidebar = document.getElementById('btnToggleSidebar');
     if (btnToggleSidebar) {
       btnToggleSidebar.addEventListener('click', toggleSidebar);
+    }
+
+    const macroBadge = document.getElementById('macroRegimeBadge');
+    if (macroBadge) {
+      macroBadge.addEventListener('click', () => loadMacroStatus(true));
     }
 
     // Simulate Trade Buttons (if present in DOM)
@@ -573,6 +580,59 @@ const AppController = (() => {
   }
 
   // ─── HTTP API Calls ────────────────────────────────────────────────
+  function renderMacroBadge(data) {
+    const el = document.getElementById('macroRegimeBadge');
+    if (!el || !data) return;
+    const tier = data.effective_tier || data.tier || 'neutral';
+    const score = typeof data.score === 'number' ? data.score : 0;
+    const scoreStr = `${score >= 0 ? '+' : ''}${score.toFixed(2)}`;
+    const tierShort = {
+      strong_bullish: '强利好(禁空)',
+      bullish: '偏利好',
+      neutral: '中性',
+      bearish: '偏利空',
+      strong_bearish: '强利空(禁多)',
+    }[tier] || '中性';
+    const clsMap = {
+      strong_bullish: 'bg-success-subtle text-success border border-success-subtle',
+      bullish: 'bg-success-subtle text-success border border-success-subtle',
+      neutral: 'bg-secondary-subtle text-secondary border border-secondary-subtle',
+      bearish: 'bg-danger-subtle text-danger border border-danger-subtle',
+      strong_bearish: 'bg-danger-subtle text-danger border border-danger-subtle',
+    };
+    const sessTag = data.us_session_boost
+      ? ` · ${data.us_session === 'us_open' ? '美股开盘' : '美股收盘'}`
+      : '';
+    const ovTag = (data.override_mode && data.override_mode !== 'auto') ? ' [手动]' : '';
+    el.className = `badge ${clsMap[tier] || clsMap.neutral} ms-1 d-none d-md-inline-flex align-items-center`;
+    el.textContent = `宏观:${tierShort} (${scoreStr})${ovTag}${sessTag}`;
+
+    const f = data.factors || {};
+    const dxy = f.dxy || {};
+    const nq = f.nq || {};
+    const cr = f.crypto || {};
+    el.title = [
+      `综合评分: ${scoreStr} (${data.effective_label || tierShort})`,
+      `美元(${dxy.source || 'DXY'}): ${dxy.available ? dxy.score : '暂缺'}`,
+      `纳指(NQ=F): ${nq.available ? nq.score : '暂缺'}`,
+      `情绪(F&G=${cr.fng ?? '—'}, 费率=${cr.funding_bps ?? '—'}bps): ${cr.available ? cr.score : '暂缺'}`,
+      `美股窗口: ${data.us_session_boost ? (data.us_session === 'us_open' ? '开盘放宽中' : '收盘放宽中') : '非美股开收盘时段'}`,
+      `点击立即刷新`,
+    ].join('\n');
+  }
+
+  async function loadMacroStatus(forceRefresh = false) {
+    try {
+      const res = await fetch(`/api/macro/status?env=${APP_ENV}&refresh=${forceRefresh ? 'true' : 'false'}`);
+      if (res.ok) {
+        const data = await res.json();
+        renderMacroBadge(data);
+      }
+    } catch (err) {
+      console.warn('[App] Load macro status error:', err);
+    }
+  }
+
   async function loadSettings() {
     try {
       const res = await fetch(`/api/settings?env=${APP_ENV}`);
@@ -2516,6 +2576,11 @@ const AppController = (() => {
 
       case 'log': {
         appendLog(msg.message || '', msg.level || 'info');
+        break;
+      }
+
+      case 'macro_update': {
+        loadMacroStatus(false);
         break;
       }
     }

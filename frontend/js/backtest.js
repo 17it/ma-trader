@@ -135,7 +135,9 @@ const BacktestManager = (() => {
       breakeven_buffer:    parseFloat(document.getElementById('btBeBuf')?.value || '0.3') / 100,
       trailing_ma:         document.getElementById('btTrailingMa')?.value || 'ma25',
       strategy_mode:       btModeVal || null,
-      initial_capital: parseFloat(document.getElementById('btCapital').value)
+      initial_capital: parseFloat(document.getElementById('btCapital').value),
+      use_macro_filter:    document.getElementById('btUseMacroFilter')?.checked ?? true,
+      use_us_session_boost: document.getElementById('btUseUsSessionBoost')?.checked ?? true
     };
 
     document.getElementById('btProgress').style.display = 'block';

@@ -286,6 +286,17 @@ const SettingsManager = (() => {
     }
     const anomCdEl = document.getElementById('anomalyCooldownMinutes');
     if (anomCdEl) anomCdEl.value = data.anomaly_cooldown_minutes || '15';
+
+    const macroEnEl = document.getElementById('macroFilterEnabled');
+    if (macroEnEl) macroEnEl.checked = String(data.macro_filter_enabled ?? '1') !== '0';
+    const usEnEl = document.getElementById('usSessionBoostEnabled');
+    if (usEnEl) usEnEl.checked = String(data.us_session_boost_enabled ?? '1') !== '0';
+    const ovModeEl = document.getElementById('macroOverrideMode');
+    if (ovModeEl) {
+      const ovUntil = parseInt(data.macro_override_until || '0', 10) || 0;
+      const expired = ovUntil > 0 && ovUntil <= Math.floor(Date.now() / 1000);
+      ovModeEl.value = expired ? 'auto' : (data.macro_override_mode || 'auto');
+    }
   }
 
   // ─── Save global settings ────────────────────────────────────────────
@@ -298,12 +309,20 @@ const SettingsManager = (() => {
       btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>保存中…';
     }
 
+    const ovMode = document.getElementById('macroOverrideMode')?.value || 'auto';
+    const ovHours = parseInt(document.getElementById('macroOverrideHours')?.value || '0', 10) || 0;
+    const ovUntil = (ovMode !== 'auto' && ovHours > 0) ? String(Math.floor(Date.now() / 1000) + ovHours * 3600) : '0';
+
     const payload = {
       http_proxy:       (document.getElementById('httpProxy')?.value || '').trim(),
       telegram_token:   document.getElementById('telegramToken').value.trim(),
       telegram_chat_id: document.getElementById('telegramChatId').value.trim(),
       max_daily_loss:   document.getElementById('maxDailyLoss').value.trim() || '5',
       cooldown_bars:    (document.getElementById('cooldownBars')?.value ?? '30').toString().trim() || '30',
+      macro_filter_enabled: document.getElementById('macroFilterEnabled')?.checked ? '1' : '0',
+      us_session_boost_enabled: document.getElementById('usSessionBoostEnabled')?.checked ? '1' : '0',
+      macro_override_mode: ovMode,
+      macro_override_until: ovUntil,
     };
     if (!IS_DEMO) {
       payload.binance_key = document.getElementById('binanceKey').value.trim();

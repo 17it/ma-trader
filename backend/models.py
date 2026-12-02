@@ -199,6 +199,8 @@ class BacktestRunCreate(BaseModel):
     leverage: Optional[int] = Field(None, ge=1, le=20)
     fee_rate: float = Field(0.0004, ge=0.0, le=0.01)
     slippage_rate: float = Field(0.0001, ge=0.0, le=0.01)
+    use_macro_filter: bool = True
+    use_us_session_boost: bool = True
     params: Dict[str, Any] = Field(
         default_factory=dict,
         example={

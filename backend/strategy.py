@@ -349,6 +349,7 @@ class MAStrategy:
         strategy_mode: str = "balanced",
         htf_ma200: float = math.nan,
         htf_ma99: float = math.nan,
+        us_session_boost: bool = False,
     ) -> Optional[str]:
         """
         1m Fast One-Way Momentum Override (captures sudden high-volume waterfalls/breakouts
@@ -356,6 +357,7 @@ class MAStrategy:
           - Plan A (balanced): >=3.8*ATR & >=0.5% 5-bar move, >=2.0x 20-bar volume, 3-line LTF alignment, c beyond HTF MA60 & MA200
           - Plan B (breakout): >=2.8*ATR & >=0.4% 5-bar move, >=1.7x 20-bar volume, LTF MA7/MA25 alignment, c beyond HTF MA60 & MA99
           - Both require: >=3/4 directional 1m candles, current candle directional, and price beyond HTF MA60 (& macro MA if available).
+          - During US equity open/close windows (us_session_boost=True), thresholds relax by 15% (bias cap +15%).
         """
         m7_0, m7_1, m7_2 = ma7_seq
         m25_0, _m25_1, m25_2 = ma25_seq
@@ -382,6 +384,9 @@ class MAStrategy:
             macro_ma = htf_ma99 if not math.isnan(htf_ma99) else htf_ma200
         else:
             return None
+
+        if us_session_boost:
+            max_bias_mult *= 1.15
 
         if vol_recent5_avg < min_vol_mult * vol_ma20:
             return None
@@ -503,6 +508,7 @@ class MAStrategy:
         htf_atr14: float = math.nan,
         strategy_mode: str = STRATEGY_MODE_DEFAULT,
         htf_ma99: float = math.nan,
+        us_session_boost: bool = False,
     ) -> Optional[str]:
         """
         Mode-aware HTF gate:
@@ -552,7 +558,8 @@ class MAStrategy:
         if not math.isnan(htf_atr14) and htf_atr14 > 0:
             if mode == "breakout":
                 spread_ok = abs(htf_ma7 - htf_ma60) > 0.6 * htf_atr14
-                bias_ok = math.isnan(ltf_close) or (abs(ltf_close - htf_ma25) <= 2.2 * htf_atr14)
+                htf_bias_cap = 2.5 if us_session_boost else 2.2
+                bias_ok = math.isnan(ltf_close) or (abs(ltf_close - htf_ma25) <= htf_bias_cap * htf_atr14)
                 h_long = h_long and spread_ok and bias_ok
                 h_short = h_short and spread_ok and bias_ok
             elif mode == "ribbon":
@@ -668,6 +675,33 @@ class MAStrategy:
             return "ma7_ma25_cross"
         return None
 
+    @staticmethod
+    def _macro_gate_for_direction(
+        direction: str,
+        macro_tier: str,
+        vol_recent_avg: float,
+        vol_ma20: float,
+    ) -> Tuple[bool, int, bool, float]:
+        """
+        Compute macro suppression rules for *direction*:
+          Returns (is_blocked, extra_confirm, vol_ok, size_multiplier).
+        """
+        tier = str(macro_tier or "neutral").lower()
+        if (tier == "strong_bullish" and direction == "short") or (
+            tier == "strong_bearish" and direction == "long"
+        ):
+            return True, 0, False, 0.0
+        if (tier == "bullish" and direction == "short") or (
+            tier == "bearish" and direction == "long"
+        ):
+            vol_ok = (
+                True
+                if (math.isnan(vol_recent_avg) or math.isnan(vol_ma20) or vol_ma20 <= 0)
+                else (vol_recent_avg >= 1.1 * vol_ma20)
+            )
+            return False, 1, vol_ok, 0.5
+        return False, 0, True, 1.0
+
     def evaluate_bar(
         self,
         o: float,
@@ -686,6 +720,8 @@ class MAStrategy:
         fast_dir: Optional[str] = None,
         vol_recent_avg: float = math.nan,
         vol_ma20: float = math.nan,
+        macro_tier: str = "neutral",
+        us_session_boost: bool = False,
     ) -> Optional[dict]:
         """
         Single-bar entry signal state machine (identical for live and backtest):
@@ -698,6 +734,9 @@ class MAStrategy:
         m7_0, _m7_1, m7_2 = ma7_seq
         m25_0, _m25_1, m25_2 = ma25_seq
         used_fast_override = False
+        ltf_bias_mult = 3.2 if us_session_boost else ATR_MA25_BIAS_MULT
+        rib_bias_mult = 2.0
+        b_htf_bias_mult = 2.3 if us_session_boost else 1.8
 
         if mode == "ribbon":
             if any(math.isnan(v) for v in (o, h, l, c, m7_0, m7_2, m25_0, m25_2, ma60, atr14)) or c <= 0:
@@ -718,13 +757,22 @@ class MAStrategy:
             if direction != self._last_direction:
                 self.confirm_count = 0
                 self._last_direction = direction
-            eff_rib_confirm = max(1, int(confirm_candles))
+            macro_blocked, extra_c, macro_vol_ok, macro_sz = self._macro_gate_for_direction(
+                direction, macro_tier, vol_recent_avg, vol_ma20
+            )
+            eff_rib_confirm = max(1, int(confirm_candles)) + extra_c
             self.confirm_count = min(self.confirm_count + 1, eff_rib_confirm)
             signal_info = {
                 "direction": direction,
                 "confirm": self.confirm_count,
                 "max_confirm": eff_rib_confirm,
             }
+            if macro_sz < 1.0:
+                signal_info["macro_size_mult"] = macro_sz
+            if us_session_boost:
+                signal_info["us_session_boost"] = True
+            if macro_blocked:
+                return {**signal_info, "pending": True, "pending_reason": "macro_blocked"}
             if self.confirm_count < eff_rib_confirm:
                 return {**signal_info, "pending": True}
 
@@ -733,6 +781,8 @@ class MAStrategy:
                 return {**signal_info, "pending": True, "pending_reason": "traded_cross"}
             if htf_dir != direction:
                 return {**signal_info, "pending": True, "pending_reason": "htf_wait"}
+            if not macro_vol_ok:
+                return {**signal_info, "pending": True, "pending_reason": "macro_vol_wait"}
             if atr14 / c < 0.0009:
                 return {**signal_info, "pending": True, "pending_reason": "low_vol"}
             if abs(m7_2 - m25_2) <= abs(m7_0 - m25_0):
@@ -741,7 +791,7 @@ class MAStrategy:
                 return {**signal_info, "pending": True, "pending_reason": "slope_wait"}
             if direction == "short" and not (m7_2 < m7_0 and m25_2 < m25_0):
                 return {**signal_info, "pending": True, "pending_reason": "slope_wait"}
-            if self.check_overextended_scalars(c, m25_2, atr14, atr_mult=2.0):
+            if self.check_overextended_scalars(c, m25_2, atr14, atr_mult=rib_bias_mult):
                 return {**signal_info, "pending": True, "pending_reason": "bias_wait"}
             if self.check_false_breakout_scalars(o, h, l, c, direction=direction):
                 return {**signal_info, "pending": True, "blocked_by_wick": True, "pending_reason": "wick_wait"}
@@ -755,7 +805,7 @@ class MAStrategy:
             if htf_dir is not None and htf_dir != direction:
                 self.reset()
                 return None
-            if self.check_overextended_scalars(c, m25_2, atr14):
+            if self.check_overextended_scalars(c, m25_2, atr14, atr_mult=ltf_bias_mult):
                 self.reset()
                 return None
         else:
@@ -771,7 +821,7 @@ class MAStrategy:
                         and (c > m7_2 > m25_2 > ma60)
                         and (m7_2 > m7_0)
                         and (m25_2 > m25_0)
-                        and not self.check_overextended_scalars(c, m25_2, atr14)
+                        and not self.check_overextended_scalars(c, m25_2, atr14, atr_mult=ltf_bias_mult)
                     ):
                         direction = "long"
                     elif (
@@ -779,16 +829,16 @@ class MAStrategy:
                         and (c < m7_2 < m25_2 < ma60)
                         and (m7_2 < m7_0)
                         and (m25_2 < m25_0)
-                        and not self.check_overextended_scalars(c, m25_2, atr14)
+                        and not self.check_overextended_scalars(c, m25_2, atr14, atr_mult=ltf_bias_mult)
                     ):
                         direction = "short"
                 else:  # breakout (Plan B)
                     htf_bias_ok = (
                         True
                         if (math.isnan(htf_ma25) or math.isnan(htf_atr14) or htf_atr14 <= 0)
-                        else (abs(c - htf_ma25) <= 1.8 * htf_atr14)
+                        else (abs(c - htf_ma25) <= b_htf_bias_mult * htf_atr14)
                     )
-                    ltf_bias_ok = not self.check_overextended_scalars(c, m25_2, atr14)
+                    ltf_bias_ok = not self.check_overextended_scalars(c, m25_2, atr14, atr_mult=ltf_bias_mult)
                     vol_ok = (
                         True
                         if (math.isnan(vol_recent_avg) or math.isnan(vol_ma20) or vol_ma20 <= 0)
@@ -812,7 +862,11 @@ class MAStrategy:
             self.confirm_count = 0
             self._last_direction = direction
 
-        eff_confirm = min(confirm_candles, 2) if used_fast_override else max(1, int(confirm_candles))
+        macro_blocked, extra_c, macro_vol_ok, macro_sz = self._macro_gate_for_direction(
+            direction, macro_tier, vol_recent_avg, vol_ma20
+        )
+        base_confirm = min(confirm_candles, 2) if used_fast_override else max(1, int(confirm_candles))
+        eff_confirm = base_confirm + extra_c
         self.confirm_count = min(self.confirm_count + 1, eff_confirm)
 
         signal_info = {
@@ -822,9 +876,19 @@ class MAStrategy:
         }
         if used_fast_override:
             signal_info["fast_momentum"] = True
+        if macro_sz < 1.0:
+            signal_info["macro_size_mult"] = macro_sz
+        if us_session_boost:
+            signal_info["us_session_boost"] = True
+
+        if macro_blocked:
+            return {**signal_info, "pending": True, "pending_reason": "macro_blocked"}
 
         if self.confirm_count < eff_confirm:
             return {**signal_info, "pending": True}
+
+        if not macro_vol_ok:
+            return {**signal_info, "pending": True, "pending_reason": "macro_vol_wait"}
 
         # Entry-bar-only adverse-wick check: blocks entry on THIS bar without resetting confirm_count
         if self.check_false_breakout_scalars(o, h, l, c, direction=direction):
@@ -911,6 +975,8 @@ class MAStrategy:
         df_htf: Optional[pd.DataFrame],
         confirm_candles: int = 2,
         strategy_mode: Optional[str] = None,
+        macro_tier: str = "neutral",
+        us_session_boost: bool = False,
     ) -> Optional[dict]:
         if df_1m is None or len(df_1m) < 3:
             self.reset()
@@ -952,6 +1018,7 @@ class MAStrategy:
                     htf_atr14=htf_atr14,
                     strategy_mode=mode,
                     htf_ma99=htf_ma99,
+                    us_session_boost=us_session_boost,
                 )
 
         ma7_s = df_1m["ma7"].iloc[-3:]
@@ -985,6 +1052,7 @@ class MAStrategy:
                 strategy_mode=mode,
                 htf_ma200=htf_ma200,
                 htf_ma99=htf_ma99,
+                us_session_boost=us_session_boost,
             )
 
         return self.evaluate_bar(
@@ -1004,6 +1072,8 @@ class MAStrategy:
             fast_dir=fast_dir,
             vol_recent_avg=vol_recent3,
             vol_ma20=vol_prior20,
+            macro_tier=macro_tier,
+            us_session_boost=us_session_boost,
         )
 
     def check_exit(self, df: pd.DataFrame, position: dict, is_htf_rail: bool = False) -> Optional[str]:

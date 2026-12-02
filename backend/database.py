@@ -308,6 +308,24 @@ class CachedKline(Base):
     )
 
 
+class MacroSeriesCache(Base):
+    """Local SQLite persistent storage for macro indicators (DXY, NQ=F, EURUSDT, F&G, Funding)."""
+    __tablename__ = "macro_series_cache"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    series_key = Column(String(32), nullable=False)
+    timestamp_ms = Column(Integer, nullable=False)
+    open = Column(Float, nullable=True)
+    high = Column(Float, nullable=True)
+    low = Column(Float, nullable=True)
+    close = Column(Float, nullable=False)
+    aux_value = Column(Float, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("series_key", "timestamp_ms", name="uix_macro_series_ts"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -327,6 +345,10 @@ DEFAULT_SETTINGS = {
     "anomaly_amp_threshold_pct": "20",
     "anomaly_min_quote_vol_usdt": "10000000",
     "anomaly_cooldown_minutes": "15",
+    "macro_filter_enabled": "1",
+    "us_session_boost_enabled": "1",
+    "macro_override_mode": "auto",
+    "macro_override_until": "0",
 }
 
 
