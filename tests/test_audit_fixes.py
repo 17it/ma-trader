@@ -1988,6 +1988,18 @@ class TestZFourthAuditFixes(unittest.TestCase):
         self.assertEqual(triggered[0]["symbol"], "RIVERUSDT")
         self.assertAlmostEqual(triggered[0]["amp_pct"], 10.0, places=2)
         mock_send.assert_awaited_once()
+        sent_msg = mock_send.await_args.args[0]
+        self.assertIn("建议方向", sent_msg)
+        self.assertIn("逻辑", sent_msg)
+
+        # Microstructure suggestion rule: pump + deep futures discount -> warn against shorting
+        from market_anomaly import _build_anomaly_suggestion
+        sug_meme = _build_anomaly_suggestion(
+            {"direction": "up", "price": 0.0004428, "win_low": 0.000288, "win_high": 0.000487},
+            {"spot_price": 0.000596, "funding_rate": -0.005085},
+        )
+        self.assertIn("严禁摸顶做空", sug_meme["action"])
+        self.assertLess(sug_meme["basis_pct"], -20.0)
 
 
 def tearDownModule():

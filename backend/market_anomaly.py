@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 FUTURES_MINI_TICKER_ALL_URL = "wss://fstream.binance.com/ws/!miniTicker@arr"
 FUTURES_REST_24HR_URL = "https://fapi.binance.com/fapi/v1/ticker/24hr"
+FUTURES_PREMIUM_URL = "https://fapi.binance.com/fapi/v1/premiumIndex"
+FUTURES_OI_URL = "https://fapi.binance.com/fapi/v1/openInterest"
+SPOT_TICKER_URL = "https://api.binance.com/api/v3/ticker/price"
 _SCAN_INTERVAL_SEC = 5.0
 _WS_FRAME_TIMEOUT_SEC = 15.0
 _REST_FALLBACK_DURATION_SEC = 180.0
@@ -45,6 +48,67 @@ def _format_price(price: float) -> str:
     if price >= 1:
         return f"{price:.4f}"
     return f"{price:.6f}".rstrip("0").rstrip(".") or "0"
+
+
+def _build_anomaly_suggestion(item: dict, ctx: Optional[dict] = None) -> dict:
+    """
+    Generate a rule-based directional & risk-control suggestion from 5m price action
+    plus live Futures/Spot basis, funding rate, and open interest microstructure.
+    """
+    ctx = ctx or {}
+    direction = item.get("direction", "up")
+    price = float(item.get("price") or 0.0)
+    win_low = float(item.get("win_low") or 0.0)
+    win_high = float(item.get("win_high") or 0.0)
+    span = max(0.0, win_high - win_low)
+
+    spot_price = ctx.get("spot_price")
+    index_price = ctx.get("index_price")
+    ref_spot = spot_price if (spot_price and spot_price > 0) else index_price
+    basis_pct = ((price - ref_spot) / ref_spot * 100.0) if (ref_spot and ref_spot > 0 and price > 0) else None
+    funding_rate = ctx.get("funding_rate")
+    funding_pct = (funding_rate * 100.0) if funding_rate is not None else None
+    oi_usdt = ctx.get("oi_usdt")
+
+    retrace_from_high = ((win_high - price) / span * 100.0) if span > 0 else 0.0
+    bounce_from_low = ((price - win_low) / span * 100.0) if span > 0 else 0.0
+
+    if direction == "up":
+        if (basis_pct is not None and basis_pct <= -3.0) or (funding_pct is not None and funding_pct <= -0.15):
+            action = "谨慎偏多 / 严禁摸顶做空（防逼空）"
+            reason = "合约较现货深度贴水或负费率过高，现货买盘/上币预期领涨，空头极易被向现货指数暴力挤压"
+        elif (basis_pct is not None and basis_pct >= 3.0) and (funding_pct is not None and funding_pct >= 0.10):
+            action = "警惕追高 / 转弱可轻仓试空"
+            reason = "合约高溢价追多拥挤且多头费率偏高，谨防获利盘集中回吐踩踏"
+        elif retrace_from_high >= 40.0:
+            action = "观望 / 跌破起涨中枢可轻仓短空"
+            reason = f"冲高后已回吐 {retrace_from_high:.0f}%，上方抛压较重，不宜盲目追多"
+        else:
+            action = "顺势轻仓偏多（不追高，等小回踩企稳）"
+            reason = "短时买盘动能占优且盘口未见极端过热，等 1m/5m 回踩不破再顺势跟进"
+    else:
+        if (basis_pct is not None and basis_pct >= 3.0) or (funding_pct is not None and funding_pct >= 0.15):
+            action = "谨慎偏空 / 严禁盲目抄底"
+            reason = "现货抛压更重且合约仍偏高溢价，多头尚未出清，谨防二次下杀"
+        elif bounce_from_low >= 40.0 or (funding_pct is not None and funding_pct <= -0.25):
+            action = "不追空 / 企稳可轻仓博反弹"
+            reason = (
+                f"下探后已反抽 {bounce_from_low:.0f}%，下方承接明显，谨防 V 反扫空"
+                if bounce_from_low >= 40.0
+                else "空头费率极度拥挤，谨防超跌空头回补反弹"
+            )
+        else:
+            action = "顺势轻仓偏空（等反抽受阻后再跟）"
+            reason = "空头动能占优，避免接飞刀，关注反抽均线受阻后的顺势机会"
+
+    return {
+        "action": action,
+        "reason": reason,
+        "basis_pct": round(basis_pct, 2) if basis_pct is not None else None,
+        "funding_pct": round(funding_pct, 4) if funding_pct is not None else None,
+        "spot_price": spot_price,
+        "oi_usdt": oi_usdt,
+    }
 
 
 class MarketAnomalyMonitor:
@@ -385,8 +449,42 @@ class MarketAnomalyMonitor:
 
         return triggered
 
+    async def _fetch_symbol_microstructure(self, symbol: str, price: float, proxy: Optional[str] = None) -> dict:
+        """Fetch live Futures premium/funding, Spot price, and Open Interest with fast 3s timeout."""
+        norm_proxy = _normalize_httpx_proxy(proxy or self._proxy)
+        kwargs: Dict[str, Any] = {"timeout": 3.0}
+        if norm_proxy:
+            kwargs["proxy"] = norm_proxy
+
+        out: Dict[str, Any] = {}
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                r_prem, r_spot, r_oi = await asyncio.gather(
+                    client.get(FUTURES_PREMIUM_URL, params={"symbol": symbol}),
+                    client.get(SPOT_TICKER_URL, params={"symbol": symbol}),
+                    client.get(FUTURES_OI_URL, params={"symbol": symbol}),
+                    return_exceptions=True,
+                )
+            if not isinstance(r_prem, Exception) and r_prem.status_code == 200:
+                pj = r_prem.json()
+                if pj.get("indexPrice"):
+                    out["index_price"] = float(pj["indexPrice"])
+                if pj.get("lastFundingRate") is not None:
+                    out["funding_rate"] = float(pj["lastFundingRate"])
+            if not isinstance(r_spot, Exception) and r_spot.status_code == 200:
+                sj = r_spot.json()
+                if sj.get("price"):
+                    out["spot_price"] = float(sj["price"])
+            if not isinstance(r_oi, Exception) and r_oi.status_code == 200:
+                oj = r_oi.json()
+                if oj.get("openInterest") and price > 0:
+                    out["oi_usdt"] = float(oj["openInterest"]) * price
+        except Exception as exc:
+            logger.debug("Microstructure fetch skipped for %s: %s", symbol, exc)
+        return out
+
     async def _dispatch_alerts(self, triggered: List[dict], cfg: dict) -> None:
-        """Send Telegram notifications with bounded concurrency so slow HTTP never stalls 5s sampling."""
+        """Enrich triggered anomalies with basis/funding suggestion and send TG notifications."""
         notifier = TelegramNotifier(
             token=cfg["tg_token"],
             chat_id=cfg["tg_chat_id"],
@@ -394,8 +492,24 @@ class MarketAnomalyMonitor:
         )
 
         async def _send_one(item: dict) -> None:
+            ctx = await self._fetch_symbol_microstructure(item["symbol"], float(item.get("price") or 0.0), cfg.get("proxy"))
+            sug = _build_anomaly_suggestion(item, ctx)
+            item["suggestion"] = sug
+
             trend = item.get("trend_label") or ("📈 急涨" if item["net_change_pct"] >= 0 else "📉 急跌")
             sign = "+" if item["net_change_pct"] >= 0 else ""
+
+            micro_parts = []
+            if sug["basis_pct"] is not None:
+                b_sign = "+" if sug["basis_pct"] >= 0 else ""
+                micro_parts.append(f"期现基差 `{b_sign}{sug['basis_pct']:.2f}%`")
+            if sug["funding_pct"] is not None:
+                f_sign = "+" if sug["funding_pct"] >= 0 else ""
+                micro_parts.append(f"费率 `{f_sign}{sug['funding_pct']:.4f}%`")
+            if sug["oi_usdt"] is not None:
+                micro_parts.append(f"持仓 `{_format_usdt_compact(sug['oi_usdt'])}`")
+            micro_line = f"\n盘口透视: {' | '.join(micro_parts)}" if micro_parts else ""
+
             msg = (
                 f"⚡ *全市场振幅异动提醒*\n"
                 f"币种: `{item['symbol']}` ({trend})\n"
@@ -404,6 +518,10 @@ class MarketAnomalyMonitor:
                 f"当前价格: `{_format_price(item['price'])}` "
                 f"(低 `{_format_price(item['win_low'])}` / 高 `{_format_price(item['win_high'])}`)\n"
                 f"24h 成交额: `{_format_usdt_compact(item['quote_vol_24h'])}`"
+                f"{micro_line}\n"
+                f"🧭 建议方向: *{sug['action']}*\n"
+                f"💡 逻辑: {sug['reason']}\n"
+                f"⚠️ _异动币波动剧烈，仅供参考，务必轻仓并设止损_"
             )
             async with self._send_sem:
                 try:
