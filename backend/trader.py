@@ -758,6 +758,7 @@ class TradingBot:
                     )
 
                     if signal is None:
+                        _RECENT_SIGNAL_EVENTS.pop(sig_event_key, None)
                         if self.confirm_counts.get(symbol, 0) != 0:
                             self.confirm_counts[symbol] = 0
                             self.broadcast({
@@ -769,10 +770,17 @@ class TradingBot:
                             })
                     elif signal.get("pending"):
                         self.confirm_counts[symbol] = signal["confirm"]
+                        pending_reason = signal.get("pending_reason")
+                        is_full_confirm_hold = (
+                            int(signal.get("confirm", 0)) >= int(signal.get("max_confirm", 2))
+                            and bool(pending_reason)
+                        )
                         sig_fp = (
-                            str(closed_candle_ts),
+                            "held" if is_full_confirm_hold else str(closed_candle_ts),
                             signal["direction"],
                             signal["confirm"],
+                            signal["max_confirm"],
+                            pending_reason,
                             bool(signal.get("blocked_by_wick")),
                         )
                         if _RECENT_SIGNAL_EVENTS.get(sig_event_key) != sig_fp:
@@ -785,6 +793,8 @@ class TradingBot:
                                 "direction": signal["direction"],
                                 "confirm": signal["confirm"],
                                 "max_confirm": signal["max_confirm"],
+                                "pending": True,
+                                "pending_reason": pending_reason,
                                 "blocked_by_wick": bool(signal.get("blocked_by_wick")),
                             })
                     else:
@@ -1731,11 +1741,26 @@ class TradingBot:
                 direction = str(message.get("direction") or "").upper()
                 confirm = message.get("confirm", 0)
                 max_c = message.get("max_confirm", 2)
-                suffix = "（反向长影线拦截，暂缓开仓）" if message.get("blocked_by_wick") else ""
+                smode = str(message.get("strategy_mode") or "").lower()
+                mode_tag = f"·{STRATEGY_SHORT_NAMES[smode]}" if smode in STRATEGY_SHORT_NAMES else ""
+                p_reason = str(message.get("pending_reason") or "")
+                reason_map = {
+                    "htf_wait": "等待大周期趋势共振，暂缓开仓",
+                    "traded_cross": "本轮均线交叉已交易，等待重新交叉",
+                    "low_vol": "ATR波幅过低过滤，暂缓开仓",
+                    "spread_wait": "均线开口未发散，暂缓开仓",
+                    "slope_wait": "均线斜率未共振，暂缓开仓",
+                    "bias_wait": "偏离均线过大防追单，暂缓开仓",
+                    "wick_wait": "反向长影线拦截，暂缓开仓",
+                }
+                if p_reason in reason_map:
+                    suffix = f"（{reason_map[p_reason]}）"
+                else:
+                    suffix = "（反向长影线拦截，暂缓开仓）" if message.get("blocked_by_wick") else ""
                 cd_left = int(message.get("cooldown_left_min") or 0)
                 if cd_left > 0:
                     suffix += f"（平仓冷却剩余 {cd_left}m，暂缓开仓）"
-                log_msg = f"[信号] {log_symbol} {direction} 确认 {confirm}/{max_c}{suffix}"
+                log_msg = f"[信号{mode_tag}] {log_symbol} {direction} 确认 {confirm}/{max_c}{suffix}"
                 log_level = "info"
             elif mtype == "log":
                 text_msg = str(message.get("message") or "").strip()

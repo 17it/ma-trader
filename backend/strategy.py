@@ -385,7 +385,12 @@ class MAStrategy:
 
         if vol_recent5_avg < min_vol_mult * vol_ma20:
             return None
-        if abs(c - m25_2) > max_bias_mult * atr14:
+        # Guard against "low-ATR squeeze trap": after a tight consolidation range shrinks 1m ATR14,
+        # apply a percentage floor (0.08% normally; 0.15% on >=10x climax volume breakouts) so genuine
+        # high-volume waterfall/breakout bars aren't misclassified as flash-spike needles.
+        bias_floor_pct = 0.0015 if vol_recent5_avg >= 10.0 * vol_ma20 else 0.0008
+        eff_bias_atr = max(atr14, abs(c) * bias_floor_pct)
+        if abs(c - m25_2) > max_bias_mult * eff_bias_atr:
             return None
 
         bull_bars = sum(1 for ro, rc in zip(recent_opens[-4:], recent_closes[-4:]) if rc > ro)
@@ -521,8 +526,28 @@ class MAStrategy:
                 h_long = h_long and (htf_close > macro_ma)
                 h_short = h_short and (htf_close < macro_ma)
         elif not math.isnan(htf_ma200):
-            h_long = h_long and (htf_close > htf_ma200) and (htf_ma60 > htf_ma200)
-            h_short = h_short and (htf_close < htf_ma200) and (htf_ma60 < htf_ma200)
+            # Allow decisive macro trend reversals before slow HTF MA60 physically crosses MA200 when:
+            # close & MA7 already crossed MA200, MA25 crossed MA99, HTF spread >= 3.8*ATR, and MA60 2-bar slope >= 0.22*ATR.
+            has_macro_stats = (
+                not math.isnan(htf_atr14)
+                and htf_atr14 > 0
+                and not math.isnan(htf_ma99)
+                and abs(htf_ma7 - htf_ma60) >= 3.8 * htf_atr14
+            )
+            early_long_rev = (
+                has_macro_stats
+                and (htf_ma25 > htf_ma99)
+                and (htf_ma7 > htf_ma200)
+                and ((htf_ma60 - htf_ma60_prev2) >= 0.22 * htf_atr14)
+            )
+            early_short_rev = (
+                has_macro_stats
+                and (htf_ma25 < htf_ma99)
+                and (htf_ma7 < htf_ma200)
+                and ((htf_ma60_prev2 - htf_ma60) >= 0.22 * htf_atr14)
+            )
+            h_long = h_long and (htf_close > htf_ma200) and ((htf_ma60 > htf_ma200) or early_long_rev)
+            h_short = h_short and (htf_close < htf_ma200) and ((htf_ma60 < htf_ma200) or early_short_rev)
 
         if not math.isnan(htf_atr14) and htf_atr14 > 0:
             if mode == "breakout":
@@ -705,21 +730,21 @@ class MAStrategy:
 
             # Entry-readiness filters on confirmed ribbon streak (without resetting streak count)
             if self._ribbon_traded_cross_dir == direction:
-                return {**signal_info, "pending": True}
+                return {**signal_info, "pending": True, "pending_reason": "traded_cross"}
             if htf_dir != direction:
-                return {**signal_info, "pending": True}
+                return {**signal_info, "pending": True, "pending_reason": "htf_wait"}
             if atr14 / c < 0.0009:
-                return {**signal_info, "pending": True}
+                return {**signal_info, "pending": True, "pending_reason": "low_vol"}
             if abs(m7_2 - m25_2) <= abs(m7_0 - m25_0):
-                return {**signal_info, "pending": True}
+                return {**signal_info, "pending": True, "pending_reason": "spread_wait"}
             if direction == "long" and not (m7_2 > m7_0 and m25_2 > m25_0):
-                return {**signal_info, "pending": True}
+                return {**signal_info, "pending": True, "pending_reason": "slope_wait"}
             if direction == "short" and not (m7_2 < m7_0 and m25_2 < m25_0):
-                return {**signal_info, "pending": True}
+                return {**signal_info, "pending": True, "pending_reason": "slope_wait"}
             if self.check_overextended_scalars(c, m25_2, atr14, atr_mult=2.0):
-                return {**signal_info, "pending": True}
+                return {**signal_info, "pending": True, "pending_reason": "bias_wait"}
             if self.check_false_breakout_scalars(o, h, l, c, direction=direction):
-                return {**signal_info, "pending": True, "blocked_by_wick": True}
+                return {**signal_info, "pending": True, "blocked_by_wick": True, "pending_reason": "wick_wait"}
             return signal_info
 
         if mode == "classic":
@@ -803,7 +828,7 @@ class MAStrategy:
 
         # Entry-bar-only adverse-wick check: blocks entry on THIS bar without resetting confirm_count
         if self.check_false_breakout_scalars(o, h, l, c, direction=direction):
-            return {**signal_info, "pending": True, "blocked_by_wick": True}
+            return {**signal_info, "pending": True, "blocked_by_wick": True, "pending_reason": "wick_wait"}
 
         return signal_info
 

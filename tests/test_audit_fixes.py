@@ -1824,6 +1824,124 @@ class TestZFourthAuditFixes(unittest.TestCase):
 
             client.post("/api/trades/clear", headers=headers)
 
+    def test_squeeze_waterfall_early_htf_reversal_and_signal_log_reason(self):
+        # 1. Climax-volume (>=10x) waterfall after tight 1m ATR compression triggers fast short
+        climax_short = MAStrategy.check_fast_momentum_scalars(
+            o=59845.9,
+            c=59776.4,
+            ma7_seq=(60111.9, 60060.0, 59997.6),
+            ma25_seq=(60214.7, 60197.0, 60177.1),
+            ma60=60250.7,
+            atr14=68.2,  # raw bias = 400.7 / 68.2 = 5.87x ATR (>5.3x raw, but <=5.3x 0.15% climax floor)
+            htf_ma60=60774.0,
+            recent_opens=(60139.9, 59834.9, 59918.1, 59845.9),
+            recent_closes=(59834.9, 59918.1, 59846.1, 59776.4),
+            close_prev5=60218.1,
+            vol_recent5_avg=1600.0,
+            vol_ma20=100.0,
+            strategy_mode="balanced",
+            htf_ma200=59942.0,
+            htf_ma99=60450.0,
+        )
+        self.assertEqual(climax_short, "short")
+
+        # Same extreme bias WITHOUT climax volume (<10x) is still blocked as anti-chasing needle
+        non_climax = MAStrategy.check_fast_momentum_scalars(
+            o=59845.9,
+            c=59776.4,
+            ma7_seq=(60111.9, 60060.0, 59997.6),
+            ma25_seq=(60214.7, 60197.0, 60177.1),
+            ma60=60250.7,
+            atr14=68.2,
+            htf_ma60=60774.0,
+            recent_opens=(60139.9, 59834.9, 59918.1, 59845.9),
+            recent_closes=(59834.9, 59918.1, 59846.1, 59776.4),
+            close_prev5=60218.1,
+            vol_recent5_avg=250.0,
+            vol_ma20=100.0,
+            strategy_mode="balanced",
+            htf_ma200=59942.0,
+            htf_ma99=60450.0,
+        )
+        self.assertIsNone(non_climax)
+
+        # 2. Decisive macro reversal before slow HTF MA60 crosses MA200 unlocks balanced/ribbon HTF gate
+        early_rev_dir = MAStrategy.check_htf_mode_scalars(
+            ltf_close=59650.0,
+            htf_close=59650.0,
+            htf_ma7=59700.0,
+            htf_ma25=60150.0,
+            htf_ma25_prev2=60250.0,
+            htf_ma60=60550.0,
+            htf_ma60_prev2=60600.0,  # falling by 50 >= 0.22 * 180 (39.6)
+            htf_ma200=59950.0,       # MA60 still above MA200, but C & MA7 < MA200 and MA25 < MA99
+            htf_atr14=180.0,         # |59700 - 60550| = 850 >= 3.8 * 180 (684)
+            strategy_mode="balanced",
+            htf_ma99=60480.0,
+        )
+        self.assertEqual(early_rev_dir, "short")
+
+        # Weak/shallow drift where MA25 hasn't crossed MA99 stays None
+        weak_drift = MAStrategy.check_htf_mode_scalars(
+            ltf_close=59850.0,
+            htf_close=59850.0,
+            htf_ma7=59900.0,
+            htf_ma25=60500.0,
+            htf_ma25_prev2=60520.0,
+            htf_ma60=60550.0,
+            htf_ma60_prev2=60560.0,
+            htf_ma200=59950.0,
+            htf_atr14=180.0,
+            strategy_mode="balanced",
+            htf_ma99=60480.0,
+        )
+        self.assertIsNone(weak_drift)
+
+        # 3. Ribbon 2/2 pending attaches pending_reason='htf_wait' and formats strategy + reason in SystemLog
+        st_rib = MAStrategy(strategy_mode="ribbon")
+        for _ in range(2):
+            rib_sig = st_rib.evaluate_bar(
+                o=60500.0, h=60510.0, l=60450.0, c=60460.0,
+                ma7_seq=(60520.0, 60505.0, 60490.0),
+                ma25_seq=(60560.0, 60550.0, 60540.0),
+                ma60=60600.0,
+                atr14=80.0,
+                htf_dir=None,
+                confirm_candles=2,
+                strategy_mode="ribbon",
+            )
+        self.assertTrue(rib_sig.get("pending"))
+        self.assertEqual(rib_sig.get("pending_reason"), "htf_wait")
+
+        bot = TradingBot(
+            db_session_factory=db_mod.SessionLocal,
+            data_feed=MagicMock(),
+            executor=MagicMock(),
+            notifier=MagicMock(),
+            ws_streamer=MagicMock(),
+            is_paper=True,
+            fixed_strategy_mode="ribbon",
+        )
+        bot.broadcast({
+            "type": "signal",
+            "symbol": "BTCUSDT",
+            "strategy_mode": "ribbon",
+            "is_paper": True,
+            "direction": "short",
+            "confirm": 2,
+            "max_confirm": 2,
+            "pending": True,
+            "pending_reason": "htf_wait",
+        })
+        db = db_mod.SessionLocal()
+        try:
+            latest_log = db.query(db_mod.SystemLog).order_by(db_mod.SystemLog.id.desc()).first()
+            self.assertIsNotNone(latest_log)
+            self.assertIn("[信号·方案C]", latest_log.message)
+            self.assertIn("等待大周期趋势共振", latest_log.message)
+        finally:
+            db.close()
+
 
 def tearDownModule():
     db_mod.engine.dispose()

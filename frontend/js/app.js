@@ -1625,10 +1625,15 @@ const AppController = (() => {
     const maxConf = top.max_confirm || 2;
     const pct = Math.min(100, Math.round((top.confirm / maxConf) * 100));
     const modePrefix = (IS_DEMO && top.strategy_mode) ? `[${_strategyShortLabel(top.strategy_mode)}] ` : '';
+    const waitHint = (top.pending && top.confirm >= maxConf && top.pending_reason === 'htf_wait')
+      ? ' <small class="text-warning">(待大周期共振)</small>'
+      : (top.pending && top.confirm >= maxConf && top.pending_reason)
+        ? ' <small class="text-warning">(过滤待命)</small>'
+        : '';
     const extraCnt = entries.length > 1 ? ` <small class="text-secondary">(+${entries.length - 1})</small>` : '';
 
     if (info) {
-      info.innerHTML = `${modePrefix}<span class="${isLong ? 'text-success' : 'text-danger'} fw-bold">${dirText}</span> 确认 ${top.confirm}/${maxConf}${extraCnt}`;
+      info.innerHTML = `${modePrefix}<span class="${isLong ? 'text-success' : 'text-danger'} fw-bold">${dirText}</span> 确认 ${top.confirm}/${maxConf}${waitHint}${extraCnt}`;
     }
     if (wrap) wrap.style.setProperty('display', 'flex', 'important');
     if (bar) {
@@ -2431,11 +2436,22 @@ const AppController = (() => {
           direction: msg.direction,
           confirm: msg.confirm,
           max_confirm: msg.max_confirm || 2,
+          pending: Boolean(msg.pending),
+          pending_reason: msg.pending_reason || '',
         };
         if (msg.symbol === state.currentSymbol) {
           _renderActiveSignalForCurrentSymbol();
         }
-        let suffix = msg.blocked_by_wick ? '（反向长影线过滤，等待下一根确认）' : '';
+        const pendingReasonMap = {
+          htf_wait: '（等待大周期趋势共振，暂缓开仓）',
+          traded_cross: '（本轮均线交叉已交易，等待重新交叉）',
+          low_vol: '（ATR波幅过低过滤，暂缓开仓）',
+          spread_wait: '（均线开口未发散，暂缓开仓）',
+          slope_wait: '（均线斜率未共振，暂缓开仓）',
+          bias_wait: '（偏离均线过大防追单，暂缓开仓）',
+          wick_wait: '（反向长影线过滤，等待下一根确认）',
+        };
+        let suffix = pendingReasonMap[msg.pending_reason] || (msg.blocked_by_wick ? '（反向长影线过滤，等待下一根确认）' : '');
         if (msg.cooldown_left_min && msg.cooldown_left_min > 0) {
           suffix += `（平仓冷却剩余 ${msg.cooldown_left_min}m，暂缓开仓）`;
         }
