@@ -1942,6 +1942,53 @@ class TestZFourthAuditFixes(unittest.TestCase):
         finally:
             db.close()
 
+    def test_market_anomaly_ws_stall_rest_fallback(self):
+        from unittest.mock import AsyncMock, patch
+        from config import ConfigManager
+        from market_anomaly import MarketAnomalyMonitor
+
+        cfg_mgr = ConfigManager(ttl_seconds=0)
+        cfg_mgr.set("anomaly_alert_enabled", "1")
+        cfg_mgr.set("anomaly_amp_threshold_pct", "8")
+        cfg_mgr.set("anomaly_min_quote_vol_usdt", "10000000")
+
+        mon = MarketAnomalyMonitor(cfg_mgr)
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = [
+            {"symbol": "BTCUSDT", "lastPrice": "60000.0", "quoteVolume": "500000000"},
+            {"symbol": "RIVERUSDT", "lastPrice": "10.0", "quoteVolume": "25000000"},
+        ]
+
+        fake_client = MagicMock()
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=False)
+        fake_client.get = AsyncMock(return_value=fake_resp)
+
+        with patch("market_anomaly.httpx.AsyncClient", return_value=fake_client):
+            cnt = asyncio.run(mon._poll_futures_rest_once())
+
+        self.assertEqual(cnt, 2)
+        self.assertTrue(mon.ws_connected)
+        self.assertEqual(mon.data_source, "rest_futures")
+        self.assertIn("RIVERUSDT", mon._latest_ticks)
+
+        # Feed a +10% spike via REST fallback and confirm alert triggers at 8% threshold
+        fake_resp.json.return_value = [
+            {"symbol": "BTCUSDT", "lastPrice": "60050.0", "quoteVolume": "500000000"},
+            {"symbol": "RIVERUSDT", "lastPrice": "11.0", "quoteVolume": "26000000"},
+        ]
+        with patch("market_anomaly.httpx.AsyncClient", return_value=fake_client):
+            asyncio.run(mon._poll_futures_rest_once())
+
+        with patch("market_anomaly.TelegramNotifier.send", new_callable=AsyncMock, return_value=True) as mock_send:
+            triggered = asyncio.run(mon.scan_once(now_ts=time.time() + 5.0))
+        self.assertEqual(len(triggered), 1)
+        self.assertEqual(triggered[0]["symbol"], "RIVERUSDT")
+        self.assertAlmostEqual(triggered[0]["amp_pct"], 10.0, places=2)
+        mock_send.assert_awaited_once()
+
 
 def tearDownModule():
     db_mod.engine.dispose()

@@ -14,16 +14,21 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+import httpx
 import websockets
 
 from binance_ws import _WS_SUPPORTS_PROXY, _normalize_ws_proxy
 from config import ConfigManager
+from data_feed import _normalize_httpx_proxy
 from notifier import TelegramNotifier
 
 logger = logging.getLogger(__name__)
 
 FUTURES_MINI_TICKER_ALL_URL = "wss://fstream.binance.com/ws/!miniTicker@arr"
+FUTURES_REST_24HR_URL = "https://fapi.binance.com/fapi/v1/ticker/24hr"
 _SCAN_INTERVAL_SEC = 5.0
+_WS_FRAME_TIMEOUT_SEC = 15.0
+_REST_FALLBACK_DURATION_SEC = 180.0
 
 
 def _format_usdt_compact(amount: float) -> str:
@@ -66,6 +71,9 @@ class MarketAnomalyMonitor:
         self.recent_alerts: Deque[dict] = deque(maxlen=50)
         self.top_movers: List[dict] = []
         self.ws_connected: bool = False
+        self.data_source: str = "disconnected"
+        self._last_frame_ts: float = 0.0
+        self._rest_fallback_until: float = 0.0
 
     def _read_settings(self) -> dict:
         raw = self.config.get_all_cached() if self.config else {}
@@ -88,7 +96,7 @@ class MarketAnomalyMonitor:
         return {
             "enabled": enabled,
             "window_minutes": int(_num("anomaly_window_minutes", 5, 1, 60)),
-            "amp_threshold_pct": _num("anomaly_amp_threshold_pct", 20.0, 0.5, 500.0),
+            "amp_threshold_pct": _num("anomaly_amp_threshold_pct", 8.0, 0.5, 500.0),
             "min_quote_vol_usdt": _num("anomaly_min_quote_vol_usdt", 10_000_000.0, 0.0, 1e11),
             "cooldown_minutes": int(_num("anomaly_cooldown_minutes", 15, 1, 1440)),
             "tg_token": tg_token,
@@ -100,6 +108,7 @@ class MarketAnomalyMonitor:
         new_proxy = _normalize_ws_proxy(proxy)
         if new_proxy != self._proxy:
             self._proxy = new_proxy
+            self._rest_fallback_until = 0.0
             if self._running and self._ws_task and not self._ws_task.done():
                 self._ws_task.cancel()
                 self._ws_task = asyncio.create_task(self._ws_loop(), name="market-anomaly-ws")
@@ -159,13 +168,56 @@ class MarketAnomalyMonitor:
             count += 1
         return count
 
+    async def _poll_futures_rest_once(self, proxy: Optional[str] = None) -> int:
+        """Fetch all USDT-M Futures 24hr tickers via REST when WS stream is stalled or geo-blocked."""
+        norm_proxy = _normalize_httpx_proxy(proxy or self._proxy)
+        candidates = [norm_proxy, None] if norm_proxy else [None]
+        for cand in candidates:
+            try:
+                kwargs: Dict[str, Any] = {"timeout": 8.0}
+                if cand:
+                    kwargs["proxy"] = cand
+                async with httpx.AsyncClient(**kwargs) as client:
+                    resp = await client.get(FUTURES_REST_24HR_URL)
+                if resp.status_code != 200:
+                    continue
+                raw = resp.json()
+                if not isinstance(raw, list):
+                    continue
+                adapted = [
+                    {
+                        "s": row.get("symbol"),
+                        "c": row.get("lastPrice"),
+                        "q": row.get("quoteVolume"),
+                    }
+                    for row in raw
+                    if isinstance(row, dict)
+                ]
+                cnt = self._ingest_mini_tickers(adapted)
+                if cnt > 0:
+                    self._last_frame_ts = time.time()
+                    self.ws_connected = True
+                    self.data_source = "rest_futures"
+                    return cnt
+            except Exception as exc:
+                logger.debug("MarketAnomalyMonitor REST fallback error: %s", exc)
+        self.ws_connected = False
+        self.data_source = "disconnected"
+        return 0
+
     async def _ws_loop(self) -> None:
         backoff = 2.0
         while self._running:
             cfg = self._read_settings()
             if not cfg["enabled"]:
                 self.ws_connected = False
+                self.data_source = "disconnected"
                 await asyncio.sleep(5.0)
+                continue
+
+            if time.time() < self._rest_fallback_until:
+                await self._poll_futures_rest_once(proxy=cfg.get("proxy"))
+                await asyncio.sleep(_SCAN_INTERVAL_SEC)
                 continue
 
             ws_kwargs: Dict[str, Any] = {
@@ -179,24 +231,38 @@ class MarketAnomalyMonitor:
 
             try:
                 async with websockets.connect(FUTURES_MINI_TICKER_ALL_URL, **ws_kwargs) as ws:
-                    self.ws_connected = True
                     backoff = 2.0
                     logger.info("MarketAnomalyMonitor connected to !miniTicker@arr")
-                    async for raw in ws:
-                        if not self._running:
-                            break
+                    while self._running:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=_WS_FRAME_TIMEOUT_SEC)
                         try:
                             data = json.loads(raw)
                         except Exception:
                             continue
                         if isinstance(data, dict) and "data" in data:
                             data = data["data"]
-                        self._ingest_mini_tickers(data)
+                        if self._ingest_mini_tickers(data) > 0:
+                            self._last_frame_ts = time.time()
+                            self.ws_connected = True
+                            self.data_source = "ws_futures"
             except asyncio.CancelledError:
                 self.ws_connected = False
+                self.data_source = "disconnected"
                 raise
+            except asyncio.TimeoutError:
+                self.ws_connected = False
+                if not self._running:
+                    break
+                logger.warning(
+                    "MarketAnomalyMonitor WS received 0 frames for %.0fs; switching to Futures REST /fapi/v1/ticker/24hr fallback for %.0fs",
+                    _WS_FRAME_TIMEOUT_SEC,
+                    _REST_FALLBACK_DURATION_SEC,
+                )
+                self._rest_fallback_until = time.time() + _REST_FALLBACK_DURATION_SEC
+                await self._poll_futures_rest_once(proxy=cfg.get("proxy"))
             except Exception as exc:
                 self.ws_connected = False
+                self.data_source = "disconnected"
                 if not self._running:
                     break
                 logger.warning(

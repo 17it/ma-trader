@@ -1560,6 +1560,7 @@ def get_market_anomalies(request: Request):
         return {"ws_connected": False, "top_movers": [], "recent_alerts": []}
     return {
         "ws_connected": bool(getattr(mon, "ws_connected", False)),
+        "data_source": getattr(mon, "data_source", "disconnected"),
         "top_movers": list(getattr(mon, "top_movers", []) or []),
         "recent_alerts": list(getattr(mon, "recent_alerts", []) or []),
     }

@@ -324,7 +324,7 @@ DEFAULT_SETTINGS = {
     "cooldown_bars": "30",
     "anomaly_alert_enabled": "1",
     "anomaly_window_minutes": "5",
-    "anomaly_amp_threshold_pct": "20",
+    "anomaly_amp_threshold_pct": "8",
     "anomaly_min_quote_vol_usdt": "10000000",
     "anomaly_cooldown_minutes": "15",
 }
