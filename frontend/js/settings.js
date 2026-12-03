@@ -61,6 +61,12 @@ const SettingsManager = (() => {
       btnTestTg.addEventListener('click', testTelegramNotification);
     }
 
+    // test wechat pushplus
+    const btnTestWechat = document.getElementById('btnTestWechat');
+    if (btnTestWechat) {
+      btnTestWechat.addEventListener('click', testWechatNotification);
+    }
+
     // server monitor polling (only while Settings tab is visible)
     const tabSettingsLink = document.querySelector('a[href="#tabSettings"]');
     if (tabSettingsLink) {
@@ -253,6 +259,43 @@ const SettingsManager = (() => {
     }
   }
 
+  async function testWechatNotification() {
+    const btn = document.getElementById('btnTestWechat');
+    const originalText = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
+
+    try {
+      const ppInput = document.getElementById('pushplusToken');
+      const ppVal = ppInput ? ppInput.value.trim() : '';
+      if (ppVal && !ppVal.startsWith('****') && !ppVal.startsWith('••••')) {
+        await fetch(`/api/settings?env=${APP_ENV}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pushplus_token: ppVal })
+        });
+      }
+
+      const res = await fetch('/api/settings/test-wechat', { method: 'POST' });
+      const rawText = await res.text();
+      let data = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`服务器异常 (HTTP ${res.status}): ${rawText.slice(0, 100)}`);
+      }
+      if (!res.ok) {
+        throw new Error(data.detail || '测试发送失败');
+      }
+      alert('✅ ' + (data.message || 'PushPlus 微信测试消息发送成功！'));
+    } catch (err) {
+      alert('❌ 微信发送失败:\n' + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = originalText;
+    }
+  }
+
   // ─── Load global settings ────────────────────────────────────────────
   function loadGlobalSettings(data) {
     if (!data) return;
@@ -261,6 +304,8 @@ const SettingsManager = (() => {
     document.getElementById('httpProxy').value        = data.http_proxy       || '';
     document.getElementById('telegramToken').value    = data.telegram_token   || '';
     document.getElementById('telegramChatId').value   = data.telegram_chat_id || '';
+    const ppEl = document.getElementById('pushplusToken');
+    if (ppEl) ppEl.value = data.pushplus_token || '';
     document.getElementById('maxDailyLoss').value     = data.max_daily_loss   || 5;
     const modeEl = document.getElementById('strategyMode');
     if (modeEl) {
@@ -308,6 +353,8 @@ const SettingsManager = (() => {
     if (!IS_DEMO) {
       payload.binance_key = document.getElementById('binanceKey').value.trim();
       payload.binance_secret = document.getElementById('binanceSecret').value.trim();
+      const ppTokenEl = document.getElementById('pushplusToken');
+      if (ppTokenEl) payload.pushplus_token = ppTokenEl.value.trim();
       payload.strategy_mode = document.getElementById('strategyMode')?.value || 'balanced';
       payload.anomaly_alert_enabled = document.getElementById('anomalyAlertEnabled')?.checked ? '1' : '0';
       payload.anomaly_window_minutes = (document.getElementById('anomalyWindowMinutes')?.value ?? '5').toString().trim() || '5';

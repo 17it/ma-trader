@@ -37,12 +37,13 @@ from models import (
 
 router = APIRouter()
 
-SECRET_KEYS = {"binance_key", "binance_secret", "telegram_token"}
+SECRET_KEYS = {"binance_key", "binance_secret", "telegram_token", "pushplus_token"}
 ALLOWED_SETTING_KEYS = {
     "binance_key",
     "binance_secret",
     "telegram_token",
     "telegram_chat_id",
+    "pushplus_token",
     "http_proxy",
     "trading_mode",
     "max_daily_loss",
@@ -218,6 +219,7 @@ def _hot_reload_bot_settings(request: Request, full_settings: Dict[str, str], en
                 target_cfg.get("telegram_token", ""),
                 target_cfg.get("telegram_chat_id", ""),
                 proxy=proxy,
+                pushplus_token="" if is_paper_bot else live_cfg.get("pushplus_token", ""),
             )
         data_feed = getattr(bot, "data_feed", None)
         if data_feed is not None:
@@ -486,6 +488,37 @@ async def test_telegram_notification(
         "chat_id": chat_id,
         "message": f"测试消息发送成功！(目标 Chat ID: {chat_id})",
     }
+
+
+@router.post("/settings/test-wechat", summary="Test PushPlus WeChat notification")
+async def test_wechat_notification(
+    db: Session = Depends(get_db),
+):
+    from notifier import TelegramNotifier
+    from config import get_setting
+
+    pp_token = (get_setting(db, "pushplus_token", "") or "").strip()
+    if not pp_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先在全局设置中填写 PushPlus Token 并保存！",
+        )
+
+    notifier = TelegramNotifier(pushplus_token=pp_token)
+    ok = await notifier.send_wechat_only(
+        title="系统监控连通性测试",
+        content=(
+            "状态: 监控通道已连通\n"
+            "范围: 实盘状态提醒与全市场波动率告警\n"
+            "说明: 当前采用中性监控文案直连下发"
+        ),
+    )
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"PushPlus 推送失败: {notifier.last_wechat_error or '请检查 Token 是否有效'}",
+        )
+    return {"status": "success", "message": "PushPlus 微信测试消息发送成功！"}
 
 
 # ─── Lightweight Server Resource Monitor (/proc + shutil) ─────────────────────

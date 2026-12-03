@@ -14,8 +14,49 @@ import httpx
 logger = logging.getLogger(__name__)
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
+PUSHPLUS_API = "https://www.pushplus.plus/send"
 _TOKEN_RE = re.compile(r"/bot[^/\s]+")
 _PROXY_CRED_RE = re.compile(r"://[^/@\s]+@")
+_WECHAT_SYM_RE = re.compile(r"USDT\b", re.IGNORECASE)
+
+
+def _format_neutral_symbol(symbol: str) -> str:
+    """Convert 'BTCUSDT' -> 'BTC-U' to avoid crypto stablecoin keywords in WeChat templates."""
+    return _WECHAT_SYM_RE.sub("-U", str(symbol or "?").upper())
+
+
+def sanitize_wechat_text(text: str) -> str:
+    """Strip sensitive crypto/trading terms for WeChat public-account channels (PushPlus)."""
+    if not text:
+        return ""
+    replacements = (
+        ("USDT", "U"),
+        ("比特币", "BTC"),
+        ("以太坊", "ETH"),
+        ("做多", "正向"),
+        ("做空", "反向"),
+        ("开多仓", "状态建立(L)"),
+        ("开空仓", "状态建立(S)"),
+        ("开多", "正向建立"),
+        ("开空", "反向建立"),
+        ("开仓", "状态建立"),
+        ("平仓", "状态结算"),
+        ("止损", "保护位"),
+        ("止盈", "目标位"),
+        ("合约", "衍生"),
+        ("交易所", "远端"),
+        ("逼空", "挤压"),
+        ("急涨", "上行波动"),
+        ("急跌", "下行波动"),
+        ("插针", "快刺"),
+        ("抄底", "低接"),
+        ("摸顶", "高试"),
+        ("爆仓", "强平"),
+    )
+    out = str(text)
+    for src, dst in replacements:
+        out = out.replace(src, dst)
+    return out
 
 
 def _redact(text: str) -> str:
@@ -70,28 +111,90 @@ class TelegramNotifier:
     configured, so callers never need to guard against missing credentials.
     """
 
-    def __init__(self, token: Optional[str] = None, chat_id: Optional[str] = None, proxy: Optional[str] = None):
+    def __init__(
+        self,
+        token: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        proxy: Optional[str] = None,
+        pushplus_token: Optional[str] = None,
+    ):
         self.token = (token or "").strip()
         self.chat_id = (chat_id or "").strip()
+        self.pushplus_token = (pushplus_token or "").strip()
         self.proxy = _normalize_httpx_proxy(proxy if proxy is not None else _get_configured_proxy())
         self.last_error: Optional[str] = None
-        self._enabled = bool(self.token and self.chat_id)
+        self.last_wechat_error: Optional[str] = None
+        self._tg_enabled = bool(self.token and self.chat_id)
+        self._wechat_enabled = bool(self.pushplus_token)
+        self._enabled = self._tg_enabled or self._wechat_enabled
         if not self._enabled:
-            logger.info("TelegramNotifier: token/chat_id not configured — notifications disabled.")
+            logger.info("TelegramNotifier: token/chat_id and pushplus_token not configured — notifications disabled.")
 
     # ------------------------------------------------------------------
     # Core send
     # ------------------------------------------------------------------
 
-    async def send(self, message: str, parse_mode: Optional[str] = "Markdown") -> bool:
+    async def send(
+        self,
+        message: str,
+        parse_mode: Optional[str] = "Markdown",
+        *,
+        wechat_title: Optional[str] = None,
+        wechat_content: Optional[str] = None,
+    ) -> bool:
         """
-        Send a message to the configured chat.
-        Uses Markdown by default and automatically falls back to plain text if
-        Telegram rejects unescaped Markdown characters (HTTP 400).
+        Send a message to Telegram (and concurrently to PushPlus WeChat when
+        *wechat_content* is provided and PushPlus is configured).
         """
-        if not self._enabled:
+        want_tg = self._tg_enabled
+        want_wx = self._wechat_enabled and bool(wechat_content)
+        if not want_tg and not want_wx:
             return False
-        return await asyncio.to_thread(self._send_sync, message, parse_mode)
+
+        tasks = []
+        if want_tg:
+            tasks.append(asyncio.to_thread(self._send_sync, message, parse_mode))
+        if want_wx:
+            tasks.append(
+                asyncio.to_thread(
+                    self._send_pushplus_sync,
+                    wechat_title or "系统指标提醒",
+                    wechat_content or "",
+                )
+            )
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        return any(r is True for r in results)
+
+    async def send_wechat_only(self, title: str, content: str) -> bool:
+        """Send a direct PushPlus WeChat notification without dispatching to Telegram."""
+        if not self._wechat_enabled:
+            return False
+        return await asyncio.to_thread(self._send_pushplus_sync, title, content)
+
+    def _send_pushplus_sync(self, title: str, content: str) -> bool:
+        """Send a neutral monitoring alert via PushPlus directly (bypasses overseas proxy)."""
+        safe_title = sanitize_wechat_text(title)[:80]
+        safe_content = sanitize_wechat_text(content)
+        payload = {
+            "token": self.pushplus_token,
+            "title": safe_title,
+            "content": safe_content.replace("\n", "<br/>"),
+            "template": "html",
+        }
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(PUSHPLUS_API, json=payload)
+                resp.raise_for_status()
+                body = resp.json() if resp.content else {}
+                if isinstance(body, dict) and body.get("code") not in (None, 200):
+                    raise RuntimeError(str(body.get("msg") or f"code={body.get('code')}"))
+            self.last_wechat_error = None
+            return True
+        except Exception as exc:
+            safe_err = _redact(str(exc))
+            self.last_wechat_error = safe_err
+            logger.warning("PushPlus WeChat send failed: %s", safe_err)
+            return False
 
     def _send_sync(self, message: str, parse_mode: Optional[str] = "Markdown") -> bool:
         url = TELEGRAM_API.format(token=self.token)
@@ -181,7 +284,19 @@ class TelegramNotifier:
             f"入场: `{entry:,.4f}` | 止损: `{sl:,.4f}` | 止盈: `{tp:,.4f}`\n"
             f"时间框架: `{tf}` | 确认: `{confirms}次`"
         )
-        await self.send(msg)
+        wx_title = None
+        wx_content = None
+        if not is_paper:
+            side_code = "L" if direction == "long" else "S"
+            sym_neutral = _format_neutral_symbol(symbol)
+            wx_title = f"系统状态建立: {sym_neutral} ({side_code})"
+            wx_content = (
+                f"事件: 实盘状态建立 ({side_code})\n"
+                f"标的: {sym_neutral}\n"
+                f"参考位: {entry:,.4f} | 保护位: {sl:,.4f} | 目标位: {tp:,.4f}\n"
+                f"周期: {tf} | 确认: {confirms}"
+            )
+        await self.send(msg, wechat_title=wx_title, wechat_content=wx_content)
 
     async def notify_trade_close(self, trade: dict) -> None:
         symbol = trade.get("symbol", "?")
@@ -212,7 +327,19 @@ class TelegramNotifier:
             f"方向: `{direction}` | "
             f"盈亏: `{pnl_sign}${pnl:.2f}` (`{pnl_sign}{pnl_pct:.2f}%`)"
         )
-        await self.send(msg)
+        wx_title = None
+        wx_content = None
+        if not is_paper:
+            side_code = "L" if direction == "long" else "S"
+            sym_neutral = _format_neutral_symbol(symbol)
+            wx_title = f"系统状态结算: {sym_neutral} ({pnl_sign}{pnl:.2f})"
+            wx_content = (
+                f"事件: 实盘状态结算 ({side_code})\n"
+                f"标的: {sym_neutral}\n"
+                f"原因: {trade.get('close_reason', '?')}\n"
+                f"净变动: {pnl_sign}{pnl:.2f} ({pnl_sign}{pnl_pct:.2f}%)"
+            )
+        await self.send(msg, wechat_title=wx_title, wechat_content=wx_content)
 
     async def notify_signal(self, symbol: str, direction: str, confirm: int, max_confirm: int) -> None:
         dir_cn = "多头" if direction == "long" else "空头"
@@ -239,11 +366,16 @@ class TelegramNotifier:
         token: Optional[str],
         chat_id: Optional[str],
         proxy: Optional[str] = None,
+        pushplus_token: Optional[str] = None,
     ) -> None:
         """Hot-reload credentials and proxy without restarting."""
         self.token = (token or "").strip()
         self.chat_id = (chat_id or "").strip()
+        if pushplus_token is not None:
+            self.pushplus_token = pushplus_token.strip()
         if proxy is not None:
             self.proxy = _normalize_httpx_proxy(proxy.strip() or None)
-        self._enabled = bool(self.token and self.chat_id)
-        logger.info("TelegramNotifier config updated. Enabled: %s", self._enabled)
+        self._tg_enabled = bool(self.token and self.chat_id)
+        self._wechat_enabled = bool(self.pushplus_token)
+        self._enabled = self._tg_enabled or self._wechat_enabled
+        logger.info("TelegramNotifier config updated. TG=%s WeChat=%s", self._tg_enabled, self._wechat_enabled)

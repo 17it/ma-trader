@@ -431,10 +431,12 @@ const AppController = (() => {
     const bsGrp = document.getElementById('binanceSecretGroup');
     const smGrp = document.getElementById('strategyModeGroup');
     const anomGrp = document.getElementById('anomalySettingsGroup');
+    const ppGrp = document.getElementById('pushplusSettingsGroup');
     if (bkGrp) bkGrp.style.display = IS_DEMO ? 'none' : '';
     if (bsGrp) bsGrp.style.display = IS_DEMO ? 'none' : '';
     if (smGrp) smGrp.style.display = IS_DEMO ? 'none' : '';
     if (anomGrp) anomGrp.style.display = IS_DEMO ? 'none' : '';
+    if (ppGrp) ppGrp.style.display = IS_DEMO ? 'none' : '';
   }
 
   // ─── Sidebar Collapse / Expand ─────────────────────────────────────

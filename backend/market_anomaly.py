@@ -20,7 +20,7 @@ import websockets
 from binance_ws import _WS_SUPPORTS_PROXY, _normalize_ws_proxy
 from config import ConfigManager
 from data_feed import _normalize_httpx_proxy
-from notifier import TelegramNotifier
+from notifier import TelegramNotifier, _format_neutral_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +155,7 @@ class MarketAnomalyMonitor:
         # Prefer live TG credentials; fall back to paper TG credentials if live is blank
         tg_token = (raw.get("telegram_token") or raw.get("paper:telegram_token") or "").strip()
         tg_chat_id = (raw.get("telegram_chat_id") or raw.get("paper:telegram_chat_id") or "").strip()
+        pushplus_token = (raw.get("pushplus_token") or "").strip()
         proxy = (raw.get("http_proxy") or "").strip()
 
         return {
@@ -165,6 +166,7 @@ class MarketAnomalyMonitor:
             "cooldown_minutes": int(_num("anomaly_cooldown_minutes", 15, 1, 1440)),
             "tg_token": tg_token,
             "tg_chat_id": tg_chat_id,
+            "pushplus_token": pushplus_token,
             "proxy": proxy,
         }
 
@@ -484,11 +486,12 @@ class MarketAnomalyMonitor:
         return out
 
     async def _dispatch_alerts(self, triggered: List[dict], cfg: dict) -> None:
-        """Enrich triggered anomalies with basis/funding suggestion and send TG notifications."""
+        """Enrich triggered anomalies with basis/funding suggestion and send TG/WeChat notifications."""
         notifier = TelegramNotifier(
             token=cfg["tg_token"],
             chat_id=cfg["tg_chat_id"],
             proxy=cfg["proxy"] or None,
+            pushplus_token=cfg.get("pushplus_token") or None,
         )
 
         async def _send_one(item: dict) -> None:
@@ -523,9 +526,30 @@ class MarketAnomalyMonitor:
                 f"💡 逻辑: {sug['reason']}\n"
                 f"⚠️ _异动币波动剧烈，仅供参考，务必轻仓并设止损_"
             )
+            wx_sym = _format_neutral_symbol(item["symbol"])
+            wx_dir = "上行" if item.get("direction") == "up" else "下行"
+            wx_qvol = _format_usdt_compact(item["quote_vol_24h"]).replace(" USDT", "")
+            wx_title = f"波动率提醒: {wx_sym} ({item['amp_pct']:.1f}%)"
+            wx_micro = []
+            if sug["basis_pct"] is not None:
+                b_sign = "+" if sug["basis_pct"] >= 0 else ""
+                wx_micro.append(f"基差 {b_sign}{sug['basis_pct']:.2f}%")
+            if sug["funding_pct"] is not None:
+                f_sign = "+" if sug["funding_pct"] >= 0 else ""
+                wx_micro.append(f"费率 {f_sign}{sug['funding_pct']:.4f}%")
+            wx_micro_line = f"\n指标: {' | '.join(wx_micro)}" if wx_micro else ""
+            wx_content = (
+                f"标的: {wx_sym} ({wx_dir})\n"
+                f"{cfg['window_minutes']}m波幅: {item['amp_pct']:.2f}% ({sign}{item['net_change_pct']:.2f}%)\n"
+                f"现价: {_format_price(item['price'])} (区间 {_format_price(item['win_low'])} ~ {_format_price(item['win_high'])})\n"
+                f"24h量级: {wx_qvol}"
+                f"{wx_micro_line}\n"
+                f"参考偏向: {sug['action']}\n"
+                f"分析: {sug['reason']}"
+            )
             async with self._send_sem:
                 try:
-                    await notifier.send(msg)
+                    await notifier.send(msg, wechat_title=wx_title, wechat_content=wx_content)
                 except Exception as exc:
                     logger.warning("Failed to send anomaly TG alert for %s: %s", item["symbol"], exc)
 

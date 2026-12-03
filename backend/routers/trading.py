@@ -260,6 +260,7 @@ async def start_trading(
                 token=cfg.get("telegram_token"),
                 chat_id=cfg.get("telegram_chat_id"),
                 proxy=cfg.get("http_proxy") or None,
+                pushplus_token=cfg.get("pushplus_token"),
             )
             data_feed = DataFeed(
                 api_key=cfg.get("binance_key"),
@@ -1123,11 +1124,13 @@ async def manual_close_trade(
 
     try:
         from config import extract_env_settings
+        from notifier import _format_neutral_symbol
         env_cfg = extract_env_settings(cfg, env_mode)
         notifier = TelegramNotifier(
             token=env_cfg.get("telegram_token"),
             chat_id=env_cfg.get("telegram_chat_id"),
             proxy=env_cfg.get("http_proxy") or cfg.get("http_proxy") or None,
+            pushplus_token="" if trade.is_paper else cfg.get("pushplus_token"),
         )
         mode_tag = "PAPER" if trade.is_paper else "LIVE"
         emoji = "✅" if trade.pnl >= 0 else "❌"
@@ -1136,7 +1139,19 @@ async def manual_close_trade(
             f"Entry: {trade.entry_price}  Exit: {exit_price}\n"
             f"PnL: {pnl_sign}${trade.pnl:.2f} ({pnl_sign}{trade.pnl_pct:.2f}%)"
         )
-        await notifier.send(tg_msg, parse_mode=None)
+        wx_title = None
+        wx_content = None
+        if not trade.is_paper:
+            sym_neutral = _format_neutral_symbol(trade.symbol)
+            side_code = "L" if trade.direction == "long" else "S"
+            wx_title = f"系统状态结算: {sym_neutral} ({pnl_sign}{trade.pnl:.2f})"
+            wx_content = (
+                f"事件: 实盘手动结算 ({side_code})\n"
+                f"标的: {sym_neutral}\n"
+                f"参考位: {trade.entry_price} | 结算位: {exit_price}\n"
+                f"净变动: {pnl_sign}{trade.pnl:.2f} ({pnl_sign}{trade.pnl_pct:.2f}%)"
+            )
+        await notifier.send(tg_msg, parse_mode=None, wechat_title=wx_title, wechat_content=wx_content)
     except Exception as exc:
         logger.warning("Manual close Telegram notification failed: %s", exc)
 

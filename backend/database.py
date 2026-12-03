@@ -315,6 +315,7 @@ class CachedKline(Base):
 DEFAULT_SETTINGS = {
     "telegram_token": "",
     "telegram_chat_id": "",
+    "pushplus_token": "",
     "binance_key": "",
     "binance_secret": "",
     "http_proxy": "",

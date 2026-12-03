@@ -2001,6 +2001,112 @@ class TestZFourthAuditFixes(unittest.TestCase):
         self.assertIn("严禁摸顶做空", sug_meme["action"])
         self.assertLess(sug_meme["basis_pct"], -20.0)
 
+    def test_pushplus_live_only_dual_channel_and_neutral_sanitization(self):
+        from unittest.mock import MagicMock, patch
+        from fastapi.testclient import TestClient
+        from notifier import TelegramNotifier, PUSHPLUS_API
+        from market_anomaly import MarketAnomalyMonitor
+        from config import ConfigManager
+        import main as main_mod
+
+        sent_calls = []
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.kwargs = kwargs
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, json=None):
+                sent_calls.append((url, json, self.kwargs))
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.content = b'{"code":200,"msg":"ok"}'
+                resp.json.return_value = {"code": 200, "msg": "ok"}
+                resp.raise_for_status = MagicMock()
+                return resp
+
+        # 1. Dual-channel live open & close send both TG (raw) and PushPlus (neutral, direct without proxy)
+        n_dual = TelegramNotifier(
+            token="123:abc",
+            chat_id="99999",
+            proxy="http://127.0.0.1:7890",
+            pushplus_token="pp_secret_tok",
+        )
+        with patch("notifier.httpx.Client", _FakeClient):
+            asyncio.run(n_dual.notify_trade_open({
+                "symbol": "BTCUSDT", "direction": "long", "entry_price": 60000.0,
+                "stop_loss": 59500.0, "take_profit": 60750.0, "timeframe": "1m",
+                "confirm_count": 2, "is_paper": False,
+            }))
+            asyncio.run(n_dual.notify_trade_close({
+                "symbol": "BTCUSDT", "direction": "long", "pnl": 25.5,
+                "pnl_pct": 1.25, "close_reason": "trailing_stop", "is_paper": False,
+            }))
+            # Paper trade, signal, error, bot_started must NOT go to PushPlus
+            asyncio.run(n_dual.notify_trade_open({
+                "symbol": "BTCUSDT", "direction": "short", "entry_price": 60000.0,
+                "stop_loss": 60500.0, "take_profit": 59250.0, "timeframe": "1m",
+                "confirm_count": 2, "is_paper": True,
+            }))
+            asyncio.run(n_dual.notify_error("test error"))
+            asyncio.run(n_dual.notify_signal("BTCUSDT", "long", 1, 2))
+            asyncio.run(n_dual.notify_bot_started())
+
+        pp_calls = [c for c in sent_calls if c[0] == PUSHPLUS_API]
+        tg_calls = [c for c in sent_calls if "api.telegram.org" in c[0]]
+        self.assertEqual(len(pp_calls), 2)   # ONLY live open + live close
+        self.assertEqual(len(tg_calls), 6)   # All 6 events sent to TG
+        for _url, payload, kw in pp_calls:
+            self.assertNotIn("proxy", kw)  # PushPlus must bypass overseas proxy
+            txt = payload["title"] + " " + payload["content"]
+            self.assertNotIn("USDT", txt)
+            for forbidden in ("做多", "做空", "开仓", "平仓", "止损", "止盈"):
+                self.assertNotIn(forbidden, txt)
+
+        # 2. PushPlus-only (no TG) works for live anomaly alert
+        sent_calls.clear()
+        cfg_mgr = ConfigManager(ttl_seconds=0)
+        cfg_mgr.set("pushplus_token", "pp_only_tok")
+        cfg_mgr.set("telegram_token", "")
+        cfg_mgr.set("telegram_chat_id", "")
+        mon = MarketAnomalyMonitor(cfg_mgr)
+        with patch("notifier.httpx.Client", _FakeClient), \
+             patch.object(mon, "_fetch_symbol_microstructure", return_value={"spot_price": 0.00059, "funding_rate": -0.005}):
+            asyncio.run(mon._dispatch_alerts(
+                [{
+                    "symbol": "MEMEUSDT", "price": 0.00045, "win_low": 0.00029,
+                    "win_high": 0.00049, "amp_pct": 68.9, "net_change_pct": 55.2,
+                    "direction": "up", "trend_label": "📈 急涨", "quote_vol_24h": 6480000.0,
+                }],
+                mon._read_settings(),
+            ))
+        self.assertEqual(len(sent_calls), 1)
+        self.assertEqual(sent_calls[0][0], PUSHPLUS_API)
+        anom_txt = sent_calls[0][1]["title"] + " " + sent_calls[0][1]["content"]
+        self.assertIn("MEME-U", anom_txt)
+        self.assertNotIn("USDT", anom_txt)
+        self.assertNotIn("做空", anom_txt)
+
+        # 3. Settings masking, /demo exclusion, and POST /api/settings/test-wechat
+        with patch("binance_ws.BinanceWSStreamer.start"), patch("binance_ws.BinanceWSStreamer.stop"):
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                client.post("/api/settings?env=live", json={"pushplus_token": "pp_real_token_9876"}, headers=headers)
+                live_s = client.get("/api/settings?env=live", headers=headers).json()["settings"]
+                paper_s = client.get("/api/settings?env=paper", headers=headers).json()["settings"]
+                self.assertEqual(live_s["pushplus_token"], "****9876")
+                self.assertNotIn("pushplus_token", paper_s)
+                with patch("notifier.httpx.Client", _FakeClient):
+                    r_wx = client.post("/api/settings/test-wechat", headers=headers)
+                self.assertEqual(r_wx.status_code, 200)
+                client.post("/api/settings?env=live", json={"pushplus_token": ""}, headers=headers)
+
 
 def tearDownModule():
     db_mod.engine.dispose()
