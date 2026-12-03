@@ -187,7 +187,11 @@ class TelegramNotifier:
                 resp.raise_for_status()
                 body = resp.json() if resp.content else {}
                 if isinstance(body, dict) and body.get("code") not in (None, 200):
-                    raise RuntimeError(str(body.get("msg") or f"code={body.get('code')}"))
+                    err_msg = str(body.get("msg") or f"code={body.get('code')}")
+                    err_data = body.get("data")
+                    if isinstance(err_data, str) and err_data and err_data != err_msg:
+                        err_msg = f"{err_msg}: {err_data}"
+                    raise RuntimeError(err_msg)
             self.last_wechat_error = None
             return True
         except Exception as exc:

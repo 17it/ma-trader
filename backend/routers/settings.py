@@ -504,13 +504,16 @@ async def test_wechat_notification(
             detail="请先在全局设置中填写 PushPlus Token 并保存！",
         )
 
+    from datetime import datetime
     notifier = TelegramNotifier(pushplus_token=pp_token)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ok = await notifier.send_wechat_only(
         title="系统监控连通性测试",
         content=(
             "状态: 监控通道已连通\n"
             "范围: 实盘状态提醒与全市场波动率告警\n"
-            "说明: 当前采用中性监控文案直连下发"
+            "说明: 当前采用中性监控文案直连下发\n"
+            f"时间: {now_str}"
         ),
     )
     if not ok:
