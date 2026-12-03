@@ -32,6 +32,9 @@ SPOT_TICKER_URL = "https://api.binance.com/api/v3/ticker/price"
 _SCAN_INTERVAL_SEC = 5.0
 _WS_FRAME_TIMEOUT_SEC = 15.0
 _REST_FALLBACK_DURATION_SEC = 180.0
+# REST /ticker/24hr (all symbols) costs weight 40; poll sparingly to protect the shared IP quota used by live trading.
+_REST_POLL_INTERVAL_SEC = 20.0
+_REST_RATE_LIMIT_BACKOFF_SEC = 120.0
 
 
 def _format_usdt_compact(amount: float) -> str:
@@ -138,6 +141,8 @@ class MarketAnomalyMonitor:
         self.data_source: str = "disconnected"
         self._last_frame_ts: float = 0.0
         self._rest_fallback_until: float = 0.0
+        self._rest_backoff_until: float = 0.0
+        self._direct_fallback_warned: bool = False
 
     def _read_settings(self) -> dict:
         raw = self.config.get_all_cached() if self.config else {}
@@ -236,6 +241,8 @@ class MarketAnomalyMonitor:
 
     async def _poll_futures_rest_once(self, proxy: Optional[str] = None) -> int:
         """Fetch all USDT-M Futures 24hr tickers via REST when WS stream is stalled or geo-blocked."""
+        if time.time() < self._rest_backoff_until:
+            return 0
         norm_proxy = _normalize_httpx_proxy(proxy or self._proxy)
         candidates = [norm_proxy, None] if norm_proxy else [None]
         for cand in candidates:
@@ -243,8 +250,28 @@ class MarketAnomalyMonitor:
                 kwargs: Dict[str, Any] = {"timeout": 8.0}
                 if cand:
                     kwargs["proxy"] = cand
+                elif norm_proxy and not self._direct_fallback_warned:
+                    self._direct_fallback_warned = True
+                    logger.warning(
+                        "MarketAnomalyMonitor REST fallback: proxy failed, falling back to DIRECT connection (server IP exposed)"
+                    )
                 async with httpx.AsyncClient(**kwargs) as client:
                     resp = await client.get(FUTURES_REST_24HR_URL)
+                if resp.status_code in (418, 429):
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", 0))
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
+                    wait = max(retry_after, _REST_RATE_LIMIT_BACKOFF_SEC)
+                    self._rest_backoff_until = time.time() + wait
+                    logger.warning(
+                        "MarketAnomalyMonitor REST fallback rate-limited (HTTP %s); backing off %.0fs",
+                        resp.status_code,
+                        wait,
+                    )
+                    self.ws_connected = False
+                    self.data_source = "disconnected"
+                    return 0
                 if resp.status_code != 200:
                     continue
                 raw = resp.json()
@@ -283,7 +310,7 @@ class MarketAnomalyMonitor:
 
             if time.time() < self._rest_fallback_until:
                 await self._poll_futures_rest_once(proxy=cfg.get("proxy"))
-                await asyncio.sleep(_SCAN_INTERVAL_SEC)
+                await asyncio.sleep(_REST_POLL_INTERVAL_SEC)
                 continue
 
             ws_kwargs: Dict[str, Any] = {

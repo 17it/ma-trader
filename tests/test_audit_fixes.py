@@ -4,6 +4,7 @@ live execution safeguards, backtester parity / zero look-ahead, and caching.
 Runs entirely against an isolated temporary SQLite database (never touches data/trading.db).
 """
 import asyncio
+import math
 import os
 import sys
 import tempfile
@@ -2149,11 +2150,34 @@ class TestZFourthAuditFixes(unittest.TestCase):
                     db.close()
                 self.assertEqual(saved, {"live": True, "paper_modes": ["breakout"]})
 
-            # Session 2: simulated process restart — live & paper:breakout must auto-resume
-            with TestClient(main_mod.app) as client2:
+            def _wait_status(client_, hdrs, cond, timeout=5.0):
+                t0 = time.time()
+                while True:
+                    st_ = client_.get("/api/trading/status", headers=hdrs).json()
+                    if cond(st_) or time.time() - t0 > timeout:
+                        return st_
+                    time.sleep(0.05)
+
+            # Session 2: restart with AUTO_RESUME_LIVE unset — paper resumes, LIVE must NOT (N2),
+            # and the persisted desired state must survive shutdown (N1)
+            with patch.dict(os.environ, {"AUTO_RESUME_LIVE": ""}):
+                with TestClient(main_mod.app) as client_off:
+                    tok_o = client_off.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                    headers_o = {"Authorization": f"Bearer {tok_o}"}
+                    st_o = _wait_status(client_off, headers_o, lambda s_: s_["paper_running"])
+                    self.assertFalse(st_o["live_running"])
+                    self.assertTrue(st_o["paper_running"])
+            db = db_mod.SessionLocal()
+            try:
+                self.assertEqual(trading_router.load_bot_desired_state(db), {"live": True, "paper_modes": ["breakout"]})
+            finally:
+                db.close()
+
+            # Session 3: simulated process restart with AUTO_RESUME_LIVE=1 — live & paper:breakout auto-resume
+            with patch.dict(os.environ, {"AUTO_RESUME_LIVE": "1"}), TestClient(main_mod.app) as client2:
                 tok2 = client2.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
                 headers2 = {"Authorization": f"Bearer {tok2}"}
-                st = client2.get("/api/trading/status", headers=headers2).json()
+                st = _wait_status(client2, headers2, lambda s_: s_["live_running"] and s_["paper_running"])
                 self.assertTrue(st["live_running"])
                 self.assertTrue(st["paper_running"])
                 self.assertEqual(
@@ -2168,6 +2192,162 @@ class TestZFourthAuditFixes(unittest.TestCase):
                     json={"binance_key": "", "binance_secret": ""},
                     headers=headers2,
                 )
+
+
+class TestFifthAuditFixes(unittest.TestCase):
+    """N1/N2/N4/N6/N7 (2026-12-03 audit)."""
+
+    # ---- N1 / N2: desired-state persistence & auto-resume gating ------------------------------
+    def _set_desired(self, state: dict):
+        import json as _json
+        from config import set_setting
+        from routers import trading as tr
+        db = db_mod.SessionLocal()
+        try:
+            set_setting(db, tr.BOT_DESIRED_STATE_KEY, _json.dumps(state))
+        finally:
+            db.close()
+
+    def _get_desired(self) -> dict:
+        from routers import trading as tr
+        db = db_mod.SessionLocal()
+        try:
+            return tr.load_bot_desired_state(db)
+        finally:
+            db.close()
+
+    def test_n2_restore_skips_live_when_auto_resume_disabled(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from config import ConfigManager
+        from routers import trading as tr
+
+        self._set_desired({"live": True, "paper_modes": ["balanced"]})
+        app = SimpleNamespace(state=SimpleNamespace(
+            bot_lock=asyncio.Lock(), config=ConfigManager(ttl_seconds=0), bots={}, ws_manager=None,
+        ))
+        live_mock = AsyncMock(return_value=(True, None))
+        paper_mock = AsyncMock(return_value=(["balanced"], None))
+        with patch.object(tr, "_start_live_bot", live_mock), patch.object(tr, "_start_paper_bots", paper_mock):
+            res = asyncio.run(tr.restore_desired_bots(app, resume_live=False))
+        live_mock.assert_not_awaited()
+        paper_mock.assert_awaited_once()
+        self.assertFalse(res["live"])
+        self.assertEqual(res["paper_modes"], ["balanced"])
+        # Persisted desired state is untouched
+        self.assertTrue(self._get_desired()["live"])
+
+        with patch.object(tr, "_start_live_bot", live_mock), patch.object(tr, "_start_paper_bots", paper_mock):
+            res2 = asyncio.run(tr.restore_desired_bots(app, resume_live=True))
+        live_mock.assert_awaited_once()
+        self.assertTrue(res2["live"])
+
+    def test_n1_shutdown_does_not_overwrite_desired_state(self):
+        import main as main_mod
+        self._set_desired({"live": True, "paper_modes": ["ribbon"]})
+        with patch.dict(os.environ, {"AUTO_RESUME_LIVE": "0"}):
+            with patch("routers.trading._start_paper_bots", side_effect=RuntimeError("exchange down")):
+                with TestClient(main_mod.app):
+                    pass  # startup (restore fails in background) + shutdown
+        state = self._get_desired()
+        self.assertTrue(state["live"])
+        self.assertEqual(state["paper_modes"], ["ribbon"])
+
+    def test_n2_restore_runs_in_background_and_times_out(self):
+        import main as main_mod
+
+        async def _hang(*a, **k):
+            await asyncio.sleep(60)
+
+        async def _run():
+            app = main_mod.app
+            with patch("routers.trading.restore_desired_bots", _hang), patch.object(main_mod, "RESTORE_TIMEOUT_SEC", 0.05):
+                t0 = time.time()
+                await main_mod._restore_bots_background(app)
+                return time.time() - t0
+
+        elapsed = asyncio.run(_run())
+        self.assertLess(elapsed, 5.0)
+
+    # ---- N4: REST fallback rate-limit protection ---------------------------------------------
+    def test_n4_rest_fallback_backs_off_on_429_and_polls_slowly(self):
+        from unittest.mock import AsyncMock
+        import market_anomaly as ma
+        from config import ConfigManager
+
+        self.assertGreaterEqual(ma._REST_POLL_INTERVAL_SEC, 15.0)
+        mon = ma.MarketAnomalyMonitor(ConfigManager(ttl_seconds=0))
+        resp = MagicMock()
+        resp.status_code = 429
+        resp.headers = {"Retry-After": "300"}
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.get = AsyncMock(return_value=resp)
+        with patch("market_anomaly.httpx.AsyncClient", return_value=client):
+            self.assertEqual(asyncio.run(mon._poll_futures_rest_once()), 0)
+            self.assertEqual(client.get.await_count, 1)
+            # Within back-off window no further request is sent
+            self.assertEqual(asyncio.run(mon._poll_futures_rest_once()), 0)
+            self.assertEqual(client.get.await_count, 1)
+        self.assertGreaterEqual(mon._rest_backoff_until - time.time(), 290)
+
+    # ---- N6: early-reversal & bias-floor boundaries ------------------------------------------
+    def _htf(self, **over):
+        base = dict(
+            ltf_close=59650.0, htf_close=59650.0, htf_ma7=59700.0, htf_ma25=60150.0, htf_ma25_prev2=60250.0,
+            htf_ma60=60550.0, htf_ma60_prev2=60600.0, htf_ma200=59950.0, htf_atr14=180.0,
+            strategy_mode="balanced", htf_ma99=60480.0,
+        )
+        base.update(over)
+        return MAStrategy.check_htf_mode_scalars(**base)
+
+    def test_n6_early_reversal_boundaries(self):
+        self.assertEqual(self._htf(), "short")
+        # Missing MA99 / ATR -> early reversal disabled (MA60 still above MA200)
+        self.assertIsNone(self._htf(htf_ma99=math.nan))
+        self.assertIsNone(self._htf(htf_atr14=math.nan))
+        self.assertIsNone(self._htf(htf_atr14=0.0))
+        # Spread below 3.8*ATR (850 < 3.8*230)
+        self.assertIsNone(self._htf(htf_atr14=230.0))
+        # MA60 slope below 0.22*ATR (39.6)
+        self.assertIsNone(self._htf(htf_ma60_prev2=60580.0))
+        # MA7 not yet below MA200 / MA25 not below MA99
+        self.assertIsNone(self._htf(htf_ma7=60000.0, htf_ma25=60150.0))
+        self.assertIsNone(self._htf(htf_ma99=60100.0))
+        # Mirror long case
+        long_dir = self._htf(
+            ltf_close=60350.0, htf_close=60350.0, htf_ma7=60300.0, htf_ma25=59850.0, htf_ma25_prev2=59750.0,
+            htf_ma60=59450.0, htf_ma60_prev2=59400.0, htf_ma200=60050.0, htf_ma99=59520.0,
+        )
+        self.assertEqual(long_dir, "long")
+        # Without MA200 the macro gate (and early path) is skipped: plain MA alignment decides
+        self.assertEqual(self._htf(htf_ma200=math.nan), "short")
+
+    def test_n6_bias_floor_only_relaxes_with_climax_volume(self):
+        common = dict(
+            o=59845.9, c=59776.4,
+            ma7_seq=(60111.9, 60060.0, 59997.6), ma25_seq=(60214.7, 60197.0, 60177.1),
+            ma60=60250.7, htf_ma60=60774.0,
+            recent_opens=(60139.9, 59834.9, 59918.1, 59845.9), recent_closes=(59834.9, 59918.1, 59846.1, 59776.4),
+            close_prev5=60218.1, vol_ma20=100.0, strategy_mode="balanced", htf_ma200=59942.0, htf_ma99=60450.0,
+        )
+        # Tiny ATR (squeeze) with ordinary volume: 0.08% floor (47.8) * 5.3 = 253 < bias 400 -> still blocked
+        self.assertIsNone(MAStrategy.check_fast_momentum_scalars(atr14=20.0, vol_recent5_avg=300.0, **common))
+        # Climax volume: 0.15% floor (89.7) * 5.3 = 475 > bias 400 -> allowed
+        self.assertEqual(MAStrategy.check_fast_momentum_scalars(atr14=20.0, vol_recent5_avg=1500.0, **common), "short")
+        # Invalid inputs stay None
+        self.assertIsNone(MAStrategy.check_fast_momentum_scalars(atr14=0.0, vol_recent5_avg=1500.0, **common))
+        self.assertIsNone(MAStrategy.check_fast_momentum_scalars(atr14=math.nan, vol_recent5_avg=1500.0, **common))
+
+    # ---- N7: frontend/back-end anomaly threshold defaults agree -------------------------------
+    def test_n7_anomaly_threshold_default_consistent(self):
+        import re as _re
+        self.assertEqual(db_mod.DEFAULT_SETTINGS["anomaly_amp_threshold_pct"], "8")
+        js = (ROOT_DIR / "frontend" / "js" / "settings.js").read_text(encoding="utf-8")
+        for m in _re.finditer(r"anomaly_amp_threshold_pct[^\n]*", js):
+            self.assertNotIn("'20'", m.group(0))
+        self.assertNotIn("anomaly_amp_threshold_pct || '20'", js)
 
 
 def tearDownModule():

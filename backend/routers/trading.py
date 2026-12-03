@@ -355,8 +355,12 @@ async def _start_paper_bots(app, cfg: dict, target_modes: list[str]) -> tuple[li
     return started_modes, last_notifier
 
 
-async def restore_desired_bots(app) -> dict:
-    """Restore live and paper bots from persisted bot_desired_state on app startup."""
+async def restore_desired_bots(app, resume_live: bool = True) -> dict:
+    """Restore bots from persisted bot_desired_state on app startup.
+
+    When *resume_live* is False the live bot is deliberately NOT restarted (requires manual confirmation
+    from the UI); the persisted desired state is left untouched.
+    """
     from database import SessionLocal
 
     lock = getattr(app.state, "bot_lock", None)
@@ -375,7 +379,12 @@ async def restore_desired_bots(app) -> dict:
         finally:
             db.close()
 
-        if desired["live"]:
+        if desired["live"] and not resume_live:
+            logger.warning(
+                "Live bot was running before shutdown but AUTO_RESUME_LIVE is disabled; "
+                "NOT auto-resuming live trading — start it manually from the UI (open exchange positions keep their SL orders)."
+            )
+        elif desired["live"]:
             try:
                 started, _ = await _start_live_bot(app, cfg)
                 restored["live"] = started

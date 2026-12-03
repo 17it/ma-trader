@@ -323,7 +323,7 @@ const SettingsManager = (() => {
     const anomWinEl = document.getElementById('anomalyWindowMinutes');
     if (anomWinEl) anomWinEl.value = data.anomaly_window_minutes || '5';
     const anomAmpEl = document.getElementById('anomalyAmpThresholdPct');
-    if (anomAmpEl) anomAmpEl.value = data.anomaly_amp_threshold_pct || '20';
+    if (anomAmpEl) anomAmpEl.value = data.anomaly_amp_threshold_pct || '8';
     const anomVolEl = document.getElementById('anomalyMinQuoteVolWan');
     if (anomVolEl) {
       const usdtVal = parseFloat(data.anomaly_min_quote_vol_usdt ?? '10000000');
@@ -358,7 +358,7 @@ const SettingsManager = (() => {
       payload.strategy_mode = document.getElementById('strategyMode')?.value || 'balanced';
       payload.anomaly_alert_enabled = document.getElementById('anomalyAlertEnabled')?.checked ? '1' : '0';
       payload.anomaly_window_minutes = (document.getElementById('anomalyWindowMinutes')?.value ?? '5').toString().trim() || '5';
-      payload.anomaly_amp_threshold_pct = (document.getElementById('anomalyAmpThresholdPct')?.value ?? '20').toString().trim() || '20';
+      payload.anomaly_amp_threshold_pct = (document.getElementById('anomalyAmpThresholdPct')?.value ?? '8').toString().trim() || '8';
       payload.anomaly_min_quote_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('anomalyMinQuoteVolWan')?.value ?? '1000') || 0) * 10000)));
       payload.anomaly_cooldown_minutes = (document.getElementById('anomalyCooldownMinutes')?.value ?? '15').toString().trim() || '15';
     }

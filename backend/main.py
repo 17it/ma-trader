@@ -125,6 +125,27 @@ class ConnectionManager:
 
 ws_manager = ConnectionManager()
 
+RESTORE_TIMEOUT_SEC = float(os.environ.get("RESTORE_TIMEOUT_SEC", "120") or 120)
+
+
+def _auto_resume_live_enabled() -> bool:
+    """Live trading is only auto-resumed after restart when AUTO_RESUME_LIVE is explicitly enabled."""
+    return os.environ.get("AUTO_RESUME_LIVE", "").strip().lower() in {"1", "true", "yes"}
+
+
+async def _restore_bots_background(app: FastAPI) -> None:
+    try:
+        await asyncio.wait_for(
+            trading_router.restore_desired_bots(app, resume_live=_auto_resume_live_enabled()),
+            timeout=RESTORE_TIMEOUT_SEC,
+        )
+    except asyncio.TimeoutError:
+        logger.error("Restoring desired bots timed out after %.0fs; start them manually from the UI", RESTORE_TIMEOUT_SEC)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(f"Error restoring desired bots on startup: {exc}")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -150,23 +171,21 @@ async def lifespan(app: FastAPI):
     app.state.shared_paper_feed = None
     app.state.bot_lock = asyncio.Lock()
 
-    try:
-        await trading_router.restore_desired_bots(app)
-    except Exception as exc:
-        logger.warning(f"Error restoring desired bots on startup: {exc}")
+    # N2: restore in the background so a slow/unreachable exchange can never block startup (/health, UI).
+    # NOTE (N1): desired state is only written by the start/stop endpoints, never on shutdown, so a failed
+    # or skipped restore cannot overwrite the persisted state.
+    app.state.restore_task = asyncio.create_task(_restore_bots_background(app), name="restore-desired-bots")
 
     logger.info("MA Trader ready.")
     yield
     bots = getattr(app.state, "bots", {}) or {}
-    try:
-        from database import SessionLocal
-        db = SessionLocal()
+    restore_task = getattr(app.state, "restore_task", None)
+    if restore_task is not None and not restore_task.done():
+        restore_task.cancel()
         try:
-            trading_router.save_bot_desired_state(db, bots)
-        finally:
-            db.close()
-    except Exception as exc:
-        logger.warning(f"Error saving desired bot state on shutdown: {exc}")
+            await restore_task
+        except (asyncio.CancelledError, Exception):
+            pass
     for bot in bots.values():
         if bot is not None and getattr(bot, "running", False):
             try:
