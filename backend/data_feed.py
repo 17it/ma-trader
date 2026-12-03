@@ -6,6 +6,7 @@ when allow_spot_fallback=False (live trading mode).
 
 import logging
 import os
+import random
 import threading
 import time
 from typing import Optional
@@ -23,6 +24,29 @@ def _normalize_httpx_proxy(proxy: Optional[str]) -> Optional[str]:
     if p.startswith("socks5h://"):
         return "socks5://" + p[len("socks5h://"):]
     return p or None
+
+
+def _is_geo_block_error(exc: Exception) -> bool:
+    err_str = str(exc)
+    return "451" in err_str or "restricted location" in err_str.lower()
+
+
+def _call_with_jitter_retry(fn, attempts: int = 2, base_delay: float = 0.4, jitter: float = 0.8):
+    """
+    Run *fn*; on a transient (non geo-block) error wait base_delay + random jitter and retry.
+    Jitter de-synchronises multiple bots that all hit the exchange at the top-of-hour candle close.
+    """
+    last_exc: Optional[Exception] = None
+    for i in range(max(1, attempts)):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if _is_geo_block_error(exc) or i + 1 >= attempts:
+                break
+            time.sleep(base_delay + random.random() * jitter)
+    assert last_exc is not None
+    raise last_exc
 
 
 class DataFeed:
@@ -208,7 +232,9 @@ class DataFeed:
             df: Optional[pd.DataFrame] = None
             if self._exchange is not None and not self._geo_blocked:
                 try:
-                    raw = self._exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+                    raw = _call_with_jitter_retry(
+                        lambda: self._exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+                    )
                     if raw:
                         df = pd.DataFrame(
                             raw, columns=["timestamp", "open", "high", "low", "close", "volume"]
@@ -266,7 +292,7 @@ class DataFeed:
             # 2. REST fallback
             if self._exchange is not None and not self._geo_blocked:
                 try:
-                    ticker = self._exchange.fetch_ticker(symbol)
+                    ticker = _call_with_jitter_retry(lambda: self._exchange.fetch_ticker(symbol))
                     price = float(ticker.get("last") or ticker.get("close") or 0)
                     if price > 0:
                         self._ticker_cache[sym_key] = (time.monotonic(), price)
@@ -284,6 +310,11 @@ class DataFeed:
             if real_p is not None:
                 self._ticker_cache[sym_key] = (time.monotonic(), real_p)
                 return real_p
+
+            # 3. Last resort: very recent cached price (<=15s) rather than skipping the bar entirely
+            if cached_t is not None and (time.monotonic() - cached_t[0]) <= 15.0:
+                logger.warning("get_ticker(%s): live fetch failed, using %.0fs-old cached price", symbol, time.monotonic() - cached_t[0])
+                return cached_t[1]
 
             logger.error("Failed to fetch ticker for %s.", symbol)
             return None

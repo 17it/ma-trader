@@ -72,6 +72,7 @@ class Executor:
         self.config = config
         self._applied_leverage: Dict[str, int] = {}
         self._hedge_mode: Optional[bool] = None
+        self._hedge_detect_fail_until: float = 0.0
         if is_paper is not None:
             self.is_paper = bool(is_paper)
         else:
@@ -94,6 +95,9 @@ class Executor:
             return self._hedge_mode
         if self.exchange is None or self.is_paper:
             return False
+        # H3: after a failed detection don't hammer the signed endpoint on every order step (30s negative cache)
+        if not refresh and self._hedge_mode is None and time.time() < self._hedge_detect_fail_until:
+            return False
         fetch_fn = getattr(self.exchange, "fetch_position_mode", None)
         if not callable(fetch_fn):
             return False
@@ -115,8 +119,32 @@ class Executor:
                         )
                     return hedged
         except Exception as exc:
+            self._hedge_detect_fail_until = time.time() + 30.0
             logger.warning("fetch_position_mode failed (defaulting to %s): %s", bool(self._hedge_mode), exc)
         return bool(self._hedge_mode)
+
+    @staticmethod
+    def _is_position_mode_error(exc: Exception) -> bool:
+        """-4061: positionSide mismatch (one-way account but positionSide sent / hedge account but omitted);
+        -1106: reduceOnly sent in Hedge Mode."""
+        msg = str(exc)
+        return "-4061" in msg or "-1106" in msg
+
+    def _submit_close_order(self, symbol: str, direction: str, close_qty: float) -> dict:
+        """Market-close *close_qty* of *direction*; on a position-mode error refresh the mode and retry once."""
+        for attempt in range(2):
+            mode_used = self._is_hedge_mode()
+            params = self._close_params(direction)
+            try:
+                if direction == "long":
+                    return self.exchange.create_market_sell_order(symbol, close_qty, params)
+                return self.exchange.create_market_buy_order(symbol, close_qty, params)
+            except Exception as exc:
+                if attempt == 0 and self._is_position_mode_error(exc) and self._is_hedge_mode(refresh=True) != mode_used:
+                    logger.warning("[LIVE] Position mode changed during close of %s; retrying with refreshed mode", symbol)
+                    continue
+                raise
+        raise RuntimeError("unreachable")
 
     @staticmethod
     def _position_side_param(direction: str) -> str:
@@ -338,13 +366,17 @@ class Executor:
         sl_side = "sell" if direction == "long" else "buy"
         sl_price = self._fmt_price(symbol, stop_loss)
         sl_qty = self._fmt_qty(symbol, qty)
-        sl_params = self._sl_params(direction, sl_price)
         last_exc = None
         for attempt in range(2):
+            mode_used = self._is_hedge_mode()
+            sl_params = self._sl_params(direction, sl_price)
             try:
                 return self.exchange.create_order(symbol, "stop_market", sl_side, sl_qty, None, sl_params)
             except Exception as exc:
                 last_exc = exc
+                if self._is_position_mode_error(exc) and self._is_hedge_mode(refresh=True) != mode_used:
+                    logger.warning("[LIVE] Position mode changed while placing SL for %s; retrying with refreshed mode", symbol)
+                    continue
                 logger.warning(
                     "SL order attempt %d/2 failed for %s (stopPrice=%s): %s",
                     attempt + 1, symbol, sl_price, exc,
@@ -358,12 +390,8 @@ class Executor:
     def _emergency_close(self, symbol: str, direction: str, qty: float) -> None:
         """Immediately market-close a position when protective SL placement fails."""
         close_qty = self._fmt_qty(symbol, qty)
-        close_params = self._close_params(direction)
         try:
-            if direction == "long":
-                self.exchange.create_market_sell_order(symbol, close_qty, close_params)
-            else:
-                self.exchange.create_market_buy_order(symbol, close_qty, close_params)
+            self._submit_close_order(symbol, direction, close_qty)
             logger.warning("[LIVE] Emergency market-closed %s %s qty=%s after SL failure", direction, symbol, close_qty)
         except Exception as exc:
             logger.critical(
@@ -428,6 +456,7 @@ class Executor:
             raise ValueError(f"Formatted quantity for {symbol} is <= 0 (raw={qty})")
 
         client_oid = _make_client_order_id("op", symbol)
+        mode_used = self._is_hedge_mode()
         entry_params = self._entry_params(direction, client_oid)
         order = None
         try:
@@ -436,10 +465,9 @@ class Executor:
             else:
                 order = self.exchange.create_market_sell_order(symbol, formatted_qty, entry_params)
         except Exception as exc:
-            if "-4061" in str(exc):
-                prev_mode = self._hedge_mode
+            if self._is_position_mode_error(exc):
                 new_mode = self._is_hedge_mode(refresh=True)
-                if new_mode != prev_mode:
+                if new_mode != mode_used:
                     logger.warning(
                         "[LIVE] Position mode mismatch (-4061) for %s; refreshed hedge_mode=%s, retrying entry...",
                         symbol, new_mode,
@@ -458,7 +486,7 @@ class Executor:
                 order = self._reconcile_order_by_client_id(symbol, client_oid)
                 if order is None:
                     logger.error("open_%s confirmed not filled for %s: %s", direction, symbol, exc)
-                    raise
+                    raise exc
 
         filled_qty = float(order.get("filled") or formatted_qty)
         if filled_qty <= 0:
@@ -627,14 +655,10 @@ class Executor:
                 if pos_info and pos_info["size"] > 0:
                     qty = float(pos_info["size"])
                 close_qty = self._fmt_qty(symbol, qty)
-                close_params = self._close_params(direction)
                 close_order = None
                 try:
                     # Submit closing market order while SL is still active (no unprotected gap)
-                    if direction == "long":
-                        close_order = self.exchange.create_market_sell_order(symbol, close_qty, close_params)
-                    else:
-                        close_order = self.exchange.create_market_buy_order(symbol, close_qty, close_params)
+                    close_order = self._submit_close_order(symbol, direction, close_qty)
                 except Exception as first_exc:
                     # Some account modes reject reduceOnly market when a reduceOnly SL occupies full qty.
                     # Cancel SL, retry close, and RE-ARM SL immediately if close still fails!
@@ -645,14 +669,7 @@ class Executor:
                         )
                         self._cancel_sl_order(symbol, sl_order_id)
                         try:
-                            if direction == "long":
-                                close_order = self.exchange.create_market_sell_order(
-                                    symbol, close_qty, close_params
-                                )
-                            else:
-                                close_order = self.exchange.create_market_buy_order(
-                                    symbol, close_qty, close_params
-                                )
+                            close_order = self._submit_close_order(symbol, direction, close_qty)
                         except Exception as second_exc:
                             # Re-arm stop loss so the position is never left unprotected & propagate new sl_order_id
                             if trade.get("stop_loss"):

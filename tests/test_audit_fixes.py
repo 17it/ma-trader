@@ -2437,6 +2437,219 @@ class TestFifthAuditFixes(unittest.TestCase):
         self.assertEqual(second_params.get("positionSide"), "SHORT")
 
 
+    # ---- Follow-ups from 2026-12-03 v2 audit (H2/H3/H5/S1/S2/S3) -------------------------------
+    @staticmethod
+    def _mk_exchange():
+        ex = MagicMock()
+        ex.markets = {"BTCUSDT": {}}
+        ex.amount_to_precision.side_effect = lambda sym, qty: f"{qty:.3f}"
+        ex.price_to_precision.side_effect = lambda sym, px: f"{px:.2f}"
+        ex.fetch_my_trades.return_value = []
+        return ex
+
+    def test_h5_one_way_mode_params_unchanged(self):
+        from executor import Executor
+
+        ex = self._mk_exchange()
+        ex.fetch_position_mode.return_value = {"hedged": False}
+        ex.create_market_sell_order.return_value = {"id": "o1", "filled": 0.1, "average": 53000.0}
+        ex.create_market_buy_order.return_value = {"id": "o2", "filled": 0.1, "average": 52500.0}
+        ex.create_order.return_value = {"id": "sl1"}
+        ex.fetch_positions.return_value = [
+            {"symbol": "BTC/USDT:USDT", "info": {"symbol": "BTCUSDT", "positionAmt": "-0.1"}, "entryPrice": 53000.0}
+        ]
+        exe = Executor(exchange=ex, config={}, is_paper=False)
+        trade = exe.open_trade("BTCUSDT", "short", 53000.0, 53500.0, 52000.0, 0.1, leverage=5, is_paper=False)
+        self.assertNotIn("positionSide", ex.create_market_sell_order.call_args[0][2])
+        sl_params = ex.create_order.call_args[0][5]
+        self.assertTrue(sl_params.get("reduceOnly"))
+        self.assertNotIn("positionSide", sl_params)
+        exe.close_position(trade, 52500.0, "take_profit")
+        self.assertEqual(ex.create_market_buy_order.call_args[0][2], {"reduceOnly": True})
+
+    def test_h2_retry_failure_raises_retry_error_not_original(self):
+        from executor import Executor
+
+        ex = self._mk_exchange()
+        ex.fetch_position_mode.side_effect = [{"hedged": False}, {"hedged": True}]
+        ex.create_market_sell_order.side_effect = [
+            Exception('binance {"code":-4061,"msg":"position side mismatch"}'),
+            Exception('binance {"code":-2019,"msg":"Margin is insufficient."}'),
+        ]
+        exe = Executor(exchange=ex, config={}, is_paper=False)
+        with self.assertRaises(Exception) as cm:
+            exe.open_short("BTCUSDT", 53000.0, 53500.0, 52000.0, 0.1, is_paper=False)
+        self.assertIn("-2019", str(cm.exception))
+
+    def test_h3_close_and_sl_self_heal_on_mode_error_and_detect_failure_cached(self):
+        from executor import Executor
+
+        # Detection fails once (defaults to one-way), close gets -1106, refresh finds hedge -> retried OK
+        ex = self._mk_exchange()
+        ex.fetch_position_mode.side_effect = [Exception("timeout"), {"hedged": True}]
+        ex.create_market_buy_order.side_effect = [
+            Exception('binance {"code":-1106,"msg":"Parameter reduceonly sent when not required."}'),
+            {"id": "c1", "filled": 0.1, "average": 52500.0},
+        ]
+        ex.create_order.side_effect = [
+            Exception('binance {"code":-4061,"msg":"mismatch"}'),
+            {"id": "sl_ok"},
+        ]
+        exe = Executor(exchange=ex, config={}, is_paper=False)
+        # Negative cache: repeated calls within 30s do not re-hit the signed endpoint
+        self.assertFalse(exe._is_hedge_mode())
+        self.assertFalse(exe._is_hedge_mode())
+        self.assertEqual(ex.fetch_position_mode.call_count, 1)
+
+        out = exe._submit_close_order("BTCUSDT", "short", 0.1)
+        self.assertEqual(out["id"], "c1")
+        self.assertEqual(ex.create_market_buy_order.call_args_list[0][0][2], {"reduceOnly": True})
+        self.assertEqual(ex.create_market_buy_order.call_args_list[1][0][2], {"positionSide": "SHORT"})
+
+        # SL placement: first attempt -4061 (stale mode) -> mode already refreshed to hedge; subsequent works
+        ex.create_order.side_effect = [Exception('binance {"code":-4061,"msg":"mismatch"}'), {"id": "sl_ok"}]
+        exe._hedge_mode = False
+        ex.fetch_position_mode.side_effect = [{"hedged": True}]
+        res = exe._place_sl_order("BTCUSDT", "short", 0.1, 53500.0)
+        self.assertEqual(res["id"], "sl_ok")
+        self.assertEqual(ex.create_order.call_args_list[-1][0][5].get("positionSide"), "SHORT")
+        self.assertNotIn("reduceOnly", ex.create_order.call_args_list[-1][0][5])
+
+    def test_s1_ws_broadcast_threadsafe_from_worker_thread(self):
+        import threading
+        import main as main_mod
+
+        received = []
+
+        class _FakeWS:
+            async def send_text(self, text):
+                received.append(text)
+
+        mgr = main_mod.ConnectionManager()
+        fake = _FakeWS()
+        mgr.active_connections.append(fake)
+
+        async def _run():
+            mgr.loop = asyncio.get_running_loop()
+            errs = []
+
+            def _worker():
+                try:
+                    mgr.broadcast_threadsafe({"type": "log", "message": "hi", "mode": "live"})
+                except Exception as exc:  # pragma: no cover
+                    errs.append(exc)
+
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join()
+            await asyncio.sleep(0.1)
+            return errs
+
+        errs = asyncio.run(_run())
+        self.assertEqual(errs, [])
+        self.assertEqual(len(received), 1)
+
+    def test_s2_pushplus_retries_network_errors_but_not_business_errors(self):
+        import httpx
+        import notifier as notifier_mod
+        from notifier import TelegramNotifier
+
+        calls = {"n": 0}
+
+        class _FlakyClient:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, json=None):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise httpx.ConnectTimeout("handshake timed out")
+                r = MagicMock()
+                r.content = b"{}"
+                r.json.return_value = {"code": 200, "msg": "ok"}
+                r.raise_for_status.return_value = None
+                return r
+
+        n = TelegramNotifier(pushplus_token="tok")
+        with patch("notifier.httpx.Client", _FlakyClient), patch.object(notifier_mod, "PUSHPLUS_RETRY_BACKOFF_SEC", 0.0):
+            self.assertTrue(n._send_pushplus_sync("t", "c"))
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(n.wechat_fail_streak, 0)
+
+        # Business error (code != 200) is NOT retried and increments the failure streak
+        calls["n"] = 0
+
+        class _BizErrClient(_FlakyClient):
+            def post(self, url, json=None):
+                calls["n"] += 1
+                r = MagicMock()
+                r.content = b"{}"
+                r.json.return_value = {"code": 903, "msg": "token invalid"}
+                r.raise_for_status.return_value = None
+                return r
+
+        with patch("notifier.httpx.Client", _BizErrClient):
+            self.assertFalse(n._send_pushplus_sync("t", "c"))
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(n.wechat_fail_streak, 1)
+
+        # Persistent network failure exhausts attempts
+        calls["n"] = 0
+
+        class _DownClient(_FlakyClient):
+            def post(self, url, json=None):
+                calls["n"] += 1
+                raise httpx.ConnectTimeout("down")
+
+        with patch("notifier.httpx.Client", _DownClient), patch.object(notifier_mod, "PUSHPLUS_RETRY_BACKOFF_SEC", 0.0):
+            self.assertFalse(n._send_pushplus_sync("t", "c"))
+        self.assertEqual(calls["n"], notifier_mod.PUSHPLUS_MAX_ATTEMPTS)
+        self.assertEqual(n.wechat_fail_streak, 2)
+
+    def test_s3_datafeed_retry_with_jitter_and_stale_ticker_fallback(self):
+        import data_feed as df_mod
+
+        feed = df_mod.DataFeed(use_futures=True, allow_spot_fallback=False)
+        ex = MagicMock()
+        ex.fetch_ticker.side_effect = [Exception("timeout"), {"last": 53210.5}]
+        feed._exchange = ex
+        feed._ws_streamer = None
+        with patch.object(df_mod.time, "sleep") as slp:
+            px = feed.get_ticker("BTCUSDT")
+        self.assertEqual(px, 53210.5)
+        self.assertEqual(ex.fetch_ticker.call_count, 2)
+        slp.assert_called_once()
+        self.assertGreaterEqual(slp.call_args[0][0], 0.4)
+
+        # Geo-block errors are never retried
+        ex2 = MagicMock()
+        ex2.fetch_ohlcv.side_effect = Exception("HTTP 451 restricted location")
+        feed2 = df_mod.DataFeed(use_futures=True, allow_spot_fallback=False)
+        feed2._exchange = ex2
+        with patch.object(df_mod.time, "sleep") as slp2, patch.object(feed2, "_fetch_fallback_ohlcv", return_value=None):
+            self.assertIsNone(feed2.get_ohlcv("BTCUSDT", "1m", 10))
+        self.assertEqual(ex2.fetch_ohlcv.call_count, 1)
+        slp2.assert_not_called()
+
+        # All sources fail but a <=15s-old cached price exists -> reuse it instead of skipping the bar
+        feed3 = df_mod.DataFeed(use_futures=True, allow_spot_fallback=False)
+        feed3._exchange = None
+        feed3._ws_streamer = None
+        feed3._ticker_ttl = 0.0
+        feed3._ticker_cache["BTCUSDT"] = (time.monotonic() - 5.0, 53000.0)
+        with patch.object(feed3, "_fetch_fallback_ticker", return_value=None):
+            self.assertEqual(feed3.get_ticker("BTCUSDT"), 53000.0)
+        feed3._ticker_cache["BTCUSDT"] = (time.monotonic() - 60.0, 53000.0)
+        with patch.object(feed3, "_fetch_fallback_ticker", return_value=None):
+            self.assertIsNone(feed3.get_ticker("BTCUSDT"))
+
+
 def tearDownModule():
     db_mod.engine.dispose()
     _TMP_DIR.cleanup()

@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from typing import Optional
 
 import httpx
@@ -15,6 +16,10 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
 PUSHPLUS_API = "https://www.pushplus.plus/send"
+PUSHPLUS_MAX_ATTEMPTS = 3
+PUSHPLUS_CONNECT_TIMEOUT = 10.0
+PUSHPLUS_READ_TIMEOUT = 12.0
+PUSHPLUS_RETRY_BACKOFF_SEC = 1.0
 _TOKEN_RE = re.compile(r"/bot[^/\s]+")
 _PROXY_CRED_RE = re.compile(r"://[^/@\s]+@")
 _WECHAT_SYM_RE = re.compile(r"USDT\b", re.IGNORECASE)
@@ -124,6 +129,7 @@ class TelegramNotifier:
         self.proxy = _normalize_httpx_proxy(proxy if proxy is not None else _get_configured_proxy())
         self.last_error: Optional[str] = None
         self.last_wechat_error: Optional[str] = None
+        self.wechat_fail_streak: int = 0
         self._tg_enabled = bool(self.token and self.chat_id)
         self._wechat_enabled = bool(self.pushplus_token)
         self._enabled = self._tg_enabled or self._wechat_enabled
@@ -182,22 +188,37 @@ class TelegramNotifier:
             "template": "html",
         }
         try:
-            with httpx.Client(timeout=8.0) as client:
-                resp = client.post(PUSHPLUS_API, json=payload)
-                resp.raise_for_status()
-                body = resp.json() if resp.content else {}
-                if isinstance(body, dict) and body.get("code") not in (None, 200):
-                    err_msg = str(body.get("msg") or f"code={body.get('code')}")
-                    err_data = body.get("data")
-                    if isinstance(err_data, str) and err_data and err_data != err_msg:
-                        err_msg = f"{err_msg}: {err_data}"
-                    raise RuntimeError(err_msg)
+            body = None
+            last_net_exc: Optional[Exception] = None
+            # Overseas servers often hit TLS handshake timeouts to pushplus.plus: retry network-level failures only
+            for attempt in range(PUSHPLUS_MAX_ATTEMPTS):
+                try:
+                    with httpx.Client(timeout=httpx.Timeout(PUSHPLUS_READ_TIMEOUT, connect=PUSHPLUS_CONNECT_TIMEOUT)) as client:
+                        resp = client.post(PUSHPLUS_API, json=payload)
+                        resp.raise_for_status()
+                        body = resp.json() if resp.content else {}
+                    last_net_exc = None
+                    break
+                except (httpx.TransportError, OSError) as net_exc:
+                    last_net_exc = net_exc
+                    if attempt + 1 < PUSHPLUS_MAX_ATTEMPTS:
+                        time.sleep(PUSHPLUS_RETRY_BACKOFF_SEC * (attempt + 1))
+            if last_net_exc is not None:
+                raise last_net_exc
+            if isinstance(body, dict) and body.get("code") not in (None, 200):
+                err_msg = str(body.get("msg") or f"code={body.get('code')}")
+                err_data = body.get("data")
+                if isinstance(err_data, str) and err_data and err_data != err_msg:
+                    err_msg = f"{err_msg}: {err_data}"
+                raise RuntimeError(err_msg)
             self.last_wechat_error = None
+            self.wechat_fail_streak = 0
             return True
         except Exception as exc:
             safe_err = _redact(str(exc))
             self.last_wechat_error = safe_err
-            logger.warning("PushPlus WeChat send failed: %s", safe_err)
+            self.wechat_fail_streak += 1
+            logger.warning("PushPlus WeChat send failed (streak=%d): %s", self.wechat_fail_streak, safe_err)
             return False
 
     def _send_sync(self, message: str, parse_mode: Optional[str] = "Markdown") -> bool:

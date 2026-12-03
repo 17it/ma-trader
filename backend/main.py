@@ -50,6 +50,7 @@ class ConnectionManager:
         self.active_connections: list[WebSocket] = []
         self._client_envs: dict[WebSocket, str] = {}
         self._client_tokens: dict[WebSocket, str] = {}
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
@@ -115,6 +116,23 @@ class ConnectionManager:
         for conn in dead:
             self.disconnect(conn)
 
+    def broadcast_threadsafe(self, message: dict) -> None:
+        """
+        Schedule a broadcast from ANY context (event-loop callback or a worker thread such as a sync FastAPI
+        endpoint running in the threadpool). Plain asyncio.create_task() raises 'no running event loop' in threads.
+        """
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None:
+            running.create_task(self.broadcast(message))
+            return
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(self.broadcast(message), loop)
+
     async def send_personal(self, websocket: WebSocket, message: dict):
         text = json.dumps(message, ensure_ascii=False, default=str)
         try:
@@ -154,9 +172,10 @@ async def lifespan(app: FastAPI):
     create_tables()
 
     app.state.ws_manager = ws_manager
+    ws_manager.loop = asyncio.get_running_loop()
     app.state.config = ConfigManager()
     shared_ws = BinanceWSStreamer(proxy=app.state.config.get("http_proxy"))
-    shared_ws.register_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
+    shared_ws.register_callback(ws_manager.broadcast_threadsafe)
     app.state.ws_streamer = shared_ws
     anomaly_monitor = MarketAnomalyMonitor(app.state.config)
     anomaly_monitor.start()

@@ -304,7 +304,7 @@ async def _start_live_bot(app, cfg: dict) -> tuple[bool, Optional[TelegramNotifi
         is_paper=False,
     )
     if ws_manager is not None:
-        bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
+        bot.register_ws_callback(ws_manager.broadcast_threadsafe)
     bots["live"] = bot
     await bot.start()
     return True, notifier
@@ -346,7 +346,7 @@ async def _start_paper_bots(app, cfg: dict, target_modes: list[str]) -> tuple[li
             fixed_strategy_mode=sm,
         )
         if ws_manager is not None:
-            bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
+            bot.register_ws_callback(ws_manager.broadcast_threadsafe)
         bots[slot] = bot
         await bot.start()
         started_modes.append(sm)
