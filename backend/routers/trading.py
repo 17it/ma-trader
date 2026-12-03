@@ -3,6 +3,7 @@ MA Trader - Trading Router
 Endpoints for starting/stopping the bot, querying trades, manual ops, and K-line data.
 """
 import asyncio
+import json
 import logging
 import os
 import threading
@@ -149,12 +150,49 @@ def _get_shared_paper_feed(app, cfg: dict, shared_ws=None):
     return feed
 
 
+BOT_DESIRED_STATE_KEY = "bot_desired_state"
+
+
 def _get_bot_lock(request: Request) -> asyncio.Lock:
     lock = getattr(request.app.state, "bot_lock", None)
     if lock is None:
         lock = asyncio.Lock()
         request.app.state.bot_lock = lock
     return lock
+
+
+def load_bot_desired_state(db: Session) -> dict:
+    """Load persisted desired bot running state {'live': bool, 'paper_modes': list[str]}."""
+    from config import get_setting
+    raw = (get_setting(db, BOT_DESIRED_STATE_KEY, "") or "").strip()
+    if not raw:
+        return {"live": False, "paper_modes": []}
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {"live": False, "paper_modes": []}
+        live = bool(parsed.get("live", False))
+        raw_modes = parsed.get("paper_modes") or []
+        modes: list[str] = []
+        if isinstance(raw_modes, list):
+            for m in raw_modes:
+                if m in PAPER_STRATEGY_MODES and m not in modes:
+                    modes.append(m)
+        return {"live": live, "paper_modes": modes}
+    except Exception:
+        return {"live": False, "paper_modes": []}
+
+
+def save_bot_desired_state(db: Session, bots: dict) -> dict:
+    """Persist current live & paper strategy running flags into settings."""
+    from config import set_setting
+    payload = _bot_status_payload(bots)
+    state = {
+        "live": bool(payload["live_running"]),
+        "paper_modes": [sm for sm in PAPER_STRATEGY_MODES if payload["paper_modes"].get(sm)],
+    }
+    set_setting(db, BOT_DESIRED_STATE_KEY, json.dumps(state))
+    return state
 
 
 def _bot_status_payload(bots: dict) -> dict:
@@ -222,6 +260,146 @@ def _normalize_httpx_proxy(proxy: Optional[str]) -> Optional[str]:
 # Bot control
 # ---------------------------------------------------------------------------
 
+async def _start_live_bot(app, cfg: dict) -> tuple[bool, Optional[TelegramNotifier]]:
+    """Start the live TradingBot on *app*; returns (started, notifier)."""
+    from trader import TradingBot
+    from data_feed import DataFeed
+    from database import SessionLocal
+
+    bots = app.state.bots
+    existing = bots.get("live")
+    if existing is not None and existing.running:
+        return False, None
+
+    if not (cfg.get("binance_key") or "").strip() or not (cfg.get("binance_secret") or "").strip():
+        raise ValueError("实盘启动失败：请先在设置中配置 Binance API Key 和 Secret")
+
+    exchange = _build_exchange(cfg, require_auth=True)
+    if exchange is None:
+        raise ValueError("实盘启动失败：无法初始化 Binance 交易所实例")
+
+    shared_ws = getattr(app.state, "ws_streamer", None)
+    ws_manager = getattr(app.state, "ws_manager", None)
+    notifier = TelegramNotifier(
+        token=cfg.get("telegram_token"),
+        chat_id=cfg.get("telegram_chat_id"),
+        proxy=cfg.get("http_proxy") or None,
+        pushplus_token=cfg.get("pushplus_token"),
+    )
+    data_feed = DataFeed(
+        api_key=cfg.get("binance_key"),
+        secret=cfg.get("binance_secret"),
+        use_futures=True,
+        proxy=cfg.get("http_proxy"),
+        ws_streamer=shared_ws,
+        allow_spot_fallback=False,
+    )
+    executor = Executor(exchange=exchange, config=cfg, is_paper=False)
+    bot = TradingBot(
+        db_session_factory=SessionLocal,
+        data_feed=data_feed,
+        executor=executor,
+        notifier=notifier,
+        ws_streamer=shared_ws,
+        is_paper=False,
+    )
+    if ws_manager is not None:
+        bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
+    bots["live"] = bot
+    await bot.start()
+    return True, notifier
+
+
+async def _start_paper_bots(app, cfg: dict, target_modes: list[str]) -> tuple[list[str], Optional[TelegramNotifier]]:
+    """Start one or more paper TradingBots on *app*; returns (started_modes, last_notifier)."""
+    from trader import TradingBot
+    from config import extract_env_settings
+    from database import SessionLocal
+
+    bots = app.state.bots
+    shared_ws = getattr(app.state, "ws_streamer", None)
+    ws_manager = getattr(app.state, "ws_manager", None)
+    paper_cfg = extract_env_settings(cfg, "paper")
+    shared_feed = _get_shared_paper_feed(app, cfg, shared_ws=shared_ws)
+    started_modes: list[str] = []
+    last_notifier = None
+
+    for sm in target_modes:
+        slot = _paper_slot_key(sm)
+        existing = bots.get(slot)
+        if existing is not None and existing.running:
+            continue
+
+        notifier = TelegramNotifier(
+            token=paper_cfg.get("telegram_token"),
+            chat_id=paper_cfg.get("telegram_chat_id"),
+            proxy=paper_cfg.get("http_proxy") or None,
+        )
+        executor = Executor(exchange=None, config=paper_cfg, is_paper=True)
+        bot = TradingBot(
+            db_session_factory=SessionLocal,
+            data_feed=shared_feed,
+            executor=executor,
+            notifier=notifier,
+            ws_streamer=shared_ws,
+            is_paper=True,
+            fixed_strategy_mode=sm,
+        )
+        if ws_manager is not None:
+            bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
+        bots[slot] = bot
+        await bot.start()
+        started_modes.append(sm)
+        last_notifier = notifier
+
+    return started_modes, last_notifier
+
+
+async def restore_desired_bots(app) -> dict:
+    """Restore live and paper bots from persisted bot_desired_state on app startup."""
+    from database import SessionLocal
+
+    lock = getattr(app.state, "bot_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.bot_lock = lock
+
+    restored = {"live": False, "paper_modes": []}
+    async with lock:
+        db = SessionLocal()
+        try:
+            desired = load_bot_desired_state(db)
+            if not desired["live"] and not desired["paper_modes"]:
+                return restored
+            cfg = app.state.config.get_all(db)
+        finally:
+            db.close()
+
+        if desired["live"]:
+            try:
+                started, _ = await _start_live_bot(app, cfg)
+                restored["live"] = started
+                if started:
+                    logger.info("Auto-resumed live TradingBot from saved state")
+            except Exception as exc:
+                logger.warning("Failed to auto-resume live TradingBot: %s", exc)
+
+        if desired["paper_modes"]:
+            try:
+                started_modes, _ = await _start_paper_bots(app, cfg, desired["paper_modes"])
+                restored["paper_modes"] = started_modes
+                if started_modes:
+                    logger.info("Auto-resumed paper TradingBots from saved state: %s", started_modes)
+            except Exception as exc:
+                logger.warning("Failed to auto-resume paper TradingBots %s: %s", desired["paper_modes"], exc)
+
+        ws_manager = getattr(app.state, "ws_manager", None)
+        if ws_manager is not None and (restored["live"] or restored["paper_modes"]):
+            await ws_manager.broadcast(_bot_status_payload(app.state.bots))
+
+    return restored
+
+
 @router.post("/trading/start")
 async def start_trading(
     request: Request,
@@ -230,63 +408,31 @@ async def start_trading(
     db: Session = Depends(get_db),
 ):
     """Start TradingBot(s): 'live' (single) or 'paper' (one strategy_mode or 'all', sharing DataFeed & WS)."""
-    from trader import TradingBot
-    from data_feed import DataFeed
-    from database import SessionLocal
-
     lock = _get_bot_lock(request)
     async with lock:
         app = request.app
         bots = _get_bots(request)
         cfg: dict = app.state.config.get_all(db)
         is_paper = (mode == "paper")
-        shared_ws = getattr(app.state, "ws_streamer", None)
         ws_manager = _get_ws_manager(request)
 
         if not is_paper:
-            existing = bots.get("live")
-            if existing is not None and existing.running:
-                payload = _bot_status_payload(bots)
-                return {"status": "already_running", "mode": "live", "paper_modes": payload["paper_modes"]}
+            try:
+                started, notifier = await _start_live_bot(app, cfg)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
 
-            if not (cfg.get("binance_key") or "").strip() or not (cfg.get("binance_secret") or "").strip():
-                raise HTTPException(status_code=400, detail="实盘启动失败：请先在设置中配置 Binance API Key 和 Secret")
-
-            exchange = _build_exchange(cfg, require_auth=True)
-            if exchange is None:
-                raise HTTPException(status_code=400, detail="实盘启动失败：无法初始化 Binance 交易所实例")
-
-            notifier = TelegramNotifier(
-                token=cfg.get("telegram_token"),
-                chat_id=cfg.get("telegram_chat_id"),
-                proxy=cfg.get("http_proxy") or None,
-                pushplus_token=cfg.get("pushplus_token"),
-            )
-            data_feed = DataFeed(
-                api_key=cfg.get("binance_key"),
-                secret=cfg.get("binance_secret"),
-                use_futures=True,
-                proxy=cfg.get("http_proxy"),
-                ws_streamer=shared_ws,
-                allow_spot_fallback=False,
-            )
-            executor = Executor(exchange=exchange, config=cfg, is_paper=False)
-            bot = TradingBot(
-                db_session_factory=SessionLocal,
-                data_feed=data_feed,
-                executor=executor,
-                notifier=notifier,
-                ws_streamer=shared_ws,
-                is_paper=False,
-            )
-            if ws_manager is not None:
-                bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
-            bots["live"] = bot
-            await bot.start()
             status_payload = _bot_status_payload(bots)
+            if not started:
+                return {"status": "already_running", "mode": "live", "paper_modes": status_payload["paper_modes"]}
+
+            save_bot_desired_state(db, bots)
+            if hasattr(app.state.config, "invalidate"):
+                app.state.config.invalidate()
             if ws_manager is not None:
                 await ws_manager.broadcast(status_payload)
-            await notifier.notify_bot_started()
+            if notifier is not None:
+                await notifier.notify_bot_started()
             return {"status": "started", "mode": "live", "paper_modes": status_payload["paper_modes"]}
 
         # Paper mode: support starting a specific strategy_mode, 'all', or default global strategy_mode
@@ -297,40 +443,7 @@ async def start_trading(
         else:
             target_modes = [MAStrategy.normalize_mode(cfg.get("strategy_mode") or "balanced")]
 
-        from config import extract_env_settings
-        paper_cfg = extract_env_settings(cfg, "paper")
-        shared_feed = _get_shared_paper_feed(app, cfg, shared_ws=shared_ws)
-        started_modes: list[str] = []
-        last_notifier = None
-
-        for sm in target_modes:
-            slot = _paper_slot_key(sm)
-            existing = bots.get(slot)
-            if existing is not None and existing.running:
-                continue
-
-            notifier = TelegramNotifier(
-                token=paper_cfg.get("telegram_token"),
-                chat_id=paper_cfg.get("telegram_chat_id"),
-                proxy=paper_cfg.get("http_proxy") or None,
-            )
-            executor = Executor(exchange=None, config=paper_cfg, is_paper=True)
-            bot = TradingBot(
-                db_session_factory=SessionLocal,
-                data_feed=shared_feed,
-                executor=executor,
-                notifier=notifier,
-                ws_streamer=shared_ws,
-                is_paper=True,
-                fixed_strategy_mode=sm,
-            )
-            if ws_manager is not None:
-                bot.register_ws_callback(lambda msg: asyncio.create_task(ws_manager.broadcast(msg)))
-            bots[slot] = bot
-            await bot.start()
-            started_modes.append(sm)
-            last_notifier = notifier
-
+        started_modes, last_notifier = await _start_paper_bots(app, cfg, target_modes)
         status_payload = _bot_status_payload(bots)
         if not started_modes:
             return {
@@ -340,6 +453,9 @@ async def start_trading(
                 "paper_modes": status_payload["paper_modes"],
             }
 
+        save_bot_desired_state(db, bots)
+        if hasattr(app.state.config, "invalidate"):
+            app.state.config.invalidate()
         if ws_manager is not None:
             await ws_manager.broadcast(status_payload)
         if last_notifier is not None:
@@ -398,6 +514,11 @@ async def stop_trading(
                 "strategy_mode": strategy_mode,
                 "paper_modes": status_payload["paper_modes"],
             }
+
+        save_bot_desired_state(db, bots)
+        cfg_mgr = _get_config(request)
+        if cfg_mgr is not None and hasattr(cfg_mgr, "invalidate"):
+            cfg_mgr.invalidate()
 
         if not status_payload["running"]:
             shared_ws = getattr(request.app.state, "ws_streamer", None)

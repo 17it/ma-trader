@@ -2107,6 +2107,68 @@ class TestZFourthAuditFixes(unittest.TestCase):
                 self.assertEqual(r_wx.status_code, 200)
                 client.post("/api/settings?env=live", json={"pushplus_token": ""}, headers=headers)
 
+    def test_bot_desired_state_persisted_and_auto_resumed_on_restart(self):
+        from fastapi.testclient import TestClient
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import main as main_mod
+        import trader as trader_mod
+        from routers import trading as trading_router
+
+        async def _fake_start(self):
+            self.running = True
+
+        async def _fake_stop(self):
+            self.running = False
+
+        with patch("binance_ws.BinanceWSStreamer.start"), \
+             patch("binance_ws.BinanceWSStreamer.stop"), \
+             patch.object(trader_mod.TradingBot, "start", _fake_start), \
+             patch.object(trader_mod.TradingBot, "stop", _fake_stop), \
+             patch("routers.trading._build_exchange", return_value=MagicMock()), \
+             patch("notifier.TelegramNotifier.notify_bot_started", AsyncMock(return_value=True)):
+
+            # Session 1: start live + paper(balanced, breakout), then stop paper(balanced)
+            with TestClient(main_mod.app) as client:
+                tok = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+                client.post(
+                    "/api/settings?env=live",
+                    json={"binance_key": "test_key_1234", "binance_secret": "test_sec_5678"},
+                    headers=headers,
+                )
+
+                self.assertEqual(client.post("/api/trading/start?mode=live", headers=headers).status_code, 200)
+                self.assertEqual(client.post("/api/trading/start?mode=paper&strategy_mode=balanced", headers=headers).status_code, 200)
+                self.assertEqual(client.post("/api/trading/start?mode=paper&strategy_mode=breakout", headers=headers).status_code, 200)
+                self.assertEqual(client.post("/api/trading/stop?mode=paper&strategy_mode=balanced", headers=headers).status_code, 200)
+
+                db = db_mod.SessionLocal()
+                try:
+                    saved = trading_router.load_bot_desired_state(db)
+                finally:
+                    db.close()
+                self.assertEqual(saved, {"live": True, "paper_modes": ["breakout"]})
+
+            # Session 2: simulated process restart — live & paper:breakout must auto-resume
+            with TestClient(main_mod.app) as client2:
+                tok2 = client2.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"}).json()["token"]
+                headers2 = {"Authorization": f"Bearer {tok2}"}
+                st = client2.get("/api/trading/status", headers=headers2).json()
+                self.assertTrue(st["live_running"])
+                self.assertTrue(st["paper_running"])
+                self.assertEqual(
+                    st["paper_modes"],
+                    {"balanced": False, "breakout": True, "classic": False, "ribbon": False},
+                )
+
+                # Clean up desired state and credentials
+                self.assertEqual(client2.post("/api/trading/stop", headers=headers2).status_code, 200)
+                client2.post(
+                    "/api/settings?env=live",
+                    json={"binance_key": "", "binance_secret": ""},
+                    headers=headers2,
+                )
+
 
 def tearDownModule():
     db_mod.engine.dispose()

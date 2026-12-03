@@ -150,9 +150,23 @@ async def lifespan(app: FastAPI):
     app.state.shared_paper_feed = None
     app.state.bot_lock = asyncio.Lock()
 
+    try:
+        await trading_router.restore_desired_bots(app)
+    except Exception as exc:
+        logger.warning(f"Error restoring desired bots on startup: {exc}")
+
     logger.info("MA Trader ready.")
     yield
     bots = getattr(app.state, "bots", {}) or {}
+    try:
+        from database import SessionLocal
+        db = SessionLocal()
+        try:
+            trading_router.save_bot_desired_state(db, bots)
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning(f"Error saving desired bot state on shutdown: {exc}")
     for bot in bots.values():
         if bot is not None and getattr(bot, "running", False):
             try:
