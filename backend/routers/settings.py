@@ -243,6 +243,10 @@ def _hot_reload_bot_settings(request: Request, full_settings: Dict[str, str], en
                 if new_ex is not None:
                     bot.executor.exchange = new_ex
                     bot.executor.config = live_cfg
+                    if hasattr(bot.executor, "_hedge_mode"):
+                        bot.executor._hedge_mode = None
+                    if hasattr(bot.executor, "_applied_leverage"):
+                        bot.executor._applied_leverage.clear()
             except Exception:
                 pass
 

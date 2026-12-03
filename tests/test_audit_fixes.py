@@ -2349,6 +2349,93 @@ class TestFifthAuditFixes(unittest.TestCase):
             self.assertNotIn("'20'", m.group(0))
         self.assertNotIn("anomaly_amp_threshold_pct || '20'", js)
 
+    # ---- Hedge Mode (dualSidePosition=True) support -------------------------------------------
+    def test_hedge_mode_open_sl_close_and_reconcile(self):
+        from executor import Executor
+
+        ex = MagicMock()
+        ex.markets = {"BTCUSDT": {}}
+        ex.amount_to_precision.side_effect = lambda sym, qty: f"{qty:.3f}"
+        ex.price_to_precision.side_effect = lambda sym, px: f"{px:.2f}"
+        ex.fetch_position_mode.return_value = {"hedged": True, "info": {"dualSidePosition": True}}
+        ex.create_market_sell_order.return_value = {"id": "ord_s1", "filled": 0.1, "average": 53000.0}
+        ex.create_market_buy_order.return_value = {"id": "ord_c1", "filled": 0.1, "average": 52500.0}
+        ex.create_order.return_value = {"id": "sl_s1"}
+        ex.fetch_my_trades.return_value = []
+        # Both a manual LONG and the bot's SHORT exist simultaneously on the same symbol
+        ex.fetch_positions.return_value = [
+            {"symbol": "BTC/USDT:USDT", "side": "long", "contracts": 0.5, "entryPrice": 51000.0,
+             "info": {"symbol": "BTCUSDT", "positionAmt": "0.5", "positionSide": "LONG"}},
+            {"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.1, "entryPrice": 53000.0,
+             "info": {"symbol": "BTCUSDT", "positionAmt": "-0.1", "positionSide": "SHORT"}},
+        ]
+        ex.fetch_open_orders.return_value = [
+            {"id": "long_sl", "side": "sell", "reduceOnly": False,
+             "info": {"positionSide": "LONG", "side": "SELL", "reduceOnly": False}},
+            {"id": "short_sl_extra", "side": "buy", "reduceOnly": False,
+             "info": {"positionSide": "SHORT", "side": "BUY", "reduceOnly": False}},
+        ]
+
+        exe = Executor(exchange=ex, config={"trading_mode": "live"}, is_paper=False)
+        trade = exe.open_trade("BTCUSDT", "short", 53000.0, 53500.0, 52000.0, 0.1, leverage=5, is_paper=False)
+
+        # Entry params must carry positionSide=SHORT
+        _, _, entry_params = ex.create_market_sell_order.call_args[0]
+        self.assertEqual(entry_params.get("positionSide"), "SHORT")
+        self.assertIn("newClientOrderId", entry_params)
+
+        # SL params must carry positionSide=SHORT and MUST NOT include reduceOnly
+        _, sl_type, sl_side, _, _, sl_params = ex.create_order.call_args[0]
+        self.assertEqual(sl_type, "stop_market")
+        self.assertEqual(sl_side, "buy")
+        self.assertEqual(sl_params.get("positionSide"), "SHORT")
+        self.assertNotIn("reduceOnly", sl_params)
+
+        # get_position scoped by direction returns the SHORT (0.1), not the concurrent LONG (0.5)
+        pos_s = exe.get_position("BTCUSDT", direction="short")
+        self.assertEqual(pos_s["side"], "short")
+        self.assertAlmostEqual(pos_s["size"], 0.1)
+
+        # Close short: market buy uses positionSide=SHORT without reduceOnly; only SHORT SL orders are cancelled
+        closed = exe.close_position(trade, 52500.0, "take_profit")
+        self.assertEqual(closed["status"], "closed")
+        _, close_qty, close_params = ex.create_market_buy_order.call_args[0]
+        self.assertAlmostEqual(close_qty, 0.1)
+        self.assertEqual(close_params, {"positionSide": "SHORT"})
+        cancelled_ids = [c[0][0] for c in ex.cancel_order.call_args_list]
+        self.assertIn("sl_s1", cancelled_ids)
+        self.assertIn("short_sl_extra", cancelled_ids)
+        self.assertNotIn("long_sl", cancelled_ids)
+
+    def test_hedge_mode_auto_recovers_from_4061(self):
+        from executor import Executor
+
+        ex = MagicMock()
+        ex.markets = {"BTCUSDT": {}}
+        ex.amount_to_precision.side_effect = lambda sym, qty: f"{qty:.3f}"
+        ex.price_to_precision.side_effect = lambda sym, px: f"{px:.2f}"
+        # Starts as one-way, then switches to hedge mode on refresh after -4061
+        ex.fetch_position_mode.side_effect = [
+            {"hedged": False},
+            {"hedged": True},
+        ]
+        ex.create_market_sell_order.side_effect = [
+            Exception('binance {"code":-4061,"msg":"Order\'s position side does not match user\'s setting."}'),
+            {"id": "ord_retry", "filled": 0.1, "average": 53000.0},
+        ]
+        ex.create_order.return_value = {"id": "sl_retry"}
+        ex.fetch_my_trades.return_value = []
+
+        exe = Executor(exchange=ex, config={"trading_mode": "live"}, is_paper=False)
+        res = exe.open_short("BTCUSDT", 53000.0, 53500.0, 52000.0, 0.1, is_paper=False)
+        self.assertEqual(res["exchange_order_id"], "ord_retry")
+        self.assertTrue(exe._hedge_mode)
+        self.assertEqual(ex.create_market_sell_order.call_count, 2)
+        first_params = ex.create_market_sell_order.call_args_list[0][0][2]
+        second_params = ex.create_market_sell_order.call_args_list[1][0][2]
+        self.assertNotIn("positionSide", first_params)
+        self.assertEqual(second_params.get("positionSide"), "SHORT")
+
 
 def tearDownModule():
     db_mod.engine.dispose()

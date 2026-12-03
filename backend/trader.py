@@ -1203,7 +1203,10 @@ class TradingBot:
         """
         if pos.get("is_paper", True) or self.executor is None or not hasattr(self.executor, "get_position"):
             return False
-        ex_pos = await asyncio.to_thread(self.executor.get_position, symbol)
+        try:
+            ex_pos = await asyncio.to_thread(self.executor.get_position, symbol, pos.get("direction"))
+        except TypeError:
+            ex_pos = await asyncio.to_thread(self.executor.get_position, symbol)
         if ex_pos is None:
             return False
 
@@ -1264,7 +1267,10 @@ class TradingBot:
         if sl_order_id and hasattr(self.executor, "_cancel_sl_order"):
             await asyncio.to_thread(self.executor._cancel_sl_order, symbol, sl_order_id)
         if hasattr(self.executor, "_cancel_all_open_sl_orders"):
-            await asyncio.to_thread(self.executor._cancel_all_open_sl_orders, symbol)
+            try:
+                await asyncio.to_thread(self.executor._cancel_all_open_sl_orders, symbol, pos.get("direction"))
+            except TypeError:
+                await asyncio.to_thread(self.executor._cancel_all_open_sl_orders, symbol)
 
         logger.info(
             "[LIVE] Reconciled %s: exchange position is 0; marking trade #%s closed (%s @ %s)",
