@@ -55,6 +55,7 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_min_quote_vol_usdt",
     "anomaly_cooldown_minutes",
 }
+PAPER_SHARED_WRITABLE_KEYS = {"http_proxy"}
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 _MASK_PREFIX = "****"
 
@@ -297,11 +298,11 @@ def write_settings(
     if env == "paper":
         paper_updates: Dict[str, str] = {}
         for k, v in updates.items():
-            if k in ("binance_key", "binance_secret"):
-                continue
+            # R5: strict whitelist. The paper environment may only write its own scoped keys plus the shared
+            # http_proxy; live-only keys (Binance keys, pushplus_token, anomaly_*, trading_mode) are dropped.
             if k in PAPER_SCOPED_SETTING_KEYS:
                 paper_updates[f"paper:{k}"] = v
-            else:
+            elif k in PAPER_SHARED_WRITABLE_KEYS:
                 paper_updates[k] = v
         updates = paper_updates
 

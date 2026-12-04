@@ -31,10 +31,30 @@ def _is_geo_block_error(exc: Exception) -> bool:
     return "451" in err_str or "restricted location" in err_str.lower()
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """HTTP 429 / 418 (IP ban) / Binance -1003: never retry these, back off instead."""
+    try:
+        import ccxt
+        if isinstance(exc, (ccxt.RateLimitExceeded, ccxt.DDoSProtection)):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    msg = str(exc).lower()
+    return (
+        "429" in msg or "418" in msg or "-1003" in msg
+        or "too many requests" in msg or "rate limit" in msg or "banned" in msg
+    )
+
+
+def _rate_limit_backoff_sec(exc: Exception) -> float:
+    msg = str(exc).lower()
+    return 120.0 if ("418" in msg or "banned" in msg) else 30.0
+
+
 def _call_with_jitter_retry(fn, attempts: int = 2, base_delay: float = 0.4, jitter: float = 0.8):
     """
-    Run *fn*; on a transient (non geo-block) error wait base_delay + random jitter and retry.
-    Jitter de-synchronises multiple bots that all hit the exchange at the top-of-hour candle close.
+    Run *fn*; on a transient error wait base_delay + random jitter and retry once.
+    Geo-block (451) and rate-limit (429/418) errors are NEVER retried: retrying would only extend an IP ban.
     """
     last_exc: Optional[Exception] = None
     for i in range(max(1, attempts)):
@@ -42,14 +62,18 @@ def _call_with_jitter_retry(fn, attempts: int = 2, base_delay: float = 0.4, jitt
             return fn()
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            if _is_geo_block_error(exc) or i + 1 >= attempts:
+            if _is_geo_block_error(exc) or _is_rate_limit_error(exc) or i + 1 >= attempts:
                 break
             time.sleep(base_delay + random.random() * jitter)
     assert last_exc is not None
     raise last_exc
 
 
+_TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400}
+
+
 class DataFeed:
+    _rate_limited_until: float = 0.0
     """
     Thin wrapper around ccxt for Binance market data and account info.
 
@@ -75,7 +99,11 @@ class DataFeed:
         self._secret = secret or ""
         self._authenticated = bool(api_key and secret)
         self._proxy = (proxy or "").strip() or os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY") or ""
+        # R3: _call_lock only guards short in-memory state (caches / exchange swap) and is NEVER held across
+        # network I/O or sleeps. Concurrent identical requests are de-duplicated by per-key in-flight locks.
         self._call_lock = threading.Lock()
+        self._inflight: dict = {}
+        self._rate_limited_until: float = 0.0
         self._ohlcv_cache: dict[tuple[str, str, int], tuple[float, pd.DataFrame]] = {}
         self._ticker_cache: dict[str, tuple[float, float]] = {}
         self._ohlcv_ttl: float = 2.5
@@ -183,6 +211,9 @@ class DataFeed:
                         kwargs["proxy"] = proxy
                     with httpx.Client(**kwargs) as client:
                         resp = client.get(url)
+                    if resp.status_code in (418, 429):
+                        self._note_rate_limit(Exception(f"HTTP {resp.status_code}"))
+                        return None
                     if resp.status_code == 200:
                         raw = resp.json()
                         if raw and isinstance(raw, list):
@@ -208,6 +239,9 @@ class DataFeed:
                         kwargs["proxy"] = proxy
                     with httpx.Client(**kwargs) as client:
                         resp = client.get(url)
+                    if resp.status_code in (418, 429):
+                        self._note_rate_limit(Exception(f"HTTP {resp.status_code}"))
+                        return None
                     if resp.status_code == 200:
                         p = float(resp.json().get("price") or 0)
                         if p > 0:
@@ -219,21 +253,63 @@ class DataFeed:
     # ------------------------------------------------------------------
     # OHLCV (thread-safe with short TTL cache for multi-bot sharing)
     # ------------------------------------------------------------------
+    def _inflight_lock(self, key) -> threading.Lock:
+        with self._call_lock:
+            inflight = self.__dict__.setdefault("_inflight", {})
+            lk = inflight.get(key)
+            if lk is None:
+                if len(inflight) > 256:
+                    inflight = self._inflight = {k: v for k, v in inflight.items() if v.locked()}
+                lk = threading.Lock()
+                inflight[key] = lk
+            return lk
+
+    def _note_rate_limit(self, exc: Exception) -> None:
+        backoff = _rate_limit_backoff_sec(exc)
+        with self._call_lock:
+            self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + backoff)
+        logger.warning("Binance rate limit (%s); pausing REST market-data calls for %.0fs", str(exc)[:120], backoff)
+
+    def _rate_limited(self) -> bool:
+        return time.monotonic() < self._rate_limited_until
+
     def get_ohlcv(
         self, symbol: str, timeframe: str = "1m", limit: int = 200
     ) -> Optional[pd.DataFrame]:
         cache_key = (symbol.upper(), timeframe, int(limit))
-        with self._call_lock:
-            now = time.monotonic()
-            cached_entry = self._ohlcv_cache.get(cache_key)
-            if cached_entry is not None and (now - cached_entry[0]) <= self._ohlcv_ttl:
-                return cached_entry[1].copy()
 
+        def _cached() -> Optional[pd.DataFrame]:
+            with self._call_lock:
+                entry = self._ohlcv_cache.get(cache_key)
+                if entry is not None and (time.monotonic() - entry[0]) <= self._ohlcv_ttl:
+                    return entry[1].copy()
+            return None
+
+        hit = _cached()
+        if hit is not None:
+            return hit
+
+        with self._inflight_lock(("ohlcv",) + cache_key):
+            # another thread may have just fetched the same key while we waited
+            hit = _cached()
+            if hit is not None:
+                return hit
+            if self._rate_limited():
+                return None
+
+            # R3: spread bots that all wake at candle close (>=5m bars) with a small pre-request jitter
+            tf_sec = _TF_SECONDS.get(timeframe, 60)
+            if tf_sec >= 300 and (time.time() % tf_sec) < 3.0:
+                time.sleep(random.random() * 1.0)
+
+            with self._call_lock:
+                exchange = self._exchange
+                geo_blocked = self._geo_blocked
             df: Optional[pd.DataFrame] = None
-            if self._exchange is not None and not self._geo_blocked:
+            if exchange is not None and not geo_blocked:
                 try:
                     raw = _call_with_jitter_retry(
-                        lambda: self._exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+                        lambda: exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
                     )
                     if raw:
                         df = pd.DataFrame(
@@ -244,8 +320,10 @@ class DataFeed:
                             df[col] = pd.to_numeric(df[col], errors="coerce")
                         df = df.dropna(subset=["close"]).reset_index(drop=True)
                 except Exception as exc:
-                    err_str = str(exc)
-                    if "451" in err_str or "restricted location" in err_str.lower():
+                    if _is_rate_limit_error(exc):
+                        self._note_rate_limit(exc)
+                        return None
+                    if _is_geo_block_error(exc):
                         if not self._geo_blocked:
                             logger.warning(
                                 "Binance API returned HTTP 451 (geo-restricted). "
@@ -260,9 +338,10 @@ class DataFeed:
                 df = self._fetch_fallback_ohlcv(symbol, timeframe, limit)
 
             if df is not None:
-                if len(self._ohlcv_cache) > 64:
-                    self._ohlcv_cache.clear()
-                self._ohlcv_cache[cache_key] = (time.monotonic(), df)
+                with self._call_lock:
+                    if len(self._ohlcv_cache) > 64:
+                        self._ohlcv_cache.clear()
+                    self._ohlcv_cache[cache_key] = (time.monotonic(), df)
                 return df.copy()
 
             logger.error(
@@ -283,33 +362,53 @@ class DataFeed:
                 return cached
 
         sym_key = symbol.upper()
-        with self._call_lock:
-            now = time.monotonic()
-            cached_t = self._ticker_cache.get(sym_key)
-            if cached_t is not None and (now - cached_t[0]) <= self._ticker_ttl:
-                return cached_t[1]
 
-            # 2. REST fallback
-            if self._exchange is not None and not self._geo_blocked:
-                try:
-                    ticker = _call_with_jitter_retry(lambda: self._exchange.fetch_ticker(symbol))
-                    price = float(ticker.get("last") or ticker.get("close") or 0)
-                    if price > 0:
-                        self._ticker_cache[sym_key] = (time.monotonic(), price)
-                        return price
-                except Exception as exc:
-                    err_str = str(exc)
-                    if "451" in err_str or "restricted location" in err_str.lower():
-                        if not self._geo_blocked:
-                            logger.warning("Binance API returned HTTP 451 on fetch_ticker.")
-                            self._geo_blocked = True
-                    else:
-                        logger.warning("get_ticker ccxt error (%s): %s", symbol, exc)
+        def _fresh() -> Optional[float]:
+            with self._call_lock:
+                ct = self._ticker_cache.get(sym_key)
+                if ct is not None and (time.monotonic() - ct[0]) <= self._ticker_ttl:
+                    return ct[1]
+            return None
 
-            real_p = self._fetch_fallback_ticker(symbol)
-            if real_p is not None:
-                self._ticker_cache[sym_key] = (time.monotonic(), real_p)
-                return real_p
+        px = _fresh()
+        if px is not None:
+            return px
+
+        with self._inflight_lock(("ticker", sym_key)):
+            px = _fresh()
+            if px is not None:
+                return px
+            with self._call_lock:
+                cached_t = self._ticker_cache.get(sym_key)
+                exchange = self._exchange
+                geo_blocked = self._geo_blocked
+
+            # 2. REST fallback (skipped while rate-limited)
+            if not self._rate_limited():
+                if exchange is not None and not geo_blocked:
+                    try:
+                        ticker = _call_with_jitter_retry(lambda: exchange.fetch_ticker(symbol))
+                        price = float(ticker.get("last") or ticker.get("close") or 0)
+                        if price > 0:
+                            with self._call_lock:
+                                self._ticker_cache[sym_key] = (time.monotonic(), price)
+                            return price
+                    except Exception as exc:
+                        if _is_rate_limit_error(exc):
+                            self._note_rate_limit(exc)
+                        elif _is_geo_block_error(exc):
+                            if not self._geo_blocked:
+                                logger.warning("Binance API returned HTTP 451 on fetch_ticker.")
+                                self._geo_blocked = True
+                        else:
+                            logger.warning("get_ticker ccxt error (%s): %s", symbol, exc)
+
+                if not self._rate_limited():
+                    real_p = self._fetch_fallback_ticker(symbol)
+                    if real_p is not None:
+                        with self._call_lock:
+                            self._ticker_cache[sym_key] = (time.monotonic(), real_p)
+                        return real_p
 
             # 3. Last resort: very recent cached price (<=15s) rather than skipping the bar entirely
             if cached_t is not None and (time.monotonic() - cached_t[0]) <= 15.0:

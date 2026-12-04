@@ -8,6 +8,7 @@ Each symbol gets its own MAStrategy instance so confirm_count is never shared.
 
 import logging
 import math
+import os
 import sys
 from datetime import datetime
 from typing import Optional, Tuple
@@ -31,7 +32,29 @@ VALID_STRATEGY_MODES = {"balanced", "breakout", "classic", "ribbon"}
 DEFAULT_COOLDOWN_BARS = 30
 DEFAULT_FEE_RATE = 0.0004
 DEFAULT_SLIPPAGE_RATE = 0.0001
-PLAN_A_MAX_HTF_MA200_BIAS = 0.10  # Cap Plan A entries when price deviates >10% from HTF MA200 (anti-exhaustion)
+PLAN_A_MAX_HTF_MA200_BIAS = 0.10  # Floor of the Plan A cap: entries >10% away from HTF MA200 are blocked (anti-exhaustion)
+PLAN_A_BIAS_ATR_MULT = 6.0  # R4: for very volatile coins the cap widens to 6 x HTF_ATR14 / MA200 (never below 10%)
+# Optional Plan A filter: |price - HTF MA25| <= N x HTF_ATR14. DISABLED by default (0): backtests on BTC/ETH
+# (2026-06..11) showed it cuts ~20% of trades and clearly lowers returns. Set env PLAN_A_MA25_ATR_MULT=2.2 to enable.
+try:
+    PLAN_A_MAX_HTF_MA25_ATR_MULT = float(os.environ.get("PLAN_A_MA25_ATR_MULT", "0") or 0)
+except ValueError:
+    PLAN_A_MAX_HTF_MA25_ATR_MULT = 0.0
+
+
+def plan_a_macro_bias_exceeded(price: float, htf_ma200: float, htf_atr14: float = math.nan) -> bool:
+    """
+    True when *price* is over-extended from HTF MA200 for Plan A (balanced).
+    Cap = max(10%, 6 x HTF_ATR14 / MA200): BTC-like coins keep the fixed 10% cap, while high-volatility altcoins
+    (15m ATR > ~1.7% of price) get a proportionally wider cap so trend continuations are not systematically filtered.
+    Missing/invalid data never blocks (returns False).
+    """
+    if math.isnan(price) or math.isnan(htf_ma200) or htf_ma200 <= 0:
+        return False
+    cap = PLAN_A_MAX_HTF_MA200_BIAS
+    if not math.isnan(htf_atr14) and htf_atr14 > 0:
+        cap = max(cap, PLAN_A_BIAS_ATR_MULT * htf_atr14 / htf_ma200)
+    return abs(price - htf_ma200) / htf_ma200 > cap
 
 
 class MAStrategy:
@@ -350,6 +373,7 @@ class MAStrategy:
         strategy_mode: str = "balanced",
         htf_ma200: float = math.nan,
         htf_ma99: float = math.nan,
+        htf_atr14: float = math.nan,
     ) -> Optional[str]:
         """
         1m Fast One-Way Momentum Override (captures sudden high-volume waterfalls/breakouts
@@ -384,12 +408,7 @@ class MAStrategy:
         else:
             return None
 
-        if (
-            mode == "balanced"
-            and not math.isnan(htf_ma200)
-            and htf_ma200 > 0
-            and abs(c - htf_ma200) / htf_ma200 > PLAN_A_MAX_HTF_MA200_BIAS
-        ):
+        if mode == "balanced" and plan_a_macro_bias_exceeded(c, htf_ma200, htf_atr14):
             return None
 
         if vol_recent5_avg < min_vol_mult * vol_ma20:
@@ -557,9 +576,14 @@ class MAStrategy:
             )
             h_long = h_long and (htf_close > htf_ma200) and ((htf_ma60 > htf_ma200) or early_long_rev)
             h_short = h_short and (htf_close < htf_ma200) and ((htf_ma60 < htf_ma200) or early_short_rev)
-            if mode == "balanced" and htf_ma200 > 0:
+            if mode == "balanced":
                 ref_c = htf_close if math.isnan(ltf_close) else ltf_close
-                macro_bias_ok = abs(ref_c - htf_ma200) / htf_ma200 <= PLAN_A_MAX_HTF_MA200_BIAS
+                macro_bias_ok = not plan_a_macro_bias_exceeded(ref_c, htf_ma200, htf_atr14)
+                # 15m MA25 deviation filter (both directions): block entries stretched away from the HTF MA25
+                if PLAN_A_MAX_HTF_MA25_ATR_MULT > 0 and not math.isnan(htf_atr14) and htf_atr14 > 0:
+                    macro_bias_ok = macro_bias_ok and (
+                        abs(ref_c - htf_ma25) <= PLAN_A_MAX_HTF_MA25_ATR_MULT * htf_atr14
+                    )
                 h_long = h_long and macro_bias_ok
                 h_short = h_short and macro_bias_ok
 
@@ -999,6 +1023,7 @@ class MAStrategy:
                 strategy_mode=mode,
                 htf_ma200=htf_ma200,
                 htf_ma99=htf_ma99,
+                htf_atr14=htf_atr14,
             )
 
         return self.evaluate_bar(

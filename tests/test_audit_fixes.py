@@ -2680,6 +2680,127 @@ class TestFifthAuditFixes(unittest.TestCase):
         )
         self.assertIsNone(fast_blocked)
 
+    # ---- R1-R5 fixes -------------------------------------------------
+    def test_r1_live_open_close_push_wechat_via_nowait_and_paper_does_not(self):
+        import notifier as nt
+
+        t, c = nt.build_wechat_open("BTCUSDT", "long", 100.0, "99.0000", "101.0000", "1m", 2)
+        self.assertIn("BTC-U", t)
+        self.assertNotIn("USDT", c)
+        t2, c2 = nt.build_wechat_close("BTCUSDT", "short", 100.0, 99.0, 12.5, 1.2, "stop_loss")
+        self.assertIn("+12.50", t2)
+
+        async def run():
+            n = nt.TelegramNotifier(token="", chat_id="", pushplus_token="tok")
+            with patch.object(n, "_send_pushplus_sync", return_value=True) as pp:
+                n.send_nowait("m", parse_mode=None, wechat_title=t, wechat_content=c)
+                n.send_nowait("m", parse_mode=None)  # paper: no wechat payload -> nothing sent
+                await asyncio.gather(*list(nt._BACKGROUND_TASKS))
+                self.assertEqual(pp.call_count, 1)
+        asyncio.run(run())
+
+    def test_r2_pushplus_uses_dedicated_pool_and_total_budget(self):
+        import notifier as nt
+        import httpx
+
+        self.assertTrue(nt._NOTIFY_EXECUTOR._thread_name_prefix.startswith("notify"))
+        n = nt.TelegramNotifier(pushplus_token="tok")
+        # ReadTimeout must not be retried (R7) 
+        with patch.object(nt.httpx, "Client") as cli, patch.object(nt.time, "sleep") as slp:
+            cli.return_value.__enter__.return_value.post.side_effect = httpx.ReadTimeout("slow")
+            self.assertFalse(n._send_pushplus_sync("t", "c"))
+            self.assertEqual(cli.return_value.__enter__.return_value.post.call_count, 1)
+            slp.assert_not_called()
+        # Connect errors retried but bounded by the total budget
+        with patch.object(nt.httpx, "Client") as cli, patch.object(nt.time, "sleep") as slp, \
+                patch.object(nt, "PUSHPLUS_TOTAL_BUDGET_SEC", 0.0):
+            cli.return_value.__enter__.return_value.post.side_effect = httpx.ConnectTimeout("hs")
+            self.assertFalse(n._send_pushplus_sync("t", "c"))
+            self.assertEqual(cli.return_value.__enter__.return_value.post.call_count, 1)
+
+    def test_r3_rate_limit_not_retried_and_sleep_outside_lock(self):
+        import data_feed as df_mod
+
+        feed = df_mod.DataFeed(use_futures=True, allow_spot_fallback=False)
+        ex = MagicMock()
+        ex.fetch_ohlcv.side_effect = Exception("binance 429 Too Many Requests")
+        feed._exchange = ex
+        with patch.object(df_mod.time, "sleep") as slp, patch.object(feed, "_fetch_fallback_ohlcv") as fb:
+            self.assertIsNone(feed.get_ohlcv("BTCUSDT", "1m", 10))
+        self.assertEqual(ex.fetch_ohlcv.call_count, 1)
+        slp.assert_not_called()
+        fb.assert_not_called()
+        self.assertTrue(feed._rate_limited())
+        # while backing off, no further REST calls are made
+        self.assertIsNone(feed.get_ohlcv("ETHUSDT", "1m", 10))
+        self.assertEqual(ex.fetch_ohlcv.call_count, 1)
+
+        # the retry sleep must not hold the feed lock
+        feed2 = df_mod.DataFeed(use_futures=True, allow_spot_fallback=False)
+        ex2 = MagicMock()
+        ex2.fetch_ticker.side_effect = [Exception("timeout"), {"last": 10.0}]
+        feed2._exchange = ex2
+        held = []
+        def fake_sleep(_):
+            held.append(feed2._call_lock.locked())
+        with patch.object(df_mod.time, "sleep", side_effect=fake_sleep):
+            self.assertEqual(feed2.get_ticker("BTCUSDT"), 10.0)
+        self.assertEqual(held, [False])
+
+    def test_r5_paper_env_cannot_write_live_only_settings(self):
+        from routers import settings as st
+
+        captured = {}
+        def fake_update(db, updates):
+            captured.update(updates)
+            return dict(updates)
+        req = MagicMock()
+        req.app.state.config = None
+        with patch.object(st, "update_settings", side_effect=fake_update), \
+                patch.object(st, "_hot_reload_bot_settings"), \
+                patch.object(st, "get_all_settings", return_value={}):
+            st.write_settings(
+                {"pushplus_token": "evil", "anomaly_alert_enabled": "0", "trading_mode": "live",
+                 "binance_key": "k", "http_proxy": "http://127.0.0.1:7890", "strategy_mode": "classic"},
+                req, env="paper", db=MagicMock(),
+            )
+        self.assertEqual(captured, {"http_proxy": "http://127.0.0.1:7890", "paper:strategy_mode": "classic"})
+
+    def test_r4_plan_a_cap_widens_for_volatile_coins_but_floor_is_10pct(self):
+        from strategy import plan_a_macro_bias_exceeded as ex
+        import math
+        # 12% away: blocked with calm ATR (1.6%) or no ATR info
+        self.assertTrue(ex(88.0, 100.0, 1.6))
+        self.assertTrue(ex(88.0, 100.0, math.nan))
+        # volatile altcoin (ATR 3% -> cap 18%): same 12% deviation allowed
+        self.assertFalse(ex(88.0, 100.0, 3.0))
+        # 18%+ still blocked; NaN MA200 never blocks
+        self.assertTrue(ex(80.0, 100.0, 3.0))
+        self.assertFalse(ex(80.0, math.nan, 3.0))
+        # boundary: exactly 10% is allowed
+        self.assertFalse(ex(90.0, 100.0, 0.5))
+        # fast-momentum honours htf_atr14 too
+        kw = dict(o=51600.0, c=51400.0, ma7_seq=(51800.0, 51700.0, 51550.0), ma25_seq=(51950.0, 51900.0, 51850.0),
+                  ma60=52100.0, atr14=150.0, htf_ma60=57000.0,
+                  recent_opens=(51900.0, 51800.0, 51700.0, 51600.0),
+                  recent_closes=(51800.0, 51700.0, 51600.0, 51400.0),
+                  close_prev5=52100.0, vol_recent5_avg=500.0, vol_ma20=100.0, htf_ma200=59000.0)
+        self.assertIsNone(MAStrategy.check_fast_momentum_scalars(strategy_mode="balanced", **kw))
+        self.assertEqual(MAStrategy.check_fast_momentum_scalars(strategy_mode="balanced", htf_atr14=1500.0, **kw), "short")
+        # breakout mode (Plan B) is unaffected by the Plan A cap
+        self.assertEqual(MAStrategy.check_fast_momentum_scalars(strategy_mode="breakout", **kw), "short")
+
+    def test_plan_a_ma25_filter_off_by_default_and_blocks_when_enabled(self):
+        import strategy as stg
+        kw = dict(ltf_close=51668.4, htf_close=51834.9, htf_ma7=52479.5, htf_ma25=54681.7,
+                  htf_ma25_prev2=55200.0, htf_ma60=57168.7, htf_ma60_prev2=57500.0,
+                  htf_ma200=57400.0, htf_atr14=974.4, strategy_mode="balanced")
+        self.assertEqual(stg.PLAN_A_MAX_HTF_MA25_ATR_MULT, 0.0)
+        self.assertEqual(MAStrategy.check_htf_mode_scalars(**kw), "short")
+        with patch.object(stg, "PLAN_A_MAX_HTF_MA25_ATR_MULT", 2.2):
+            self.assertIsNone(MAStrategy.check_htf_mode_scalars(**kw))  # ~3.1 ATR below MA25
+            self.assertEqual(MAStrategy.check_htf_mode_scalars(**{**kw, "strategy_mode": "classic"}), "short")
+
 
 def tearDownModule():
     db_mod.engine.dispose()

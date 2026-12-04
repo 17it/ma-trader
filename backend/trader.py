@@ -32,6 +32,7 @@ from strategy import (
     VALID_TRAILING_MAS,
 )
 from binance_ws import BinanceWSStreamer
+from notifier import build_wechat_close, build_wechat_open
 
 logger = logging.getLogger(__name__)
 
@@ -1127,9 +1128,16 @@ class TradingBot:
                 self.broadcast({"type": "log", "level": "info", "message": msg})
                 if self.notifier:
                     try:
-                        await self.notifier.send(msg, parse_mode=None)
-                    except Exception:
-                        pass
+                        wx_t = wx_c = None
+                        if not is_paper:
+                            wx_t, wx_c = build_wechat_open(
+                                symbol, direction, entry_price, f"{stop_loss:.4f}", f"{take_profit:.4f}",
+                                getattr(config, "timeframe", "1m"), signal.get("confirm", "?"),
+                            )
+                        # R1/R2: non-blocking; live opens also go to WeChat (PushPlus)
+                        self.notifier.send_nowait(msg, parse_mode=None, wechat_title=wx_t, wechat_content=wx_c)
+                    except Exception as exc:
+                        logger.warning("Open notification dispatch failed: %s", exc)
 
             finally:
                 session.close()
@@ -1143,7 +1151,7 @@ class TradingBot:
             })
             if self.notifier and not is_paper:
                 try:
-                    await self.notifier.notify_error(f"[{symbol}] 实盘开仓失败: {exc}")
+                    await self.notifier.notify_error(f"[{symbol}] 实盘开仓失败: {exc}", wechat=True)
                 except Exception:
                     pass
 
@@ -1691,9 +1699,15 @@ class TradingBot:
                 self.broadcast({"type": "log", "level": "info", "message": msg})
                 if self.notifier:
                     try:
-                        await self.notifier.send(msg, parse_mode=None)
+                        wx_t = wx_c = None
+                        if not is_paper:
+                            wx_t, wx_c = build_wechat_close(
+                                symbol, pos_dir or "?", entry_p, exit_price, float(pnl), float(pnl_pct), reason
+                            )
+                        # R1/R2: non-blocking (we hold the trade close lock here); live closes also go to WeChat
+                        self.notifier.send_nowait(msg, parse_mode=None, wechat_title=wx_t, wechat_content=wx_c)
                     except Exception as exc:
-                        logger.warning("Telegram close notification failed: %s", exc)
+                        logger.warning("Close notification dispatch failed: %s", exc)
 
             except Exception as exc:
                 rearmed_id = getattr(exc, "rearmed_sl_order_id", None)
@@ -1705,7 +1719,7 @@ class TradingBot:
                 logger.error("_close_trade(%s) failed: %s", symbol, exc, exc_info=True)
                 if self.notifier and not is_paper:
                     try:
-                        await self.notifier.notify_error(f"[{symbol}] 实盘平仓失败 ({reason}): {exc}")
+                        await self.notifier.notify_error(f"[{symbol}] 实盘平仓失败 ({reason}): {exc}", wechat=True)
                     except Exception:
                         pass
         release_trade_close_lock(trade_id)

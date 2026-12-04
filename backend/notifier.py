@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import httpx
@@ -20,6 +21,12 @@ PUSHPLUS_MAX_ATTEMPTS = 3
 PUSHPLUS_CONNECT_TIMEOUT = 10.0
 PUSHPLUS_READ_TIMEOUT = 12.0
 PUSHPLUS_RETRY_BACKOFF_SEC = 1.0
+PUSHPLUS_TOTAL_BUDGET_SEC = 25.0  # R2: hard cap on one PushPlus send (all retries included)
+
+# R2: notifications run on their own small pool so slow PushPlus/Telegram calls can never starve the
+# default asyncio thread pool used by market data, order placement and stop-loss updates.
+_NOTIFY_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="notify")
+_BACKGROUND_TASKS: set = set()
 _TOKEN_RE = re.compile(r"/bot[^/\s]+")
 _PROXY_CRED_RE = re.compile(r"://[^/@\s]+@")
 _WECHAT_SYM_RE = re.compile(r"USDT\b", re.IGNORECASE)
@@ -62,6 +69,36 @@ def sanitize_wechat_text(text: str) -> str:
     for src, dst in replacements:
         out = out.replace(src, dst)
     return out
+
+
+def build_wechat_open(symbol: str, direction: str, entry, sl, tp, tf="?", confirms="?") -> tuple:
+    """Neutral WeChat title/content for a LIVE position opening."""
+    side_code = "L" if direction == "long" else "S"
+    sym = _format_neutral_symbol(symbol)
+    title = f"系统状态建立: {sym} ({side_code})"
+    content = (
+        f"事件: 实盘状态建立 ({side_code})\n"
+        f"标的: {sym}\n"
+        f"参考位: {entry} | 保护位: {sl} | 目标位: {tp}\n"
+        f"周期: {tf} | 确认: {confirms}"
+    )
+    return title, content
+
+
+def build_wechat_close(symbol: str, direction: str, entry, exit_price, pnl: float, pnl_pct: float, reason="?") -> tuple:
+    """Neutral WeChat title/content for a LIVE position closing."""
+    side_code = "L" if direction == "long" else "S"
+    sym = _format_neutral_symbol(symbol)
+    sign = "+" if pnl >= 0 else ""
+    title = f"系统状态结算: {sym} ({sign}{pnl:.2f})"
+    content = (
+        f"事件: 实盘状态结算 ({side_code})\n"
+        f"标的: {sym}\n"
+        f"参考位: {entry} | 结算位: {exit_price}\n"
+        f"原因: {reason}\n"
+        f"净变动: {sign}{pnl:.2f} ({sign}{pnl_pct:.2f}%)"
+    )
+    return title, content
 
 
 def _redact(text: str) -> str:
@@ -157,12 +194,14 @@ class TelegramNotifier:
         if not want_tg and not want_wx:
             return False
 
+        loop = asyncio.get_running_loop()
         tasks = []
         if want_tg:
-            tasks.append(asyncio.to_thread(self._send_sync, message, parse_mode))
+            tasks.append(loop.run_in_executor(_NOTIFY_EXECUTOR, self._send_sync, message, parse_mode))
         if want_wx:
             tasks.append(
-                asyncio.to_thread(
+                loop.run_in_executor(
+                    _NOTIFY_EXECUTOR,
                     self._send_pushplus_sync,
                     wechat_title or "系统指标提醒",
                     wechat_content or "",
@@ -171,11 +210,31 @@ class TelegramNotifier:
         results = await asyncio.gather(*tasks, return_exceptions=True)
         return any(r is True for r in results)
 
+    def send_nowait(
+        self,
+        message: str,
+        parse_mode: Optional[str] = "Markdown",
+        *,
+        wechat_title: Optional[str] = None,
+        wechat_content: Optional[str] = None,
+    ) -> None:
+        """Fire-and-forget send: never blocks the caller (e.g. while holding a trade close lock)."""
+        try:
+            task = asyncio.get_running_loop().create_task(
+                self.send(message, parse_mode, wechat_title=wechat_title, wechat_content=wechat_content)
+            )
+        except RuntimeError:
+            return
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+
     async def send_wechat_only(self, title: str, content: str) -> bool:
         """Send a direct PushPlus WeChat notification without dispatching to Telegram."""
         if not self._wechat_enabled:
             return False
-        return await asyncio.to_thread(self._send_pushplus_sync, title, content)
+        return await asyncio.get_running_loop().run_in_executor(
+            _NOTIFY_EXECUTOR, self._send_pushplus_sync, title, content
+        )
 
     def _send_pushplus_sync(self, title: str, content: str) -> bool:
         """Send a neutral monitoring alert via PushPlus directly (bypasses overseas proxy)."""
@@ -191,6 +250,7 @@ class TelegramNotifier:
             body = None
             last_net_exc: Optional[Exception] = None
             # Overseas servers often hit TLS handshake timeouts to pushplus.plus: retry network-level failures only
+            deadline = time.monotonic() + PUSHPLUS_TOTAL_BUDGET_SEC
             for attempt in range(PUSHPLUS_MAX_ATTEMPTS):
                 try:
                     with httpx.Client(timeout=httpx.Timeout(PUSHPLUS_READ_TIMEOUT, connect=PUSHPLUS_CONNECT_TIMEOUT)) as client:
@@ -201,8 +261,13 @@ class TelegramNotifier:
                     break
                 except (httpx.TransportError, OSError) as net_exc:
                     last_net_exc = net_exc
-                    if attempt + 1 < PUSHPLUS_MAX_ATTEMPTS:
-                        time.sleep(PUSHPLUS_RETRY_BACKOFF_SEC * (attempt + 1))
+                    # R7: a ReadTimeout may mean PushPlus already accepted the message -> do not resend (duplicates)
+                    if isinstance(net_exc, httpx.ReadTimeout):
+                        break
+                    backoff = PUSHPLUS_RETRY_BACKOFF_SEC * (attempt + 1)
+                    if attempt + 1 >= PUSHPLUS_MAX_ATTEMPTS or time.monotonic() + backoff >= deadline:
+                        break
+                    time.sleep(backoff)
             if last_net_exc is not None:
                 raise last_net_exc
             if isinstance(body, dict) and body.get("code") not in (None, 200):
@@ -312,14 +377,8 @@ class TelegramNotifier:
         wx_title = None
         wx_content = None
         if not is_paper:
-            side_code = "L" if direction == "long" else "S"
-            sym_neutral = _format_neutral_symbol(symbol)
-            wx_title = f"系统状态建立: {sym_neutral} ({side_code})"
-            wx_content = (
-                f"事件: 实盘状态建立 ({side_code})\n"
-                f"标的: {sym_neutral}\n"
-                f"参考位: {entry:,.4f} | 保护位: {sl:,.4f} | 目标位: {tp:,.4f}\n"
-                f"周期: {tf} | 确认: {confirms}"
+            wx_title, wx_content = build_wechat_open(
+                symbol, direction, f"{entry:,.4f}", f"{sl:,.4f}", f"{tp:,.4f}", tf, confirms
             )
         await self.send(msg, wechat_title=wx_title, wechat_content=wx_content)
 
@@ -355,14 +414,9 @@ class TelegramNotifier:
         wx_title = None
         wx_content = None
         if not is_paper:
-            side_code = "L" if direction == "long" else "S"
-            sym_neutral = _format_neutral_symbol(symbol)
-            wx_title = f"系统状态结算: {sym_neutral} ({pnl_sign}{pnl:.2f})"
-            wx_content = (
-                f"事件: 实盘状态结算 ({side_code})\n"
-                f"标的: {sym_neutral}\n"
-                f"原因: {trade.get('close_reason', '?')}\n"
-                f"净变动: {pnl_sign}{pnl:.2f} ({pnl_sign}{pnl_pct:.2f}%)"
+            wx_title, wx_content = build_wechat_close(
+                symbol, direction, trade.get("entry_price", "?"), trade.get("exit_price", "?"),
+                pnl, pnl_pct, trade.get("close_reason", "?"),
             )
         await self.send(msg, wechat_title=wx_title, wechat_content=wx_content)
 
@@ -372,9 +426,18 @@ class TelegramNotifier:
         msg = f"⚠️ *信号确认 {symbol} {dir_cn}* `{confirm}/{max_confirm}`\n`[{bar}]`"
         await self.send(msg)
 
-    async def notify_error(self, error_msg: str) -> None:
-        msg = f"🚨 *系统错误*\n`{_redact(error_msg)}`"
-        await self.send(msg)
+    async def notify_error(self, error_msg: str, wechat: bool = False) -> None:
+        """Telegram error alert; set wechat=True for LIVE-trading failures so they also reach PushPlus."""
+        safe = _redact(error_msg)
+        msg = f"🚨 *系统错误*\n`{safe}`"
+        if wechat:
+            await self.send(
+                msg,
+                wechat_title="系统异常提醒",
+                wechat_content=f"事件: 系统异常\n详情: {safe[:300]}",
+            )
+        else:
+            await self.send(msg)
 
     async def notify_bot_started(self) -> None:
         await self.send("🤖 *MA Trader 已启动*")

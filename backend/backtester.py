@@ -473,6 +473,7 @@ class Backtester:
                     strategy_mode=mode,
                     htf_ma200=h_ma200,
                     htf_ma99=h_ma99,
+                    htf_atr14=h_atr,
                 )
 
             sig = strategy.evaluate_bar(
