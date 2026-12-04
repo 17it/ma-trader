@@ -24,7 +24,7 @@
   <!-- FontAwesome 6 -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha384-PPIZEGYM1v8zp5Py7UjFb79S58UeqCL9pYVnVPURKEqvioPROaVAJKKLzvH2rDnI" crossorigin="anonymous" />
   <!-- Custom Element-UI themed styles -->
-  <link rel="stylesheet" href="css/style.css?v=20261201_1" />
+  <link rel="stylesheet" href="css/style.css?v=20261204_1" />
 </head>
 <body>
 
@@ -1029,13 +1029,18 @@
                 <!-- Plan A -->
                 <div class="col-md-6 col-xl-3">
                   <div class="p-3 rounded border border-primary-subtle h-100 d-flex flex-column gap-2" style="background: rgba(56, 189, 248, 0.04);">
-                    <div class="d-flex align-items-center justify-content-between">
-                      <span class="fw-bold text-primary"><i class="fa-solid fa-scale-balanced me-1"></i>方案 A：高胜率均衡版</span>
+                    <div class="d-flex align-items-center justify-content-between gap-1 flex-wrap">
+                      <span class="d-inline-flex align-items-center gap-1">
+                        <span class="fw-bold text-primary"><i class="fa-solid fa-scale-balanced me-1"></i>方案 A：高胜率均衡版</span>
+                        <button type="button" class="strategy-help-btn" data-strategy-detail="balanced" title="点击查看方案 A 图文详解" aria-label="查看方案 A 图文详解">
+                          <i class="fa-regular fa-circle-question"></i><span>图解</span>
+                        </button>
+                      </span>
                       <span class="badge bg-primary text-white">默认推荐</span>
                     </div>
                     <div class="small text-secondary" style="line-height:1.65;">
                       <div class="mb-2">
-                        <strong class="text-body">核心含义：</strong>「小周期精准进场 + 大周期定趋势与止损追踪 + 1m 极速崩盘/暴拉通道 + 动态阶梯锁盈」。常规要求高级框架 <code>MA7/25/60</code> 同向排列、斜率共振且位于 <code>MA200</code> 顺势侧；若遇 <strong>1m 爆量极速单边</strong>（5分钟波幅 <code>≥3.8×ATR</code> 且 <code>≥0.5%</code>、均量 <code>≥2.0x</code> 且破大周期 <code>MA60</code>）则自动豁免慢速均线滞后顺势切入；浮盈达 <strong>1.0R</strong> 锁 <strong>+0.35R</strong>、<strong>1.5R</strong> 锁 <strong>+0.85R</strong>、<strong>≥2.0R</strong> 动态紧跟最优价并结合大周期均线追踪出场。
+                        <strong class="text-body">核心含义：</strong>「小周期精准进场 + 大周期定趋势与止损追踪 + 1m 极速崩盘/暴拉通道 + 动态阶梯锁盈」。常规要求高级框架 <code>MA7/25/60</code> 同向排列、斜率共振且位于 <code>MA200</code> 顺势侧（偏离 <code>MA200</code> 超过 <code>max(10%, 6×HTF_ATR/MA200)</code> 自动禁开防追空/追高）；若遇 <strong>1m 爆量极速单边</strong>（5分钟波幅 <code>≥3.8×ATR</code> 且 <code>≥0.5%</code>、均量 <code>≥2.0x</code> 且破大周期 <code>MA60 &amp; MA200</code>）则自动豁免慢速均线滞后顺势切入；浮盈达 <strong>1.0R</strong> 锁 <strong>+0.35R</strong>、<strong>1.5R</strong> 锁 <strong>+0.85R</strong>、<strong>≥2.0R</strong> 动态紧跟最优价并结合大周期均线追踪出场。
                       </div>
                       <div class="mb-2">
                         <strong class="text-body">适用场景：</strong><strong>全天候主力方案</strong>（兼顾震荡过渡期与趋势期），适合运行在短周期盯盘（<code>1m / 15m</code>）、追求稳健净值曲线的日常交易。
@@ -1054,8 +1059,13 @@
                 <!-- Plan B -->
                 <div class="col-md-6 col-xl-3">
                   <div class="p-3 rounded border border-success-subtle h-100 d-flex flex-column gap-2" style="background: rgba(16, 185, 129, 0.04);">
-                    <div class="d-flex align-items-center justify-content-between">
-                      <span class="fw-bold text-success"><i class="fa-solid fa-bolt me-1"></i>方案 B：单边爆发版</span>
+                    <div class="d-flex align-items-center justify-content-between gap-1 flex-wrap">
+                      <span class="d-inline-flex align-items-center gap-1">
+                        <span class="fw-bold text-success"><i class="fa-solid fa-bolt me-1"></i>方案 B：单边爆发版</span>
+                        <button type="button" class="strategy-help-btn" data-strategy-detail="breakout" title="点击查看方案 B 图文详解" aria-label="查看方案 B 图文详解">
+                          <i class="fa-regular fa-circle-question"></i><span>图解</span>
+                        </button>
+                      </span>
                       <span class="badge bg-success-subtle text-success border border-success-subtle">强单边利器</span>
                     </div>
                     <div class="small text-secondary" style="line-height:1.65;">
@@ -1079,8 +1089,13 @@
                 <!-- Plan C: Ribbon -->
                 <div class="col-md-6 col-xl-3">
                   <div class="p-3 rounded border border-info-subtle h-100 d-flex flex-column gap-2" style="background: rgba(6, 182, 212, 0.04);">
-                    <div class="d-flex align-items-center justify-content-between">
-                      <span class="fw-bold text-info"><i class="fa-solid fa-wave-square me-1"></i>方案 C：双均线贴线版</span>
+                    <div class="d-flex align-items-center justify-content-between gap-1 flex-wrap">
+                      <span class="d-inline-flex align-items-center gap-1">
+                        <span class="fw-bold text-info"><i class="fa-solid fa-wave-square me-1"></i>方案 C：双均线贴线版</span>
+                        <button type="button" class="strategy-help-btn" data-strategy-detail="ribbon" title="点击查看方案 C 图文详解" aria-label="查看方案 C 图文详解">
+                          <i class="fa-regular fa-circle-question"></i><span>图解</span>
+                        </button>
+                      </span>
                       <span class="badge bg-info-subtle text-info border border-info-subtle">MA7/25 单边波段</span>
                     </div>
                     <div class="small text-secondary" style="line-height:1.65;">
@@ -1104,8 +1119,13 @@
                 <!-- Classic -->
                 <div class="col-md-6 col-xl-3">
                   <div class="p-3 rounded border border-warning-subtle h-100 d-flex flex-column gap-2" style="background: rgba(245, 158, 11, 0.04);">
-                    <div class="d-flex align-items-center justify-content-between">
-                      <span class="fw-bold text-warning"><i class="fa-solid fa-layer-group me-1"></i>经典多均线版</span>
+                    <div class="d-flex align-items-center justify-content-between gap-1 flex-wrap">
+                      <span class="d-inline-flex align-items-center gap-1">
+                        <span class="fw-bold text-warning"><i class="fa-solid fa-layer-group me-1"></i>经典多均线版</span>
+                        <button type="button" class="strategy-help-btn" data-strategy-detail="classic" title="点击查看经典版图文详解" aria-label="查看经典版图文详解">
+                          <i class="fa-regular fa-circle-question"></i><span>图解</span>
+                        </button>
+                      </span>
                       <span class="badge bg-warning-subtle text-warning border border-warning-subtle">1h / 4h 长波段</span>
                     </div>
                     <div class="small text-secondary" style="line-height:1.65;">
@@ -1588,6 +1608,27 @@
   </div>
 </div>
 
+<!-- ═══════════════════ STRATEGY ILLUSTRATED GUIDE MODAL ═══════════════════ -->
+<div class="modal fade" id="strategyDetailModal" tabindex="-1" aria-labelledby="strategyDetailModalTitle" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content card-dark shadow-lg">
+      <div class="modal-header py-2">
+        <h6 class="modal-title fs-6 d-flex align-items-center gap-2" id="strategyDetailModalTitle">
+          <i class="fa-solid fa-compass-drafting text-primary"></i>
+          <span>量化交易策略机制图文全解</span>
+          <span class="small text-secondary fw-normal d-none d-sm-inline">（与最新实盘/回测引擎代码实时对齐）</span>
+        </h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body p-3" id="strategyDetailModalBody"></div>
+      <div class="modal-footer py-2 justify-content-between">
+        <span class="small text-secondary"><i class="fa-regular fa-lightbulb me-1 text-warning"></i>提示：点击弹框顶部胶囊按钮可直接横向切换对比四个策略</span>
+        <button type="button" class="btn btn-secondary btn-sm px-3" data-bs-dismiss="modal">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Scripts -->
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js" integrity="sha384-o5uz97et3bErHvpKfD4Jz4n0JfhJDWABFuF4NP+iEEDxE1VwMWJ19QGR0lqFZnr6" crossorigin="anonymous"></script>
@@ -1597,5 +1638,6 @@
 <script src="js/settings.js?v=20261203_1"></script>
 <script src="js/backtest.js?v=20261201_1"></script>
 <script src="js/app.js?v=20261203_1"></script>
+<script src="js/strategy-guide.js?v=20261204_1"></script>
 </body>
 </html>
