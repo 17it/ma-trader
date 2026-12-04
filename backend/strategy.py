@@ -31,6 +31,7 @@ VALID_STRATEGY_MODES = {"balanced", "breakout", "classic", "ribbon"}
 DEFAULT_COOLDOWN_BARS = 30
 DEFAULT_FEE_RATE = 0.0004
 DEFAULT_SLIPPAGE_RATE = 0.0001
+PLAN_A_MAX_HTF_MA200_BIAS = 0.10  # Cap Plan A entries when price deviates >10% from HTF MA200 (anti-exhaustion)
 
 
 class MAStrategy:
@@ -383,6 +384,14 @@ class MAStrategy:
         else:
             return None
 
+        if (
+            mode == "balanced"
+            and not math.isnan(htf_ma200)
+            and htf_ma200 > 0
+            and abs(c - htf_ma200) / htf_ma200 > PLAN_A_MAX_HTF_MA200_BIAS
+        ):
+            return None
+
         if vol_recent5_avg < min_vol_mult * vol_ma20:
             return None
         # Guard against "low-ATR squeeze trap": after a tight consolidation range shrinks 1m ATR14,
@@ -548,6 +557,11 @@ class MAStrategy:
             )
             h_long = h_long and (htf_close > htf_ma200) and ((htf_ma60 > htf_ma200) or early_long_rev)
             h_short = h_short and (htf_close < htf_ma200) and ((htf_ma60 < htf_ma200) or early_short_rev)
+            if mode == "balanced" and htf_ma200 > 0:
+                ref_c = htf_close if math.isnan(ltf_close) else ltf_close
+                macro_bias_ok = abs(ref_c - htf_ma200) / htf_ma200 <= PLAN_A_MAX_HTF_MA200_BIAS
+                h_long = h_long and macro_bias_ok
+                h_short = h_short and macro_bias_ok
 
         if not math.isnan(htf_atr14) and htf_atr14 > 0:
             if mode == "breakout":

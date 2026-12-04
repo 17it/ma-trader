@@ -2649,6 +2649,37 @@ class TestFifthAuditFixes(unittest.TestCase):
         with patch.object(feed3, "_fetch_fallback_ticker", return_value=None):
             self.assertIsNone(feed3.get_ticker("BTCUSDT"))
 
+    def test_plan_a_htf_ma200_macro_overextension_cap(self):
+        # Moderate deviation (~5% below HTF MA200) still allowed for Plan A
+        ok_dir = MAStrategy.check_htf_mode_scalars(
+            ltf_close=56500.0, htf_close=56500.0,
+            htf_ma7=56800.0, htf_ma25=57500.0, htf_ma25_prev2=57800.0,
+            htf_ma60=58500.0, htf_ma60_prev2=58700.0,
+            htf_ma200=59500.0, htf_atr14=400.0, strategy_mode="balanced",
+        )
+        self.assertEqual(ok_dir, "short")
+
+        # Extreme crash bottom (>10% below HTF MA200, e.g. 51,668 vs MA200 59,222 = 12.76%) blocked
+        blocked_dir = MAStrategy.check_htf_mode_scalars(
+            ltf_close=51668.4, htf_close=51834.9,
+            htf_ma7=52479.5, htf_ma25=54681.7, htf_ma25_prev2=55200.0,
+            htf_ma60=57168.7, htf_ma60_prev2=57500.0,
+            htf_ma200=59222.3, htf_atr14=974.4, strategy_mode="balanced",
+        )
+        self.assertIsNone(blocked_dir)
+
+        # Fast momentum override is also blocked when >10% beyond HTF MA200 in Plan A
+        fast_blocked = MAStrategy.check_fast_momentum_scalars(
+            o=51600.0, c=51400.0,
+            ma7_seq=(51800.0, 51700.0, 51550.0), ma25_seq=(51950.0, 51900.0, 51850.0),
+            ma60=52100.0, atr14=150.0, htf_ma60=57000.0,
+            recent_opens=(51900.0, 51800.0, 51700.0, 51600.0),
+            recent_closes=(51800.0, 51700.0, 51600.0, 51400.0),
+            close_prev5=52100.0, vol_recent5_avg=500.0, vol_ma20=100.0,
+            strategy_mode="balanced", htf_ma200=59000.0,
+        )
+        self.assertIsNone(fast_blocked)
+
 
 def tearDownModule():
     db_mod.engine.dispose()
