@@ -278,6 +278,9 @@ def read_settings(
     masked = _mask_settings_response(env_settings)
     resp = dict(masked)
     resp["settings"] = masked
+    if env == "live":
+        from notifier import get_wechat_daily_quota
+        resp["wechat_quota"] = get_wechat_daily_quota()
     return resp
 
 
@@ -318,6 +321,9 @@ def write_settings(
     masked = _mask_settings_response(env_view)
     resp = dict(masked)
     resp["settings"] = masked
+    if env == "live":
+        from notifier import get_wechat_daily_quota
+        resp["wechat_quota"] = get_wechat_daily_quota()
     return resp
 
 
@@ -522,11 +528,22 @@ async def test_wechat_notification(
         ),
     )
     if not ok:
+        if getattr(notifier, "_last_wechat_rate_limited", False):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=notifier.last_wechat_error or "今日微信发送已达上限",
+            )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"PushPlus 推送失败: {notifier.last_wechat_error or '请检查 Token 是否有效'}",
         )
-    return {"status": "success", "message": "PushPlus 微信测试消息发送成功！"}
+    from notifier import get_wechat_daily_quota
+    quota = get_wechat_daily_quota()
+    return {
+        "status": "success",
+        "message": f"PushPlus 微信测试消息发送成功！(今日已发 {quota['sent']}/{quota['limit']} 条)",
+        "wechat_quota": quota,
+    }
 
 
 # ─── Lightweight Server Resource Monitor (/proc + shutil) ─────────────────────

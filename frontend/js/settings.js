@@ -287,6 +287,9 @@ const SettingsManager = (() => {
       if (!res.ok) {
         throw new Error(data.detail || '测试发送失败');
       }
+      if (data.wechat_quota) {
+        _renderWechatQuota(data.wechat_quota);
+      }
       alert('✅ ' + (data.message || 'PushPlus 微信测试消息发送成功！'));
     } catch (err) {
       alert('❌ 微信发送失败:\n' + err.message);
@@ -296,41 +299,56 @@ const SettingsManager = (() => {
     }
   }
 
+  function _renderWechatQuota(quota) {
+    const badge = document.getElementById('wechatQuotaBadge');
+    if (!badge || !quota) return;
+    const sent = Number(quota.sent) || 0;
+    const limit = Number(quota.limit) || 200;
+    badge.textContent = `今日 ${sent}/${limit}`;
+    badge.className = sent >= limit
+      ? 'badge bg-danger-subtle text-danger border border-danger-subtle ms-1'
+      : 'badge bg-secondary-subtle text-secondary border border-secondary-subtle ms-1';
+  }
+
   // ─── Load global settings ────────────────────────────────────────────
   function loadGlobalSettings(data) {
     if (!data) return;
-    document.getElementById('binanceKey').value       = data.binance_key      || '';
-    document.getElementById('binanceSecret').value    = data.binance_secret   || '';
-    document.getElementById('httpProxy').value        = data.http_proxy       || '';
-    document.getElementById('telegramToken').value    = data.telegram_token   || '';
-    document.getElementById('telegramChatId').value   = data.telegram_chat_id || '';
+    const settings = (data.settings && typeof data.settings === 'object') ? data.settings : data;
+    if (data.wechat_quota) {
+      _renderWechatQuota(data.wechat_quota);
+    }
+    document.getElementById('binanceKey').value       = settings.binance_key      || '';
+    document.getElementById('binanceSecret').value    = settings.binance_secret   || '';
+    document.getElementById('httpProxy').value        = settings.http_proxy       || '';
+    document.getElementById('telegramToken').value    = settings.telegram_token   || '';
+    document.getElementById('telegramChatId').value   = settings.telegram_chat_id || '';
     const ppEl = document.getElementById('pushplusToken');
-    if (ppEl) ppEl.value = data.pushplus_token || '';
-    document.getElementById('maxDailyLoss').value     = data.max_daily_loss   || 5;
+    if (ppEl) ppEl.value = settings.pushplus_token || '';
+    document.getElementById('maxDailyLoss').value     = settings.max_daily_loss   || 5;
     const modeEl = document.getElementById('strategyMode');
     if (modeEl) {
-      modeEl.value = data.strategy_mode || 'balanced';
+      modeEl.value = settings.strategy_mode || 'balanced';
       updateStrategyModeDesc();
     }
     const cdEl = document.getElementById('cooldownBars');
     if (cdEl) {
-      cdEl.value = (data.cooldown_bars !== undefined && data.cooldown_bars !== '') ? data.cooldown_bars : '30';
+      cdEl.value = (settings.cooldown_bars !== undefined && settings.cooldown_bars !== '') ? settings.cooldown_bars : '30';
     }
     const anomEnEl = document.getElementById('anomalyAlertEnabled');
     if (anomEnEl) {
-      anomEnEl.checked = String(data.anomaly_alert_enabled ?? '1') !== '0';
+      anomEnEl.checked = String(settings.anomaly_alert_enabled ?? '1') !== '0';
     }
     const anomWinEl = document.getElementById('anomalyWindowMinutes');
-    if (anomWinEl) anomWinEl.value = data.anomaly_window_minutes || '5';
+    if (anomWinEl) anomWinEl.value = settings.anomaly_window_minutes || '5';
     const anomAmpEl = document.getElementById('anomalyAmpThresholdPct');
-    if (anomAmpEl) anomAmpEl.value = data.anomaly_amp_threshold_pct || '8';
+    if (anomAmpEl) anomAmpEl.value = settings.anomaly_amp_threshold_pct || '8';
     const anomVolEl = document.getElementById('anomalyMinQuoteVolWan');
     if (anomVolEl) {
-      const usdtVal = parseFloat(data.anomaly_min_quote_vol_usdt ?? '10000000');
+      const usdtVal = parseFloat(settings.anomaly_min_quote_vol_usdt ?? '10000000');
       anomVolEl.value = Number.isFinite(usdtVal) ? Math.round(usdtVal / 10000) : 1000;
     }
     const anomCdEl = document.getElementById('anomalyCooldownMinutes');
-    if (anomCdEl) anomCdEl.value = data.anomaly_cooldown_minutes || '15';
+    if (anomCdEl) anomCdEl.value = settings.anomaly_cooldown_minutes || '15';
   }
 
   // ─── Save global settings ────────────────────────────────────────────
@@ -383,7 +401,7 @@ const SettingsManager = (() => {
       }
 
       // 重新加载回填确认
-      loadGlobalSettings(data.settings || data);
+      loadGlobalSettings(data);
 
       const msg = document.getElementById('settingsSaveMsg');
       if (msg) {

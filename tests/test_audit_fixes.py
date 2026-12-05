@@ -2108,6 +2108,144 @@ class TestZFourthAuditFixes(unittest.TestCase):
                 self.assertEqual(r_wx.status_code, 200)
                 client.post("/api/settings?env=live", json={"pushplus_token": ""}, headers=headers)
 
+    def test_wechat_daily_limit_200_persistence_reset_refund_and_concurrency(self):
+        import concurrent.futures
+        import httpx
+        import notifier as nt
+        from notifier import TelegramNotifier, PUSHPLUS_API
+
+        self.assertEqual(nt.PUSHPLUS_DAILY_LIMIT, 200)
+        self.addCleanup(nt.reset_wechat_daily_quota_cache, clear_db=True)
+        nt.reset_wechat_daily_quota_cache(clear_db=True)
+
+        sent_urls = []
+        mode = {"behavior": "ok"}
+
+        class _FakeClient:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, json=None):
+                sent_urls.append(url)
+                if url == PUSHPLUS_API:
+                    if mode["behavior"] == "connect_timeout":
+                        raise httpx.ConnectTimeout("connect failed")
+                    if mode["behavior"] == "read_timeout":
+                        raise httpx.ReadTimeout("read timed out")
+                    if mode["behavior"] == "biz_err":
+                        r = MagicMock()
+                        r.content = b'{"code":903,"msg":"invalid"}'
+                        r.json.return_value = {"code": 903, "msg": "invalid"}
+                        r.raise_for_status.return_value = None
+                        return r
+                r = MagicMock()
+                r.content = b'{"code":200,"msg":"ok"}'
+                r.json.return_value = {"code": 200, "msg": "ok"}
+                r.raise_for_status.return_value = None
+                return r
+
+        cur_day = {"d": "2026-12-05"}
+
+        with patch("notifier.httpx.Client", _FakeClient), \
+             patch.object(nt, "PUSHPLUS_RETRY_BACKOFF_SEC", 0.0), \
+             patch.object(nt, "_wechat_today_str", side_effect=lambda: cur_day["d"]):
+            # 1. Shared limit across separate notifier instances; Telegram remains unaffected when WeChat hits cap
+            n1 = TelegramNotifier(token="123:abc", chat_id="999", pushplus_token="pp_tok", wechat_daily_limit=3)
+            n2 = TelegramNotifier(pushplus_token="pp_tok", wechat_daily_limit=3)
+
+            self.assertTrue(n1._send_pushplus_sync("t1", "c1"))
+            self.assertTrue(n2._send_pushplus_sync("t2", "c2"))
+
+            # Failed ConnectTimeout & business error must refund slot (do not consume quota)
+            mode["behavior"] = "connect_timeout"
+            self.assertFalse(n1._send_pushplus_sync("t_fail1", "c"))
+            self.assertEqual(nt.get_wechat_daily_quota(limit=3)["sent"], 2)
+
+            mode["behavior"] = "biz_err"
+            self.assertFalse(n1._send_pushplus_sync("t_fail2", "c"))
+            self.assertEqual(nt.get_wechat_daily_quota(limit=3)["sent"], 2)
+
+            # ReadTimeout may have been accepted by PushPlus -> slot is NOT refunded
+            mode["behavior"] = "read_timeout"
+            self.assertFalse(n1._send_pushplus_sync("t_rt", "c"))
+            self.assertEqual(nt.get_wechat_daily_quota(limit=3)["sent"], 3)
+
+            # 4th message is blocked without calling PushPlus API, while Telegram still sends
+            mode["behavior"] = "ok"
+            sent_urls.clear()
+            self.assertFalse(n2._send_pushplus_sync("t4", "c4"))
+            self.assertTrue(n2._last_wechat_rate_limited)
+            self.assertIn("3/3", n2.last_wechat_error or "")
+            self.assertEqual(sent_urls, [])
+
+            res_dual = asyncio.run(n1.send("tg msg", wechat_title="wx", wechat_content="wx body"))
+            self.assertTrue(res_dual)
+            self.assertEqual(len([u for u in sent_urls if "api.telegram.org" in u]), 1)
+            self.assertEqual(len([u for u in sent_urls if u == PUSHPLUS_API]), 0)
+
+            # 2. Simulate process restart (clear in-memory cache only): DB-persisted count still blocks sends today
+            nt.reset_wechat_daily_quota_cache(clear_db=False)
+            self.assertEqual(nt.get_wechat_daily_quota(limit=3)["sent"], 3)
+            self.assertFalse(n2._send_pushplus_sync("t5", "c5"))
+
+            # 3. Date rollover resets quota automatically
+            cur_day["d"] = "2026-12-06"
+            self.assertEqual(nt.get_wechat_daily_quota(limit=3)["sent"], 0)
+            self.assertTrue(n2._send_pushplus_sync("next_day", "ok"))
+            self.assertEqual(nt.get_wechat_daily_quota(limit=3)["sent"], 1)
+
+            # 4. Concurrency test: 12 threads racing against a limit of 5 -> strictly 5 succeed
+            nt.reset_wechat_daily_quota_cache(clear_db=True)
+            sent_urls.clear()
+            n_conc = TelegramNotifier(pushplus_token="pp_tok", wechat_daily_limit=5)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [pool.submit(n_conc._send_pushplus_sync, f"c{i}", "body") for i in range(12)]
+                results = [f.result() for f in futs]
+            self.assertEqual(sum(1 for r in results if r), 5)
+            self.assertEqual(len([u for u in sent_urls if u == PUSHPLUS_API]), 5)
+            self.assertEqual(nt.get_wechat_daily_quota(limit=5)["sent"], 5)
+
+            # 5. API endpoint: GET /api/settings returns wechat_quota for live only; /test-wechat returns 429 at limit
+            nt.reset_wechat_daily_quota_cache(clear_db=True)
+            with patch.object(nt, "PUSHPLUS_DAILY_LIMIT", 1), \
+                 patch("binance_ws.BinanceWSStreamer.start"), \
+                 patch("binance_ws.BinanceWSStreamer.stop"):
+                with TestClient(main_mod.app) as client:
+                    r_login = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"})
+                    if r_login.status_code != 200:
+                        r_init = client.post("/api/auth/login", json={"username": "admin", "password": "InitPass123"})
+                        init_tok = r_init.json()["token"]
+                        client.post(
+                            "/api/auth/change-password",
+                            headers={"Authorization": f"Bearer {init_tok}"},
+                            json={"old_password": "InitPass123", "new_password": "StrongPass99"},
+                        )
+                        r_login = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"})
+                    tok = r_login.json()["token"]
+                    headers = {"Authorization": f"Bearer {tok}"}
+                    client.post("/api/settings?env=live", json={"pushplus_token": "pp_real_token_1111"}, headers=headers)
+                    r_live = client.get("/api/settings?env=live", headers=headers).json()
+                    r_paper = client.get("/api/settings?env=paper", headers=headers).json()
+                    self.assertEqual(r_live["wechat_quota"]["limit"], 1)
+                    self.assertEqual(r_live["wechat_quota"]["sent"], 0)
+                    self.assertNotIn("wechat_quota", r_paper)
+
+                    r1 = client.post("/api/settings/test-wechat", headers=headers)
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertEqual(r1.json()["wechat_quota"]["sent"], 1)
+
+                    r2 = client.post("/api/settings/test-wechat", headers=headers)
+                    self.assertEqual(r2.status_code, 429)
+                    self.assertIn("1/1", r2.json()["detail"])
+
+                    client.post("/api/settings?env=live", json={"pushplus_token": ""}, headers=headers)
+
     def test_bot_desired_state_persisted_and_auto_resumed_on_restart(self):
         from fastapi.testclient import TestClient
         from unittest.mock import AsyncMock, MagicMock, patch

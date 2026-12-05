@@ -4,11 +4,14 @@ Sends trade alerts via the Telegram Bot API using httpx (unified HTTP client).
 Silently fails when token / chat_id are not configured, and redacts secrets from logs.
 """
 import asyncio
+import json
 import logging
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -22,6 +25,14 @@ PUSHPLUS_CONNECT_TIMEOUT = 10.0
 PUSHPLUS_READ_TIMEOUT = 12.0
 PUSHPLUS_RETRY_BACKOFF_SEC = 1.0
 PUSHPLUS_TOTAL_BUDGET_SEC = 25.0  # R2: hard cap on one PushPlus send (all retries included)
+PUSHPLUS_DAILY_LIMIT = 200  # Max PushPlus WeChat messages per day (UTC+8)
+_WECHAT_QUOTA_DB_KEY = "_wechat_daily_quota"
+_BEIJING_TZ = timezone(timedelta(hours=8))
+_WECHAT_QUOTA_LOCK = threading.Lock()
+_WECHAT_QUOTA_LOADED = False
+_WECHAT_QUOTA_DATE = ""
+_WECHAT_QUOTA_COUNT = 0
+_WECHAT_LIMIT_LOGGED_DATE = ""
 
 # R2: notifications run on their own small pool so slow PushPlus/Telegram calls can never starve the
 # default asyncio thread pool used by market data, order placement and stop-loss updates.
@@ -145,6 +156,147 @@ def _normalize_httpx_proxy(proxy: Optional[str]) -> Optional[str]:
     return p
 
 
+def _wechat_today_str() -> str:
+    """Return today's date string in Beijing time (UTC+8), matching PushPlus daily reset."""
+    return datetime.now(_BEIJING_TZ).strftime("%Y-%m-%d")
+
+
+def _load_wechat_quota_from_db() -> tuple:
+    """Read persisted daily WeChat quota (date, count) from SQLite settings table."""
+    try:
+        from database import SessionLocal, SettingModel
+        db = SessionLocal()
+        try:
+            row = db.query(SettingModel).filter(SettingModel.key == _WECHAT_QUOTA_DB_KEY).first()
+            if row and row.value:
+                data = json.loads(row.value)
+                saved_date = str(data.get("date") or "")
+                saved_count = max(0, int(data.get("count", 0)))
+                return saved_date, saved_count
+        finally:
+            db.close()
+    except Exception:
+        pass
+    return "", 0
+
+
+def _save_wechat_quota_to_db(day: str, count: int) -> None:
+    """Persist daily WeChat quota (date, count) to SQLite settings table (best-effort)."""
+    payload = json.dumps({"date": day, "count": max(0, int(count))}, separators=(",", ":"))
+    try:
+        from database import SessionLocal, SettingModel
+        db = SessionLocal()
+        try:
+            row = db.query(SettingModel).filter(SettingModel.key == _WECHAT_QUOTA_DB_KEY).first()
+            if row:
+                row.value = payload
+            else:
+                db.add(SettingModel(key=_WECHAT_QUOTA_DB_KEY, value=payload))
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        pass
+
+
+def _ensure_wechat_quota_locked(today: str) -> None:
+    """Ensure in-memory quota is hydrated from DB and reset on calendar day rollover. Caller holds lock."""
+    global _WECHAT_QUOTA_LOADED, _WECHAT_QUOTA_DATE, _WECHAT_QUOTA_COUNT, _WECHAT_LIMIT_LOGGED_DATE
+    if not _WECHAT_QUOTA_LOADED:
+        saved_date, saved_count = _load_wechat_quota_from_db()
+        if saved_date == today:
+            _WECHAT_QUOTA_DATE = today
+            _WECHAT_QUOTA_COUNT = saved_count
+        else:
+            _WECHAT_QUOTA_DATE = today
+            _WECHAT_QUOTA_COUNT = 0
+        _WECHAT_QUOTA_LOADED = True
+    elif _WECHAT_QUOTA_DATE != today:
+        _WECHAT_QUOTA_DATE = today
+        _WECHAT_QUOTA_COUNT = 0
+        _WECHAT_LIMIT_LOGGED_DATE = ""
+        _save_wechat_quota_to_db(today, 0)
+
+
+def _reserve_wechat_daily_slot(limit: Optional[int] = None) -> tuple:
+    """Atomically reserve one daily WeChat send slot. Returns (allowed, day, count, effective_limit)."""
+    global _WECHAT_QUOTA_COUNT
+    eff_limit = PUSHPLUS_DAILY_LIMIT if limit is None else max(0, int(limit))
+    today = _wechat_today_str()
+    with _WECHAT_QUOTA_LOCK:
+        _ensure_wechat_quota_locked(today)
+        if _WECHAT_QUOTA_COUNT >= eff_limit:
+            return False, today, _WECHAT_QUOTA_COUNT, eff_limit
+        _WECHAT_QUOTA_COUNT += 1
+        new_count = _WECHAT_QUOTA_COUNT
+        _save_wechat_quota_to_db(today, new_count)
+        return True, today, new_count, eff_limit
+
+
+def _release_wechat_daily_slot(day: str) -> None:
+    """Refund a reserved slot when a PushPlus send clearly failed before acceptance."""
+    global _WECHAT_QUOTA_COUNT
+    with _WECHAT_QUOTA_LOCK:
+        if _WECHAT_QUOTA_LOADED and _WECHAT_QUOTA_DATE == day and _WECHAT_QUOTA_COUNT > 0:
+            _WECHAT_QUOTA_COUNT -= 1
+            _save_wechat_quota_to_db(day, _WECHAT_QUOTA_COUNT)
+
+
+def _log_wechat_limit_reached(day: str, count: int, limit: int) -> None:
+    """Log the daily limit warning once per day at WARNING, and subsequent suppressions at DEBUG."""
+    global _WECHAT_LIMIT_LOGGED_DATE
+    first_today = False
+    with _WECHAT_QUOTA_LOCK:
+        if _WECHAT_LIMIT_LOGGED_DATE != day:
+            _WECHAT_LIMIT_LOGGED_DATE = day
+            first_today = True
+    if first_today:
+        logger.warning(
+            "PushPlus WeChat daily limit reached (%d/%d on %s UTC+8); suppressing further WeChat alerts until tomorrow.",
+            count,
+            limit,
+            day,
+        )
+    else:
+        logger.debug("PushPlus WeChat suppressed: daily limit reached (%d/%d on %s).", count, limit, day)
+
+
+def get_wechat_daily_quota(limit: Optional[int] = None) -> dict:
+    """Return today's WeChat daily send usage snapshot."""
+    eff_limit = PUSHPLUS_DAILY_LIMIT if limit is None else max(0, int(limit))
+    today = _wechat_today_str()
+    with _WECHAT_QUOTA_LOCK:
+        _ensure_wechat_quota_locked(today)
+        sent = _WECHAT_QUOTA_COUNT
+    return {
+        "date": today,
+        "sent": sent,
+        "limit": eff_limit,
+        "remaining": max(0, eff_limit - sent),
+    }
+
+
+def reset_wechat_daily_quota_cache(*, clear_db: bool = False) -> None:
+    """Reset in-memory WeChat quota cache (and optionally clear persisted DB row). Intended for tests."""
+    global _WECHAT_QUOTA_LOADED, _WECHAT_QUOTA_DATE, _WECHAT_QUOTA_COUNT, _WECHAT_LIMIT_LOGGED_DATE
+    with _WECHAT_QUOTA_LOCK:
+        _WECHAT_QUOTA_LOADED = False
+        _WECHAT_QUOTA_DATE = ""
+        _WECHAT_QUOTA_COUNT = 0
+        _WECHAT_LIMIT_LOGGED_DATE = ""
+        if clear_db:
+            try:
+                from database import SessionLocal, SettingModel
+                db = SessionLocal()
+                try:
+                    db.query(SettingModel).filter(SettingModel.key == _WECHAT_QUOTA_DB_KEY).delete()
+                    db.commit()
+                finally:
+                    db.close()
+            except Exception:
+                pass
+
+
 class TelegramNotifier:
     """
     Async Telegram notifier with proxy support from global settings.
@@ -159,13 +311,16 @@ class TelegramNotifier:
         chat_id: Optional[str] = None,
         proxy: Optional[str] = None,
         pushplus_token: Optional[str] = None,
+        wechat_daily_limit: Optional[int] = None,
     ):
         self.token = (token or "").strip()
         self.chat_id = (chat_id or "").strip()
         self.pushplus_token = (pushplus_token or "").strip()
+        self.wechat_daily_limit = wechat_daily_limit
         self.proxy = _normalize_httpx_proxy(proxy if proxy is not None else _get_configured_proxy())
         self.last_error: Optional[str] = None
         self.last_wechat_error: Optional[str] = None
+        self._last_wechat_rate_limited: bool = False
         self.wechat_fail_streak: int = 0
         self._tg_enabled = bool(self.token and self.chat_id)
         self._wechat_enabled = bool(self.pushplus_token)
@@ -238,6 +393,14 @@ class TelegramNotifier:
 
     def _send_pushplus_sync(self, title: str, content: str) -> bool:
         """Send a neutral monitoring alert via PushPlus directly (bypasses overseas proxy)."""
+        allowed, quota_day, cur_count, daily_limit = _reserve_wechat_daily_slot(self.wechat_daily_limit)
+        if not allowed:
+            self.last_wechat_error = f"今日微信发送已达上限 ({cur_count}/{daily_limit} 条)，明日 00:00 自动重置"
+            self._last_wechat_rate_limited = True
+            _log_wechat_limit_reached(quota_day, cur_count, daily_limit)
+            return False
+        self._last_wechat_rate_limited = False
+
         safe_title = sanitize_wechat_text(title)[:80]
         safe_content = sanitize_wechat_text(content)
         payload = {
@@ -246,6 +409,7 @@ class TelegramNotifier:
             "content": safe_content.replace("\n", "<br/>"),
             "template": "html",
         }
+        maybe_accepted = False
         try:
             body = None
             last_net_exc: Optional[Exception] = None
@@ -263,6 +427,7 @@ class TelegramNotifier:
                     last_net_exc = net_exc
                     # R7: a ReadTimeout may mean PushPlus already accepted the message -> do not resend (duplicates)
                     if isinstance(net_exc, httpx.ReadTimeout):
+                        maybe_accepted = True
                         break
                     backoff = PUSHPLUS_RETRY_BACKOFF_SEC * (attempt + 1)
                     if attempt + 1 >= PUSHPLUS_MAX_ATTEMPTS or time.monotonic() + backoff >= deadline:
@@ -280,6 +445,8 @@ class TelegramNotifier:
             self.wechat_fail_streak = 0
             return True
         except Exception as exc:
+            if not maybe_accepted:
+                _release_wechat_daily_slot(quota_day)
             safe_err = _redact(str(exc))
             self.last_wechat_error = safe_err
             self.wechat_fail_streak += 1

@@ -315,14 +315,14 @@
                     <div class="form-text text-secondary" style="font-size:11px">在 Telegram 给机器人发消息后点击上方“测试”可自动获取并绑定数字 ID</div>
                   </div>
                   <div class="mb-3" id="pushplusSettingsGroup">
-                    <label class="form-label small">微信 PushPlus Token <span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size:10px">实盘+异动直连</span></label>
+                    <label class="form-label small">微信 PushPlus Token <span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size:10px">实盘+异动直连</span><span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle ms-1" id="wechatQuotaBadge" style="font-size:10px" title="微信每日发送上限 200 条，北京时间 00:00 自动重置">今日 0/200</span></label>
                     <div class="input-group input-group-sm">
                       <input type="password" class="form-control" id="pushplusToken" placeholder="PushPlus Token（留空不启用，保持脱敏值不变）" autocomplete="new-password" />
                       <button class="btn btn-outline-success" type="button" id="btnTestWechat" title="测试发送微信 PushPlus 通知">
                         <i class="fa-solid fa-comment-dots me-1"></i>测试
                       </button>
                     </div>
-                    <div class="form-text text-secondary" style="font-size:11px">微信扫码登录 pushplus.plus 获取 Token；仅推送实盘开平仓与全市场异动（自动脱敏文案，国内直连无延迟）</div>
+                    <div class="form-text text-secondary" style="font-size:11px">微信扫码登录 pushplus.plus 获取 Token；仅推送实盘开平仓与全市场异动（每日最多 200 条，自动脱敏文案，国内直连无延迟）</div>
                   </div>
                   <div class="mb-3 p-2 rounded border border-primary-subtle bg-body-tertiary" id="strategyModeGroup">
                     <label class="form-label small fw-semibold mb-1"><i class="fa-solid fa-wand-magic-sparkles me-1 text-primary"></i>交易策略方案</label>
