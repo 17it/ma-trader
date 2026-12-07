@@ -114,6 +114,35 @@ def _build_anomaly_suggestion(item: dict, ctx: Optional[dict] = None) -> dict:
     }
 
 
+def _classify_action_bias(head: str) -> str:
+    """Classify directional bias of suggestion headline: 'bull' | 'bear' | 'neutral'."""
+    if any(k in head for k in ("偏多", "做多", "博反弹")):
+        return "bull"
+    if any(k in head for k in ("偏空", "做空", "试空", "短空")):
+        return "bear"
+    return "neutral"
+
+
+def _format_wx_action_html(action: str) -> str:
+    """Highlight directional suggestion in PushPlus HTML: green for bullish/long, red for bearish/short."""
+    text = str(action or "")
+    head, sep, tail = text.partition("（")
+    bias = _classify_action_bias(head)
+    color = "#16a34a" if bias == "bull" else ("#dc2626" if bias == "bear" else "#d97706")
+    styled_head = f'<strong style="color:{color};">{head}</strong>'
+    return f"{styled_head}{sep}{tail}" if sep else styled_head
+
+
+def _format_tg_action_md(action: str) -> str:
+    """Highlight directional suggestion in Telegram Markdown (TG does not support CSS text colors, so use 🟢/🔴 + bold)."""
+    text = str(action or "")
+    head, sep, tail = text.partition("（")
+    bias = _classify_action_bias(head)
+    dot = "🟢" if bias == "bull" else ("🔴" if bias == "bear" else "🟡")
+    styled_head = f"{dot} *{head}*"
+    return f"{styled_head}{sep}{tail}" if sep else styled_head
+
+
 class MarketAnomalyMonitor:
     """Lightweight all-market amplitude scanner backed by Binance !miniTicker@arr."""
 
@@ -578,8 +607,10 @@ class MarketAnomalyMonitor:
             sug = _build_anomaly_suggestion(item, ctx)
             item["suggestion"] = sug
 
-            trend = item.get("trend_label") or ("📈 急涨" if item["net_change_pct"] >= 0 else "📉 急跌")
+            is_up = item.get("direction") == "up" if item.get("direction") else (item["net_change_pct"] >= 0)
+            trend = "🟢 *急涨*" if is_up else "🔴 *急跌*"
             sign = "+" if item["net_change_pct"] >= 0 else ""
+            tg_action_md = _format_tg_action_md(sug["action"])
 
             micro_parts = []
             if sug["basis_pct"] is not None:
@@ -601,12 +632,17 @@ class MarketAnomalyMonitor:
                 f"(低 `{_format_price(item['win_low'])}` / 高 `{_format_price(item['win_high'])}`)\n"
                 f"24h 成交额: `{_format_usdt_compact(item['quote_vol_24h'])}`"
                 f"{micro_line}\n"
-                f"🧭 建议方向: *{sug['action']}*\n"
+                f"🧭 建议方向: {tg_action_md}\n"
                 f"💡 逻辑: {sug['reason']}\n"
                 f"⚠️ _异动币波动剧烈，仅供参考，务必轻仓并设止损_"
             )
             wx_sym = _format_neutral_symbol(item["symbol"])
-            wx_dir = "上行" if item.get("direction") == "up" else "下行"
+            wx_dir = (
+                '<strong style="color:#16a34a;">上行</strong>'
+                if item.get("direction") == "up"
+                else '<strong style="color:#dc2626;">下行</strong>'
+            )
+            wx_action_html = _format_wx_action_html(sug["action"])
             wx_qvol = _format_usdt_compact(item["quote_vol_24h"]).replace(" USDT", "")
             wx_title = f"波动率提醒: {wx_sym} ({item['amp_pct']:.1f}%)"
             wx_micro = []
@@ -623,7 +659,7 @@ class MarketAnomalyMonitor:
                 f"现价: {_format_price(item['price'])} (区间 {_format_price(item['win_low'])} ~ {_format_price(item['win_high'])})\n"
                 f"24h量级: {wx_qvol}"
                 f"{wx_micro_line}\n"
-                f"参考偏向: {sug['action']}\n"
+                f"参考偏向: {wx_action_html}\n"
                 f"分析: {sug['reason']}"
             )
             async with self._send_sem:
