@@ -432,11 +432,13 @@ const AppController = (() => {
     const smGrp = document.getElementById('strategyModeGroup');
     const anomGrp = document.getElementById('anomalySettingsGroup');
     const ppGrp = document.getElementById('pushplusSettingsGroup');
+    const aiGrp = document.getElementById('aiSettingsGroup');
     if (bkGrp) bkGrp.style.display = IS_DEMO ? 'none' : '';
     if (bsGrp) bsGrp.style.display = IS_DEMO ? 'none' : '';
     if (smGrp) smGrp.style.display = IS_DEMO ? 'none' : '';
     if (anomGrp) anomGrp.style.display = IS_DEMO ? 'none' : '';
     if (ppGrp) ppGrp.style.display = IS_DEMO ? 'none' : '';
+    if (aiGrp) aiGrp.style.display = IS_DEMO ? 'none' : '';
   }
 
   // ─── Sidebar Collapse / Expand ─────────────────────────────────────
