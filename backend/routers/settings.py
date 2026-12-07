@@ -37,7 +37,7 @@ from models import (
 
 router = APIRouter()
 
-SECRET_KEYS = {"binance_key", "binance_secret", "telegram_token", "pushplus_token"}
+SECRET_KEYS = {"binance_key", "binance_secret", "telegram_token", "pushplus_token", "ai_api_key"}
 ALLOWED_SETTING_KEYS = {
     "binance_key",
     "binance_secret",
@@ -54,6 +54,13 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_amp_threshold_pct",
     "anomaly_min_quote_vol_usdt",
     "anomaly_cooldown_minutes",
+    "ai_enabled",
+    "ai_mode",
+    "ai_api_base",
+    "ai_api_key",
+    "ai_model",
+    "ai_min_confidence",
+    "ai_timeout_sec",
 }
 PAPER_SHARED_WRITABLE_KEYS = {"http_proxy"}
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
@@ -185,6 +192,45 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="异动推送冷却时间必须在 1 到 1440 分钟之间",
                 )
+        if k == "ai_enabled":
+            val = "1" if val.lower() in {"1", "true", "yes", "on"} else "0"
+        if k == "ai_mode" and val != "":
+            val = val.lower()
+            if val not in {"shadow", "veto_open", "open_and_exit"}:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="ai_mode 仅支持 shadow / veto_open / open_and_exit",
+                )
+        if k == "ai_api_base" and val != "":
+            parsed_ai = urlparse(val)
+            if parsed_ai.scheme.lower() not in {"http", "https"} or not parsed_ai.hostname:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="AI API Base URL 必须为有效的 http(s):// 地址",
+                )
+            val = val.rstrip("/")
+        if k == "ai_min_confidence" and val != "":
+            try:
+                conf = float(val)
+                if conf < 0.5 or conf > 0.99:
+                    raise ValueError()
+                val = f"{conf:.2f}"
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="AI 置信度阈值必须在 0.50 到 0.99 之间",
+                )
+        if k == "ai_timeout_sec" and val != "":
+            try:
+                ts = float(val)
+                if ts < 1.5 or ts > 20.0:
+                    raise ValueError()
+                val = f"{ts:.1f}"
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="AI 超时时间必须在 1.5 到 20 秒之间",
+                )
         cleaned[k] = val
     return cleaned
 
@@ -221,6 +267,26 @@ def _hot_reload_bot_settings(request: Request, full_settings: Dict[str, str], en
                 target_cfg.get("telegram_chat_id", ""),
                 proxy=proxy,
                 pushplus_token="" if is_paper_bot else live_cfg.get("pushplus_token", ""),
+            )
+        ai_adv = getattr(bot, "ai_advisor", None)
+        if ai_adv is not None and hasattr(ai_adv, "update_config"):
+            try:
+                min_conf = float(live_cfg.get("ai_min_confidence", 0.70))
+            except (TypeError, ValueError):
+                min_conf = 0.70
+            try:
+                timeout_s = float(live_cfg.get("ai_timeout_sec", 5.0))
+            except (TypeError, ValueError):
+                timeout_s = 5.0
+            ai_adv.update_config(
+                enabled=str(live_cfg.get("ai_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"},
+                mode=live_cfg.get("ai_mode", "shadow"),
+                api_base=live_cfg.get("ai_api_base", ""),
+                api_key=live_cfg.get("ai_api_key", ""),
+                model=live_cfg.get("ai_model", ""),
+                min_confidence=min_conf,
+                timeout_sec=timeout_s,
+                proxy=proxy,
             )
         data_feed = getattr(bot, "data_feed", None)
         if data_feed is not None:
@@ -543,6 +609,27 @@ async def test_wechat_notification(
         "status": "success",
         "message": f"PushPlus 微信测试消息发送成功！(今日已发 {quota['sent']}/{quota['limit']} 条)",
         "wechat_quota": quota,
+    }
+
+
+@router.post("/settings/test-ai", summary="Test AI LLM advisor connection")
+async def test_ai_connection(
+    db: Session = Depends(get_db),
+):
+    from ai_advisor import AIAdvisor
+    cfg = get_all_settings(db)
+    advisor = AIAdvisor.from_settings({**cfg, "ai_enabled": "1"})
+    res = await advisor.test_connection()
+    if not res.get("ok"):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI 连接测试失败 ({res.get('latency_ms', 0)}ms): {res.get('error', '请检查 Base URL / Key / 模型名')}",
+        )
+    return {
+        "status": "success",
+        "latency_ms": res["latency_ms"],
+        "model": res.get("model", ""),
+        "message": f"AI 连接成功！模型: {res.get('model', '')}，耗时: {res['latency_ms']}ms",
     }
 
 

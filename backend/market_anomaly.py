@@ -512,6 +512,58 @@ class MarketAnomalyMonitor:
             logger.debug("Microstructure fetch skipped for %s: %s", symbol, exc)
         return out
 
+    async def get_ai_market_context(self, symbol: str, price: float) -> dict:
+        """
+        Return a compact microstructure + all-market anomaly snapshot for AI entry/exit review:
+          - funding_pct: Futures funding rate (%)
+          - basis_pct: Futures vs Spot/Index basis (%)
+          - oi_usdt: Open Interest in USDT
+          - anomaly_count_15m / anomaly_up_15m / anomaly_down_15m: recent market-wide anomaly breadth
+        Cached for 30s per symbol to avoid redundant HTTP calls across concurrent bots.
+        """
+        sym = str(symbol or "").replace("/", "").replace(":USDT", "").upper()
+        now_ts = time.time()
+        cache = self.__dict__.setdefault("_micro_cache", {})
+        cached = cache.get(sym)
+        if cached and (now_ts - cached[0]) <= 30.0:
+            micro = cached[1]
+        else:
+            micro = await self._fetch_symbol_microstructure(sym, float(price or 0.0))
+            if micro:
+                cache[sym] = (now_ts, micro)
+
+        funding_pct = None
+        if micro.get("funding_rate") is not None:
+            funding_pct = round(float(micro["funding_rate"]) * 100.0, 4)
+
+        basis_pct = None
+        ref_spot = micro.get("spot_price") or micro.get("index_price")
+        if ref_spot and ref_spot > 0 and price and price > 0:
+            basis_pct = round((float(price) - float(ref_spot)) / float(ref_spot) * 100.0, 3)
+
+        oi_usdt = round(float(micro["oi_usdt"]), 0) if micro.get("oi_usdt") else None
+
+        cutoff = now_ts - 900.0
+        up_cnt = 0
+        dn_cnt = 0
+        for al in list(self.recent_alerts):
+            al_ts = float(al.get("ts") or al.get("timestamp") or 0.0)
+            if al_ts >= cutoff:
+                d_val = al.get("direction")
+                if d_val == "up" or (d_val is None and float(al.get("net_change_pct") or 0.0) >= 0):
+                    up_cnt += 1
+                else:
+                    dn_cnt += 1
+
+        return {
+            "funding_pct": funding_pct,
+            "basis_pct": basis_pct,
+            "oi_usdt": oi_usdt,
+            "anomaly_count_15m": up_cnt + dn_cnt,
+            "anomaly_up_15m": up_cnt,
+            "anomaly_down_15m": dn_cnt,
+        }
+
     async def _dispatch_alerts(self, triggered: List[dict], cfg: dict) -> None:
         """Enrich triggered anomalies with basis/funding suggestion and send TG/WeChat notifications."""
         notifier = TelegramNotifier(

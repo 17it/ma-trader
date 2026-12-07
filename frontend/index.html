@@ -379,6 +379,66 @@
                       通过币安 `!miniTicker@arr` 实时扫描全市场合约，命中后推送到全局设置的 TG 频道（共享配置）
                     </div>
                   </div>
+                  <!-- AI Decision Advisor (SenseNova / OpenAI-compatible) -->
+                  <div class="mb-3 pt-2 border-top border-secondary-subtle live-only-setting">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                      <label class="form-label mb-0 fw-semibold small" for="aiEnabled">
+                        <i class="fa-solid fa-robot me-1 text-info"></i>AI 开平仓决策辅助（日日新）
+                      </label>
+                      <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" role="switch" id="aiEnabled" />
+                      </div>
+                    </div>
+                    <div class="row g-2">
+                      <div class="col-12">
+                        <label class="form-label" style="font-size:11px">AI 运行模式</label>
+                        <select class="form-select form-select-sm" id="aiMode">
+                          <option value="shadow">影子模式（仅记录意见，不拦截/不平仓）</option>
+                          <option value="veto_open">仅开仓复核（拦截高风险信号并推 TG）</option>
+                          <option value="open_and_exit">开仓复核 + 15m 持仓衰竭评估</option>
+                        </select>
+                      </div>
+                      <div class="col-12">
+                        <label class="form-label" style="font-size:11px">服务商快捷预设</label>
+                        <select class="form-select form-select-sm" id="aiProviderPreset">
+                          <option value="sensenova_compat">商汤日日新 (api.sensenova.cn)</option>
+                          <option value="sensenova_token">商汤日日新 (token.sensenova.cn)</option>
+                          <option value="deepseek">DeepSeek</option>
+                          <option value="openai">OpenAI</option>
+                          <option value="custom">自定义 OpenAI 兼容接口</option>
+                        </select>
+                      </div>
+                      <div class="col-12">
+                        <label class="form-label" style="font-size:11px">API Base URL</label>
+                        <input type="text" class="form-control form-control-sm" id="aiApiBase" placeholder="https://api.sensenova.cn/compatible-mode/v1" />
+                      </div>
+                      <div class="col-12">
+                        <label class="form-label" style="font-size:11px">AI API Key</label>
+                        <input type="password" class="form-control form-control-sm" id="aiApiKey" placeholder="输入日日新 / LLM API Key" autocomplete="off" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">模型名称</label>
+                        <input type="text" class="form-control form-control-sm" id="aiModel" placeholder="SenseNova-V6-Pro" />
+                      </div>
+                      <div class="col-3">
+                        <label class="form-label" style="font-size:11px" title="置信度达到该阈值才执行拦截或平仓">置信度</label>
+                        <input type="number" class="form-control form-control-sm" id="aiMinConfidence" min="0.50" max="0.99" step="0.05" value="0.70" />
+                      </div>
+                      <div class="col-3">
+                        <label class="form-label" style="font-size:11px" title="超时自动放行，绝不阻塞交易">超时(s)</label>
+                        <input type="number" class="form-control form-control-sm" id="aiTimeoutSec" min="1.5" max="20" step="0.5" value="5" />
+                      </div>
+                    </div>
+                    <div class="d-flex align-items-center justify-content-between mt-2">
+                      <button type="button" class="btn btn-outline-info btn-sm" id="btnTestAi">
+                        <i class="fa-solid fa-plug-circle-check me-1"></i>测试 AI 连接
+                      </button>
+                      <span class="small text-secondary" id="aiTestResult" style="font-size:11px"></span>
+                    </div>
+                    <div class="form-text text-secondary mt-1" style="font-size:11px">
+                      结合 1m/15m K线、均线、ATR、资金费率、期现基差与全市场异动综合复核；拦截仅推 TG 不占微信额度；超时自动放行、不影响硬止损。
+                    </div>
+                  </div>
                   <button type="submit" class="btn btn-primary btn-sm w-100">
                     <i class="fa-solid fa-floppy-disk me-1"></i>保存设置
                   </button>
@@ -580,6 +640,12 @@
                 <div class="col-6 col-md-1">
                   <label class="form-label small">初始资金</label>
                   <input type="number" class="form-control form-control-sm" id="btCapital" value="10000" />
+                </div>
+                <div class="col-6 col-md-2 d-flex align-items-end">
+                  <div class="form-check form-switch mb-1" title="勾选后，回测将在确认信号与15m收线处调用已配置的AI模型复核（单次上限80次调用，建议回测3~14天）">
+                    <input class="form-check-input" type="checkbox" role="switch" id="btUseAi" />
+                    <label class="form-check-label small" for="btUseAi"><i class="fa-solid fa-robot me-1 text-info"></i>启用AI复核</label>
+                  </div>
                 </div>
                 <div class="col-6 col-md-2 d-flex align-items-end">
                   <button class="btn btn-primary btn-sm w-100" id="btnRunBacktest">
@@ -1635,9 +1701,9 @@
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js" integrity="sha384-6pZys+XyCH0tACkmBDDBmI3cqbXjHWKKPtaZLx45PUShrKwmpQljmRsBkU58Ln1F" crossorigin="anonymous"></script>
 <script src="js/auth.js?v=20261201_1"></script>
 <script src="js/chart.js?v=20261201_1"></script>
-<script src="js/settings.js?v=20261203_1"></script>
-<script src="js/backtest.js?v=20261201_1"></script>
+<script src="js/settings.js?v=20261207_1"></script>
+<script src="js/backtest.js?v=20261207_1"></script>
 <script src="js/app.js?v=20261203_1"></script>
-<script src="js/strategy-guide.js?v=20261204_1"></script>
+<script src="js/strategy-guide.js?v=20261207_1"></script>
 </body>
 </html>

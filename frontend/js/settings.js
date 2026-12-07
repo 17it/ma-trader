@@ -67,6 +67,30 @@ const SettingsManager = (() => {
       btnTestWechat.addEventListener('click', testWechatNotification);
     }
 
+    // AI advisor preset & test button
+    const aiPreset = document.getElementById('aiProviderPreset');
+    if (aiPreset) {
+      aiPreset.addEventListener('change', () => {
+        const presets = {
+          sensenova_compat: { base: 'https://api.sensenova.cn/compatible-mode/v1', model: 'SenseNova-V6-Pro' },
+          sensenova_token:  { base: 'https://token.sensenova.cn/v1', model: 'sensenova-6.8-flash-lite' },
+          deepseek:         { base: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+          openai:           { base: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+        };
+        const p = presets[aiPreset.value];
+        if (p) {
+          const baseEl = document.getElementById('aiApiBase');
+          const modelEl = document.getElementById('aiModel');
+          if (baseEl) baseEl.value = p.base;
+          if (modelEl) modelEl.value = p.model;
+        }
+      });
+    }
+    const btnTestAi = document.getElementById('btnTestAi');
+    if (btnTestAi) {
+      btnTestAi.addEventListener('click', testAiConnection);
+    }
+
     // server monitor polling (only while Settings tab is visible)
     const tabSettingsLink = document.querySelector('a[href="#tabSettings"]');
     if (tabSettingsLink) {
@@ -349,6 +373,60 @@ const SettingsManager = (() => {
     }
     const anomCdEl = document.getElementById('anomalyCooldownMinutes');
     if (anomCdEl) anomCdEl.value = settings.anomaly_cooldown_minutes || '15';
+
+    // AI Advisor settings
+    const aiEnEl = document.getElementById('aiEnabled');
+    if (aiEnEl) aiEnEl.checked = String(settings.ai_enabled ?? '0') === '1';
+    const aiModeEl = document.getElementById('aiMode');
+    if (aiModeEl) aiModeEl.value = settings.ai_mode || 'shadow';
+    const aiBaseEl = document.getElementById('aiApiBase');
+    const baseVal = settings.ai_api_base || 'https://api.sensenova.cn/compatible-mode/v1';
+    if (aiBaseEl) aiBaseEl.value = baseVal;
+    const aiKeyEl = document.getElementById('aiApiKey');
+    if (aiKeyEl) aiKeyEl.value = settings.ai_api_key || '';
+    const aiModelEl = document.getElementById('aiModel');
+    if (aiModelEl) aiModelEl.value = settings.ai_model || 'SenseNova-V6-Pro';
+    const aiConfEl = document.getElementById('aiMinConfidence');
+    if (aiConfEl) aiConfEl.value = settings.ai_min_confidence || '0.70';
+    const aiToEl = document.getElementById('aiTimeoutSec');
+    if (aiToEl) aiToEl.value = settings.ai_timeout_sec || '5';
+    const aiPresetEl = document.getElementById('aiProviderPreset');
+    if (aiPresetEl) {
+      if (baseVal.includes('api.sensenova.cn')) aiPresetEl.value = 'sensenova_compat';
+      else if (baseVal.includes('token.sensenova.cn')) aiPresetEl.value = 'sensenova_token';
+      else if (baseVal.includes('deepseek')) aiPresetEl.value = 'deepseek';
+      else if (baseVal.includes('openai.com')) aiPresetEl.value = 'openai';
+      else aiPresetEl.value = 'custom';
+    }
+  }
+
+  async function testAiConnection() {
+    const btn = document.getElementById('btnTestAi');
+    const resEl = document.getElementById('aiTestResult');
+    if (!btn) return;
+    const orig = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>测试中…';
+    if (resEl) { resEl.className = 'small text-secondary'; resEl.textContent = ''; }
+    try {
+      const res = await fetch('/api/settings/test-ai', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (resEl) {
+        resEl.className = 'small text-success fw-semibold';
+        resEl.textContent = `✓ ${data.latency_ms}ms`;
+      }
+      alert('✅ ' + (data.message || 'AI 连接成功！'));
+    } catch (err) {
+      if (resEl) {
+        resEl.className = 'small text-danger';
+        resEl.textContent = '✗ 连接失败';
+      }
+      alert('❌ ' + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = orig;
+    }
   }
 
   // ─── Save global settings ────────────────────────────────────────────
@@ -379,6 +457,14 @@ const SettingsManager = (() => {
       payload.anomaly_amp_threshold_pct = (document.getElementById('anomalyAmpThresholdPct')?.value ?? '8').toString().trim() || '8';
       payload.anomaly_min_quote_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('anomalyMinQuoteVolWan')?.value ?? '1000') || 0) * 10000)));
       payload.anomaly_cooldown_minutes = (document.getElementById('anomalyCooldownMinutes')?.value ?? '15').toString().trim() || '15';
+      payload.ai_enabled = document.getElementById('aiEnabled')?.checked ? '1' : '0';
+      payload.ai_mode = document.getElementById('aiMode')?.value || 'shadow';
+      payload.ai_api_base = (document.getElementById('aiApiBase')?.value || '').trim();
+      const aiKeyVal = (document.getElementById('aiApiKey')?.value || '').trim();
+      if (aiKeyVal) payload.ai_api_key = aiKeyVal;
+      payload.ai_model = (document.getElementById('aiModel')?.value || '').trim() || 'SenseNova-V6-Pro';
+      payload.ai_min_confidence = (document.getElementById('aiMinConfidence')?.value ?? '0.70').toString().trim() || '0.70';
+      payload.ai_timeout_sec = (document.getElementById('aiTimeoutSec')?.value ?? '5').toString().trim() || '5';
     }
 
     try {

@@ -294,6 +294,9 @@ async def _start_live_bot(app, cfg: dict) -> tuple[bool, Optional[TelegramNotifi
         ws_streamer=shared_ws,
         allow_spot_fallback=False,
     )
+    from ai_advisor import AIAdvisor
+    anomaly_monitor = getattr(app.state, "anomaly_monitor", None)
+    ai_advisor = AIAdvisor.from_settings(cfg)
     executor = Executor(exchange=exchange, config=cfg, is_paper=False)
     bot = TradingBot(
         db_session_factory=SessionLocal,
@@ -302,6 +305,8 @@ async def _start_live_bot(app, cfg: dict) -> tuple[bool, Optional[TelegramNotifi
         notifier=notifier,
         ws_streamer=shared_ws,
         is_paper=False,
+        ai_advisor=ai_advisor,
+        anomaly_monitor=anomaly_monitor,
     )
     if ws_manager is not None:
         bot.register_ws_callback(ws_manager.broadcast_threadsafe)
@@ -335,6 +340,9 @@ async def _start_paper_bots(app, cfg: dict, target_modes: list[str]) -> tuple[li
             chat_id=paper_cfg.get("telegram_chat_id"),
             proxy=paper_cfg.get("http_proxy") or None,
         )
+        from ai_advisor import AIAdvisor
+        anomaly_monitor = getattr(app.state, "anomaly_monitor", None)
+        ai_advisor = AIAdvisor.from_settings(cfg)
         executor = Executor(exchange=None, config=paper_cfg, is_paper=True)
         bot = TradingBot(
             db_session_factory=SessionLocal,
@@ -344,6 +352,8 @@ async def _start_paper_bots(app, cfg: dict, target_modes: list[str]) -> tuple[li
             ws_streamer=shared_ws,
             is_paper=True,
             fixed_strategy_mode=sm,
+            ai_advisor=ai_advisor,
+            anomaly_monitor=anomaly_monitor,
         )
         if ws_manager is not None:
             bot.register_ws_callback(ws_manager.broadcast_threadsafe)

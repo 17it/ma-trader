@@ -563,6 +563,7 @@ class TelegramNotifier:
             "ma25_trailing": "MA25 止盈",
             "ma60_cross": "MA60 穿线",
             "exchange_closed": "交易所已平仓",
+            "ai_exit": "AI 趋势衰竭平仓",
             "manual": "手动平仓",
             "signal": "信号反转",
         }

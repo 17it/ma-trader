@@ -328,6 +328,13 @@ DEFAULT_SETTINGS = {
     "anomaly_amp_threshold_pct": "8",
     "anomaly_min_quote_vol_usdt": "10000000",
     "anomaly_cooldown_minutes": "15",
+    "ai_enabled": "0",
+    "ai_mode": "shadow",
+    "ai_api_base": "https://api.sensenova.cn/compatible-mode/v1",
+    "ai_api_key": "",
+    "ai_model": "SenseNova-V6-Pro",
+    "ai_min_confidence": "0.70",
+    "ai_timeout_sec": "5",
 }
 
 

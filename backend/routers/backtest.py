@@ -61,6 +61,16 @@ def _run_backtest_sync(run_id: int, params: dict, exchange):
         db.commit()
 
         backtester = Backtester(exchange=exchange)
+        ai_advisor = None
+        if params.get("use_ai"):
+            from ai_advisor import AIAdvisor
+            from config import get_all_settings
+            cfg_all = get_all_settings(db)
+            bt_ai_mode = cfg_all.get("ai_mode", "veto_open")
+            if bt_ai_mode not in ("veto_open", "open_and_exit"):
+                bt_ai_mode = "veto_open"
+            ai_advisor = AIAdvisor.from_settings({**cfg_all, "ai_enabled": "1", "ai_mode": bt_ai_mode})
+
         result = backtester.run(
             symbol=params["symbol"],
             timeframe=params["timeframe"],
@@ -79,6 +89,8 @@ def _run_backtest_sync(run_id: int, params: dict, exchange):
             leverage=params.get("leverage", 5),
             fee_rate=params.get("fee_rate", 0.0004),
             slippage_rate=params.get("slippage_rate", 0.0001),
+            use_ai=bool(params.get("use_ai")),
+            ai_advisor=ai_advisor,
         )
 
         run.results = json.dumps(result, ensure_ascii=False, default=str)

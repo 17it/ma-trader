@@ -2988,6 +2988,130 @@ class TestFifthAuditFixes(unittest.TestCase):
         )
         self.assertIsNone(chop_blocked)
 
+    def test_ai_advisor_sensenova_parsing_fallback_failopen_and_security(self):
+        from unittest.mock import AsyncMock
+        import ai_advisor as ai_mod
+        from routers import settings as st_router
+        from market_anomaly import MarketAnomalyMonitor
+
+        # 1. Default provider is SenseNova & JSON extraction handles markdown fences
+        adv = ai_mod.AIAdvisor(enabled=True, mode="veto_open", api_key="sk-test-secret")
+        self.assertIn("sensenova", adv.api_base)
+        parsed = ai_mod._parse_json_verdict('```json\n{"decision":"reject","confidence":0.85,"reason":"顶部假突破"}\n```')
+        self.assertEqual(parsed["decision"], "reject")
+
+        # 2. HTTP 400 response_format fallback & Fail-Open on timeout
+        class _FakeResp:
+            def __init__(self, code, data):
+                self.status_code = code
+                self._data = data
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+            def json(self):
+                return self._data
+
+        calls = []
+        class _FakeAsyncClient:
+            def __init__(self, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def post(self, url, headers=None, json=None):
+                calls.append(dict(json))
+                if "response_format" in json:
+                    return _FakeResp(400, {"error": "unsupported response_format"})
+                return _FakeResp(200, {"choices": [{"message": {"content": '{"decision":"reject","confidence":0.88,"reason":"量价背离"}'}}]})
+
+        with patch.object(ai_mod.httpx, "AsyncClient", _FakeAsyncClient):
+            verdict = asyncio.run(adv.review_entry({"symbol": "BTCUSDT", "direction": "long"}))
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("response_format", calls[1])
+        self.assertEqual(verdict["decision"], "reject")
+        self.assertTrue(adv.should_block_entry(verdict))
+
+        # Shadow mode NEVER blocks
+        adv_shadow = ai_mod.AIAdvisor(enabled=True, mode="shadow", api_key="sk-test")
+        self.assertFalse(adv_shadow.should_block_entry(verdict))
+
+        # 3. Circuit breaker & Fail-Open on errors
+        adv_err = ai_mod.AIAdvisor(enabled=True, mode="veto_open", api_key="sk-secret-xyz")
+        with patch.object(adv_err, "_call_llm_async", new_callable=AsyncMock, return_value=(None, 5000, "timeout")):
+            v_err = asyncio.run(adv_err.review_entry({"symbol": "BTCUSDT"}))
+        self.assertEqual(v_err["decision"], "approve")
+        self.assertTrue(v_err["skipped"])
+        self.assertFalse(adv_err.should_block_entry(v_err))
+
+        # 4. ai_api_key is masked and blocked from paper env writes
+        self.assertIn("ai_api_key", st_router.SECRET_KEYS)
+        masked = st_router._mask_settings_response({"ai_api_key": "sk-1234567890"})
+        self.assertTrue(masked["ai_api_key"].startswith("****"))
+        captured = {}
+        req = MagicMock()
+        req.app.state.config = None
+        with patch.object(st_router, "update_settings", side_effect=lambda db, u: (captured.update(u), u)[1]), \
+                patch.object(st_router, "_hot_reload_bot_settings"), \
+                patch.object(st_router, "get_all_settings", return_value={}):
+            st_router.write_settings({"ai_api_key": "evil", "ai_enabled": "1"}, req, env="paper", db=MagicMock())
+        self.assertEqual(captured, {})
+
+        # 5. MarketAnomalyMonitor.get_ai_market_context aggregates funding, basis, OI and 15m anomalies
+        mon = MarketAnomalyMonitor(config=MagicMock(get=lambda *a, **k: ""))
+        mon.recent_alerts.append({"symbol": "ETHUSDT", "direction": "up", "ts": time.time()})
+        mon.recent_alerts.append({"symbol": "SOLUSDT", "direction": "down", "ts": time.time()})
+        with patch.object(mon, "_fetch_symbol_microstructure", new_callable=AsyncMock, return_value={
+            "funding_rate": 0.0001, "spot_price": 50000.0, "oi_usdt": 123456789.0
+        }):
+            ctx = asyncio.run(mon.get_ai_market_context("BTCUSDT", 50050.0))
+        self.assertEqual(ctx["funding_pct"], 0.01)
+        self.assertEqual(ctx["basis_pct"], 0.1)
+        self.assertEqual(ctx["anomaly_count_15m"], 2)
+        self.assertEqual(ctx["anomaly_up_15m"], 1)
+        self.assertEqual(ctx["anomaly_down_15m"], 1)
+
+    def test_ai_veto_blocks_open_and_sends_tg_only_no_wechat(self):
+        from unittest.mock import AsyncMock
+        import ai_advisor as ai_mod
+        from trader import TradingBot
+
+        df_ltf = pd.DataFrame({
+            "timestamp": pd.date_range("2026-12-07", periods=30, freq="1min", tz="UTC"),
+            "open": [50000.0] * 30, "high": [50100.0] * 30, "low": [49900.0] * 30,
+            "close": [50050.0] * 30, "volume": [100.0] * 30,
+            "ma7": [50020.0] * 30, "ma25": [50000.0] * 30, "ma60": [49900.0] * 30, "atr14": [50.0] * 30,
+        })
+        adv = ai_mod.AIAdvisor(enabled=True, mode="veto_open", api_key="sk-test", min_confidence=0.70)
+        adv.review_entry = AsyncMock(return_value={
+            "decision": "reject", "confidence": 0.85, "reason": "上方强阻力假突破", "latency_ms": 320, "skipped": False
+        })
+        ex = MagicMock()
+        notifier = MagicMock()
+        feed = MagicMock()
+        feed.get_ticker.return_value = 50050.0
+        feed.get_account_funds.return_value = {"equity": 1000.0, "free": 1000.0}
+        mon = MagicMock()
+        mon.get_ai_market_context = AsyncMock(return_value={"funding_pct": 0.01, "basis_pct": 0.05, "anomaly_count_15m": 1})
+
+        bot = TradingBot(
+            db_session_factory=lambda: MagicMock(),
+            data_feed=feed,
+            executor=ex,
+            notifier=notifier,
+            is_paper=False,
+            ai_advisor=adv,
+            anomaly_monitor=mon,
+        )
+        bot._is_daily_loss_exceeded = lambda *a, **k: False
+        sym_cfg = MagicMock(symbol="BTCUSDT", timeframe="1m", htf_timeframe="15m", leverage=5, risk_per_trade=0.01,
+                            rr_ratio=1.5, trailing_activate_r=0.88, breakeven_buffer=0.003, trailing_ma="ma25")
+
+        asyncio.run(bot._handle_signal("BTCUSDT", {"direction": "long", "confirm": 2}, df_ltf, sym_cfg))
+        ex.open_trade.assert_not_called()
+        notifier.send_nowait.assert_called_once()
+        # MUST NOT pass wechat_title or wechat_content (TG only!)
+        _, kw = notifier.send_nowait.call_args
+        self.assertNotIn("wechat_title", kw)
+        self.assertNotIn("wechat_content", kw)
+
 
 def tearDownModule():
     db_mod.engine.dispose()

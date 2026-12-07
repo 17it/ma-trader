@@ -232,11 +232,15 @@ class TradingBot:
         ws_streamer: Optional[BinanceWSStreamer] = None,
         is_paper: Optional[bool] = None,
         fixed_strategy_mode: Optional[str] = None,
+        ai_advisor=None,
+        anomaly_monitor=None,
     ):
         self.db_session_factory = db_session_factory
         self.data_feed = data_feed
         self.executor = executor
         self.notifier = notifier
+        self.ai_advisor = ai_advisor
+        self.anomaly_monitor = anomaly_monitor
         if is_paper is not None:
             self.is_paper = bool(is_paper)
         elif executor is not None and hasattr(executor, "is_paper"):
@@ -988,6 +992,62 @@ class TradingBot:
                     self.broadcast({"type": "log", "level": "warning", "message": msg})
                     return
 
+                # Optional AI Entry Review (SenseNova / OpenAI-compatible, Fail-Open)
+                ai_note = ""
+                if self.ai_advisor is not None and self.ai_advisor.is_ready():
+                    ai_snap = await self._build_ai_entry_snapshot(
+                        symbol=symbol,
+                        direction=direction,
+                        entry_price=entry_price,
+                        stop_loss=stop_loss,
+                        df=df,
+                        closed_htf=closed_htf,
+                        signal=signal,
+                    )
+                    verdict = await self.ai_advisor.review_entry(ai_snap)
+                    if not verdict.get("skipped"):
+                        conf_pct = int(round(float(verdict.get("confidence") or 0.0) * 100))
+                        ai_reason = verdict.get("reason") or ""
+                        lat_ms = verdict.get("latency_ms", 0)
+                        dir_cn = "做多" if direction == "long" else "做空"
+                        mode_tag_ai = f"PAPER·{STRATEGY_SHORT_NAMES.get(self.strategy_mode, self.strategy_mode)}" if is_paper else "LIVE"
+                        if self.ai_advisor.should_block_entry(verdict):
+                            try:
+                                try:
+                                    from backend.database import record_operation_log
+                                except ImportError:
+                                    from database import record_operation_log
+                                strat_sfx = f" ({STRATEGY_SHORT_NAMES.get(self.strategy_mode, self.strategy_mode)})" if is_paper else ""
+                                record_operation_log(
+                                    log_type="ai_reject",
+                                    title=f"🤖 {symbol} AI拦截{dir_cn}开仓{strat_sfx}",
+                                    message=f"置信度: {conf_pct}% | 耗时: {lat_ms}ms | 参考价: {entry_price} | 理由: {ai_reason}",
+                                    level="warning",
+                                    symbol=symbol,
+                                    mode="paper" if is_paper else "live",
+                                    db=session,
+                                )
+                                self.broadcast({"type": "operation_log"})
+                            except Exception:
+                                pass
+                            block_msg = (
+                                f"🤖🚫 [{symbol}] AI拦截{dir_cn}开仓 [{mode_tag_ai}]\n"
+                                f"参考价: {entry_price} | 置信度: {conf_pct}% ({lat_ms}ms)\n"
+                                f"理由: {ai_reason}"
+                            )
+                            self.broadcast({"type": "log", "level": "warning", "message": block_msg})
+                            # Send Telegram ONLY (no wechat_title/wechat_content -> never consumes WeChat quota)
+                            if self.notifier:
+                                self.notifier.send_nowait(block_msg, parse_mode=None)
+                            return
+                        ai_tag = "影子拦截" if verdict.get("decision") == "reject" else "通过"
+                        ai_note = f" | AI:{ai_tag}({conf_pct}% {ai_reason})"
+                        self.broadcast({
+                            "type": "log",
+                            "level": "info",
+                            "message": f"🤖 [{symbol}] AI开仓复核({self.ai_advisor.mode}): {verdict.get('decision')} {conf_pct}% ({lat_ms}ms) - {ai_reason}",
+                        })
+
                 exchange_order_id = None
                 sl_order_id = None
                 entry_fee = 0.0
@@ -1119,7 +1179,7 @@ class TradingBot:
                     record_operation_log(
                         log_type="open",
                         title=f"{symbol} {dir_label}开仓{strat_suffix}{regime_tag}",
-                        message=f"入场价: {entry_price} | 止损: {stop_loss:.4f} | 止盈: {take_profit:.4f} | 数量: {quantity}",
+                        message=f"入场价: {entry_price} | 止损: {stop_loss:.4f} | 止盈: {take_profit:.4f} | 数量: {quantity}{ai_note}",
                         level="info",
                         symbol=symbol,
                         mode="paper" if is_paper else "live",
@@ -1527,8 +1587,176 @@ class TradingBot:
                         best_price=best_price,
                     )
 
+                # 4. Optional AI 15m-bar-close Position Review (NEVER delays hard SL or R-Ratchet above)
+                if (
+                    self.ai_advisor is not None
+                    and self.ai_advisor.is_ready()
+                    and price is not None
+                    and price > 0
+                    and symbol in self.positions
+                ):
+                    try:
+                        df_htf_ai = await asyncio.to_thread(self.data_feed.get_ohlcv, symbol, htf_timeframe, 210)
+                        if df_htf_ai is not None and len(df_htf_ai) >= 62:
+                            eval_htf_ai = df_htf_ai.iloc[:-1]
+                            htf_ts_key = str(eval_htf_ai.iloc[-1]["timestamp"])
+                            htf_bar_close_ts = _to_utc_ts(eval_htf_ai.iloc[-1]["timestamp"]) + _TF_SECONDS.get(htf_timeframe, 900)
+                            if (
+                                pos.get("_last_ai_exit_htf_ts") != htf_ts_key
+                                and htf_bar_close_ts > _to_utc_ts(open_time)
+                            ):
+                                pos["_last_ai_exit_htf_ts"] = htf_ts_key
+                                exit_snap = await self._build_ai_exit_snapshot(
+                                    symbol=symbol,
+                                    pos=pos,
+                                    price=float(price),
+                                    risk_r=risk_r,
+                                    best_price=best_price,
+                                    stop_loss=stop_loss,
+                                    trailing_active=trailing_active,
+                                    eval_htf=eval_htf_ai,
+                                )
+                                verdict = await self.ai_advisor.review_position(exit_snap)
+                                if not verdict.get("skipped"):
+                                    conf_pct = int(round(float(verdict.get("confidence") or 0.0) * 100))
+                                    ai_reason = verdict.get("reason") or ""
+                                    lat_ms = verdict.get("latency_ms", 0)
+                                    self.broadcast({
+                                        "type": "log",
+                                        "level": "info",
+                                        "message": f"🤖 [{symbol}] AI 15m持仓评估({self.ai_advisor.mode}): {verdict.get('decision')} {conf_pct}% ({lat_ms}ms) - {ai_reason}",
+                                    })
+                                    if self.ai_advisor.should_exit_position(verdict):
+                                        await self._close_trade(symbol, pos, "ai_exit", float(price))
+                                        continue
+                    except Exception as ai_exc:
+                        logger.debug("AI 15m exit review skipped for %s: %s", symbol, ai_exc)
+
             except Exception as exc:
                 logger.error("_check_exits(%s) error: %s", symbol, exc, exc_info=True)
+
+    async def _build_ai_entry_snapshot(
+        self,
+        *,
+        symbol: str,
+        direction: str,
+        entry_price: float,
+        stop_loss: float,
+        df,
+        closed_htf,
+        signal: dict,
+    ) -> dict:
+        last = df.iloc[-1]
+        ltf_tail = []
+        for _, r in df.iloc[-4:].iterrows():
+            ltf_tail.append({
+                "o": round(float(r["open"]), 4),
+                "h": round(float(r["high"]), 4),
+                "l": round(float(r["low"]), 4),
+                "c": round(float(r["close"]), 4),
+                "v": round(float(r.get("volume", 0.0)), 2),
+            })
+        vol_ratio = None
+        if len(df) >= 25 and "volume" in df.columns:
+            v20 = float(df["volume"].iloc[-25:-5].mean())
+            if v20 > 0:
+                vol_ratio = round(float(df["volume"].iloc[-5:].mean()) / v20, 2)
+
+        htf_info = {}
+        if closed_htf is not None and len(closed_htf) >= 60:
+            st = self.strategies.get(symbol) or MAStrategy(self.strategy_mode)
+            df_h = st.calculate_ma(closed_htf, include_ma200=True)
+            hl = df_h.iloc[-1]
+            htf_info = {
+                "close": round(float(hl["close"]), 4),
+                "ma7": round(float(hl["ma7"]), 4),
+                "ma25": round(float(hl["ma25"]), 4),
+                "ma60": round(float(hl["ma60"]), 4),
+                "ma99": round(float(hl["ma99"]), 4) if "ma99" in df_h.columns and not math.isnan(float(hl["ma99"])) else None,
+                "ma200": round(float(hl["ma200"]), 4) if "ma200" in df_h.columns and not math.isnan(float(hl["ma200"])) else None,
+                "atr14": round(float(hl["atr14"]), 4),
+            }
+
+        market_ctx = {}
+        if self.anomaly_monitor is not None and hasattr(self.anomaly_monitor, "get_ai_market_context"):
+            try:
+                market_ctx = await self.anomaly_monitor.get_ai_market_context(symbol, entry_price)
+            except Exception:
+                market_ctx = {}
+
+        return {
+            "symbol": symbol,
+            "direction": direction,
+            "strategy_mode": self.strategy_mode,
+            "entry_price": round(float(entry_price), 4),
+            "stop_loss": round(float(stop_loss), 4),
+            "sl_pct": round(abs(entry_price - stop_loss) / entry_price * 100.0, 3) if entry_price > 0 else 0.0,
+            "fast_momentum": bool(signal.get("fast_momentum")),
+            "htf_regime": signal.get("htf_regime"),
+            "ltf": {
+                "ma7": round(float(last["ma7"]), 4),
+                "ma25": round(float(last["ma25"]), 4),
+                "ma60": round(float(last["ma60"]), 4),
+                "atr14": round(float(last["atr14"]), 4),
+                "vol_5_vs_20": vol_ratio,
+                "recent_bars": ltf_tail,
+            },
+            "htf": htf_info,
+            "market_context": market_ctx,
+        }
+
+    async def _build_ai_exit_snapshot(
+        self,
+        *,
+        symbol: str,
+        pos: dict,
+        price: float,
+        risk_r: float,
+        best_price: float,
+        stop_loss: float,
+        trailing_active: bool,
+        eval_htf,
+    ) -> dict:
+        entry_p = float(pos.get("entry_price") or 0.0)
+        direction = str(pos.get("direction") or "long")
+        pnl_r = ((price - entry_p) / risk_r if direction == "long" else (entry_p - price) / risk_r) if risk_r > 0 else 0.0
+        peak_r = ((best_price - entry_p) / risk_r if direction == "long" else (entry_p - best_price) / risk_r) if risk_r > 0 else 0.0
+
+        st = self.strategies.get(symbol) or MAStrategy(self.strategy_mode)
+        df_h = st.calculate_ma(eval_htf, include_ma200=True)
+        hl = df_h.iloc[-1]
+        htf_tail = [
+            {"o": round(float(r["open"]), 4), "h": round(float(r["high"]), 4), "l": round(float(r["low"]), 4), "c": round(float(r["close"]), 4)}
+            for _, r in df_h.iloc[-4:].iterrows()
+        ]
+        market_ctx = {}
+        if self.anomaly_monitor is not None and hasattr(self.anomaly_monitor, "get_ai_market_context"):
+            try:
+                market_ctx = await self.anomaly_monitor.get_ai_market_context(symbol, price)
+            except Exception:
+                market_ctx = {}
+
+        return {
+            "symbol": symbol,
+            "direction": direction,
+            "entry_price": round(entry_p, 4),
+            "current_price": round(price, 4),
+            "stop_loss": round(stop_loss, 4),
+            "pnl_r": round(pnl_r, 2),
+            "peak_r": round(peak_r, 2),
+            "trailing_active": bool(trailing_active),
+            "htf": {
+                "close": round(float(hl["close"]), 4),
+                "ma7": round(float(hl["ma7"]), 4),
+                "ma25": round(float(hl["ma25"]), 4),
+                "ma60": round(float(hl["ma60"]), 4),
+                "ma99": round(float(hl["ma99"]), 4) if "ma99" in df_h.columns and not math.isnan(float(hl["ma99"])) else None,
+                "ma200": round(float(hl["ma200"]), 4) if "ma200" in df_h.columns and not math.isnan(float(hl["ma200"])) else None,
+                "atr14": round(float(hl["atr14"]), 4),
+                "recent_bars": htf_tail,
+            },
+            "market_context": market_ctx,
+        }
 
     def _persist_trailing_update(
         self,

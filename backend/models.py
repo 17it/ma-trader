@@ -199,6 +199,7 @@ class BacktestRunCreate(BaseModel):
     leverage: Optional[int] = Field(None, ge=1, le=20)
     fee_rate: float = Field(0.0004, ge=0.0, le=0.01)
     slippage_rate: float = Field(0.0001, ge=0.0, le=0.01)
+    use_ai: bool = Field(False, description="回测时是否启用 AI 开平仓复核")
     params: Dict[str, Any] = Field(
         default_factory=dict,
         example={

@@ -141,6 +141,9 @@ class Backtester:
         slippage_rate: float = 0.0001,
         df_ltf_override: Optional[pd.DataFrame] = None,
         df_htf_override: Optional[pd.DataFrame] = None,
+        use_ai: bool = False,
+        ai_advisor=None,
+        max_ai_calls: int = 80,
     ) -> dict:
         start_dt = _parse_dt(start_date, is_end=False)
         end_dt = _parse_dt(end_date, is_end=True)
@@ -336,6 +339,13 @@ class Backtester:
         if trailing_ma_key not in VALID_TRAILING_MAS:
             trailing_ma_key = TRAILING_MA_DEFAULT
 
+        ai_active = bool(use_ai and ai_advisor is not None)
+        ai_calls = 0
+        ai_reviewed = 0
+        ai_rejected = 0
+        ai_exits = 0
+        ai_capped = False
+
         for i in range(sim_start_idx, len(ltf_ts)):
             ts = int(ltf_ts[i])
             o, h, l, c = ltf_open[i], ltf_high[i], ltf_low[i], ltf_close[i]
@@ -442,6 +452,38 @@ class Backtester:
                                 elif not math.isnan(htf_rail):
                                     trade_sl = min(trade_sl, htf_rail * 1.001)
 
+            if in_trade and ai_active and getattr(ai_advisor, "mode", "") == "open_and_exit" and htf_idx >= 0 and htf_idx != last_seen_htf_idx:
+                if ai_calls < max_ai_calls:
+                    ai_calls += 1
+                    ai_reviewed += 1
+                    pnl_r_now = ((c - trade_entry) / trade_risk_r if trade_direction == "long" else (trade_entry - c) / trade_risk_r) if trade_risk_r > 0 else 0.0
+                    peak_r_now = ((trade_best_price - trade_entry) / trade_risk_r if trade_direction == "long" else (trade_entry - trade_best_price) / trade_risk_r) if trade_risk_r > 0 else 0.0
+                    exit_snap = {
+                        "symbol": symbol,
+                        "direction": trade_direction,
+                        "entry_price": round(float(trade_entry), 4),
+                        "current_price": round(float(c), 4),
+                        "stop_loss": round(float(trade_sl), 4),
+                        "pnl_r": round(pnl_r_now, 2),
+                        "peak_r": round(peak_r_now, 2),
+                        "trailing_active": bool(trailing_active),
+                        "htf": {
+                            "close": round(float(htf_close_arr[htf_idx]), 4),
+                            "ma7": round(float(htf_ma7_arr[htf_idx]), 4),
+                            "ma25": round(float(htf_ma25_arr[htf_idx]), 4),
+                            "ma60": round(float(htf_ma60_arr[htf_idx]), 4),
+                            "atr14": round(float(htf_atr14_arr[htf_idx]), 4),
+                        },
+                    }
+                    verdict_ex = ai_advisor.review_position_sync(exit_snap)
+                    if ai_advisor.should_exit_position(verdict_ex):
+                        record_close(c, ts, "ai_exit")
+                        ai_exits += 1
+                        if eff_cooldown > 0:
+                            cooldown_until_idx = i + eff_cooldown
+                else:
+                    ai_capped = True
+
             if htf_idx >= 0:
                 last_seen_htf_idx = htf_idx
 
@@ -527,20 +569,54 @@ class Backtester:
                         slippage_rate=slippage_rate,
                     )
                     if qty > 0:
-                        in_trade = True
-                        trailing_active = False
-                        trade_direction = direction
-                        trade_entry = entry_fill
-                        trade_best_price = entry_fill
-                        trade_sl = sl
-                        trade_tp = tp
-                        trade_risk_r = risk_r
-                        trade_qty = qty
-                        trade_entry_time = ts
-                        trade_entry_fee = entry_fill * qty * fee_rate
-                        if mode == "ribbon":
-                            strategy.mark_ribbon_traded(direction)
-                        strategy.reset()
+                        ai_blocked = False
+                        if ai_active:
+                            if ai_calls < max_ai_calls:
+                                ai_calls += 1
+                                ai_reviewed += 1
+                                entry_snap = {
+                                    "symbol": symbol,
+                                    "direction": direction,
+                                    "strategy_mode": mode,
+                                    "entry_price": round(float(entry_fill), 4),
+                                    "stop_loss": round(float(sl), 4),
+                                    "sl_pct": round(abs(entry_fill - sl) / entry_fill * 100.0, 3) if entry_fill > 0 else 0.0,
+                                    "fast_momentum": is_fast,
+                                    "ltf": {
+                                        "ma7": round(float(ma7), 4),
+                                        "ma25": round(float(ma25), 4),
+                                        "ma60": round(float(ma60), 4),
+                                        "atr14": round(float(ltf_atr14[i]), 4),
+                                    },
+                                    "htf": {
+                                        "close": round(float(htf_close_arr[htf_idx]), 4) if htf_idx >= 0 else None,
+                                        "ma25": round(float(h_ma25), 4) if not math.isnan(h_ma25) else None,
+                                        "ma60": round(float(h_ma60), 4) if not math.isnan(h_ma60) else None,
+                                        "ma200": round(float(h_ma200), 4) if not math.isnan(h_ma200) else None,
+                                        "atr14": round(float(h_atr), 4) if not math.isnan(h_atr) else None,
+                                    },
+                                }
+                                verdict_en = ai_advisor.review_entry_sync(entry_snap)
+                                if ai_advisor.should_block_entry(verdict_en):
+                                    ai_blocked = True
+                                    ai_rejected += 1
+                            else:
+                                ai_capped = True
+                        if not ai_blocked:
+                            in_trade = True
+                            trailing_active = False
+                            trade_direction = direction
+                            trade_entry = entry_fill
+                            trade_best_price = entry_fill
+                            trade_sl = sl
+                            trade_tp = tp
+                            trade_risk_r = risk_r
+                            trade_qty = qty
+                            trade_entry_time = ts
+                            trade_entry_fee = entry_fill * qty * fee_rate
+                            if mode == "ribbon":
+                                strategy.mark_ribbon_traded(direction)
+                            strategy.reset()
 
             # Record mark-to-market equity so drawdown & daily Sharpe capture floating P&L
             if in_trade:
@@ -600,4 +676,11 @@ class Backtester:
             "sharpe_ratio": round(sharpe, 4),
             "trades": trades_result,
             "equity_curve": equity_curve,
+            "ai_stats": {
+                "enabled": ai_active,
+                "reviewed": ai_reviewed,
+                "rejected": ai_rejected,
+                "exits": ai_exits,
+                "capped": ai_capped,
+            },
         }
