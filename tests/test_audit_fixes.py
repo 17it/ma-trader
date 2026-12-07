@@ -2950,6 +2950,44 @@ class TestFifthAuditFixes(unittest.TestCase):
             self.assertIn(f"key: '{mode}'", guide_js)
         self.assertIn("<svg", guide_js)
 
+    def test_plan_a_auto_surge_continuation_and_v_reversal_regime(self):
+        # 1. Surge continuation: 13% below MA200, strong spread (>=1.2*ATR) & hugging MA25 (<=1.8*ATR) -> allowed
+        surge_ok = MAStrategy.check_htf_mode_scalars(
+            ltf_close=51500.0, htf_close=51500.0,
+            htf_ma7=51800.0, htf_ma25=52100.0, htf_ma25_prev2=52500.0,
+            htf_ma60=53200.0, htf_ma60_prev2=53500.0,
+            htf_ma99=55000.0, htf_ma200=59200.0, htf_atr14=700.0, strategy_mode="balanced",
+        )
+        self.assertEqual(surge_ok, "short")
+
+        # 2. Climax chase far from MA25 (>1.8*ATR) at 13% below MA200 -> still blocked
+        climax_blocked = MAStrategy.check_htf_mode_scalars(
+            ltf_close=50200.0, htf_close=50200.0,
+            htf_ma7=51800.0, htf_ma25=52100.0, htf_ma25_prev2=52500.0,
+            htf_ma60=53200.0, htf_ma60_prev2=53500.0,
+            htf_ma99=55000.0, htf_ma200=59200.0, htf_atr14=700.0, strategy_mode="balanced",
+        )
+        self.assertIsNone(climax_blocked)
+
+        # 3. Decisive V-reversal: price, MA7, MA25 all crossed above MA99 with strong spread & MA60 slope,
+        # even while lagging MA200 is still overhead -> allowed
+        v_rev_long = MAStrategy.check_htf_mode_scalars(
+            ltf_close=46500.0, htf_close=46500.0,
+            htf_ma7=46200.0, htf_ma25=45800.0, htf_ma25_prev2=45400.0,
+            htf_ma60=45200.0, htf_ma60_prev2=44950.0,
+            htf_ma99=45500.0, htf_ma200=48200.0, htf_atr14=500.0, strategy_mode="balanced",
+        )
+        self.assertEqual(v_rev_long, "long")
+
+        # 4. Weak chop above MA99 (MA60 slope < 0.25*ATR) -> NOT treated as V-reversal
+        chop_blocked = MAStrategy.check_htf_mode_scalars(
+            ltf_close=46500.0, htf_close=46500.0,
+            htf_ma7=46200.0, htf_ma25=45800.0, htf_ma25_prev2=45700.0,
+            htf_ma60=45200.0, htf_ma60_prev2=45150.0,
+            htf_ma99=45500.0, htf_ma200=48200.0, htf_atr14=500.0, strategy_mode="balanced",
+        )
+        self.assertIsNone(chop_blocked)
+
 
 def tearDownModule():
     db_mod.engine.dispose()

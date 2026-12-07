@@ -34,6 +34,8 @@ DEFAULT_FEE_RATE = 0.0004
 DEFAULT_SLIPPAGE_RATE = 0.0001
 PLAN_A_MAX_HTF_MA200_BIAS = 0.10  # Floor of the Plan A cap: entries >10% away from HTF MA200 are blocked (anti-exhaustion)
 PLAN_A_BIAS_ATR_MULT = 6.0  # R4: for very volatile coins the cap widens to 6 x HTF_ATR14 / MA200 (never below 10%)
+PLAN_A_SURGE_MAX_HTF_MA200_BIAS = 0.18  # Widened cap during confirmed unilateral surge/crash hugging HTF MA25
+PLAN_A_SURGE_BIAS_ATR_MULT = 9.0
 # Optional Plan A filter: |price - HTF MA25| <= N x HTF_ATR14. DISABLED by default (0): backtests on BTC/ETH
 # (2026-06..11) showed it cuts ~20% of trades and clearly lowers returns. Set env PLAN_A_MA25_ATR_MULT=2.2 to enable.
 try:
@@ -42,19 +44,72 @@ except ValueError:
     PLAN_A_MAX_HTF_MA25_ATR_MULT = 0.0
 
 
-def plan_a_macro_bias_exceeded(price: float, htf_ma200: float, htf_atr14: float = math.nan) -> bool:
+def plan_a_macro_bias_exceeded(
+    price: float,
+    htf_ma200: float,
+    htf_atr14: float = math.nan,
+    surge_regime: bool = False,
+) -> bool:
     """
     True when *price* is over-extended from HTF MA200 for Plan A (balanced).
-    Cap = max(10%, 6 x HTF_ATR14 / MA200): BTC-like coins keep the fixed 10% cap, while high-volatility altcoins
-    (15m ATR > ~1.7% of price) get a proportionally wider cap so trend continuations are not systematically filtered.
+    Normal cap = max(10%, 6 x HTF_ATR14 / MA200).
+    During a confirmed unilateral surge/crash (*surge_regime=True*, i.e. strong HTF MA spread and price
+    hugging HTF MA25), the cap widens to max(18%, 9 x HTF_ATR14 / MA200) so mid-trend continuations are
+    not blocked while climax spikes far from MA25 remain filtered.
     Missing/invalid data never blocks (returns False).
     """
     if math.isnan(price) or math.isnan(htf_ma200) or htf_ma200 <= 0:
         return False
-    cap = PLAN_A_MAX_HTF_MA200_BIAS
+    base_cap = PLAN_A_SURGE_MAX_HTF_MA200_BIAS if surge_regime else PLAN_A_MAX_HTF_MA200_BIAS
+    atr_mult = PLAN_A_SURGE_BIAS_ATR_MULT if surge_regime else PLAN_A_BIAS_ATR_MULT
+    cap = base_cap
     if not math.isnan(htf_atr14) and htf_atr14 > 0:
-        cap = max(cap, PLAN_A_BIAS_ATR_MULT * htf_atr14 / htf_ma200)
+        cap = max(cap, atr_mult * htf_atr14 / htf_ma200)
     return abs(price - htf_ma200) / htf_ma200 > cap
+
+
+def detect_plan_a_regime(
+    ref_c: float,
+    htf_close: float,
+    htf_ma7: float,
+    htf_ma25: float,
+    htf_ma60: float,
+    htf_ma60_prev2: float,
+    htf_ma99: float,
+    htf_ma200: float,
+    htf_atr14: float,
+) -> dict:
+    """
+    Automatic macro regime detector for Plan A (balanced):
+      - surge_ok: strong HTF spread (>=1.2*ATR) and price hugging HTF MA25 (<=1.8*ATR) -> allows widened MA200 cap.
+      - v_rev_dir: 'long' or 'short' when price, MA7, and MA25 all decisively crossed MA99 with strong spread
+        (>=1.2*ATR), MA60 slope (>=0.25*ATR), and hugging MA25 (<=1.8*ATR) -> promotes MA99 as macro lifeline.
+    """
+    if any(math.isnan(v) for v in (ref_c, htf_close, htf_ma7, htf_ma25, htf_ma60, htf_ma60_prev2, htf_atr14)) or htf_atr14 <= 0:
+        return {"surge_ok": False, "v_rev_dir": None}
+
+    strong_spread = abs(htf_ma7 - htf_ma60) >= 1.2 * htf_atr14
+    hugging_ma25 = abs(ref_c - htf_ma25) <= 1.8 * htf_atr14
+    surge_ok = strong_spread and hugging_ma25
+
+    v_rev_dir: Optional[str] = None
+    if surge_ok and not math.isnan(htf_ma99) and htf_ma99 > 0:
+        if (
+            htf_close > htf_ma99
+            and htf_ma7 > htf_ma99
+            and htf_ma25 > htf_ma99
+            and (htf_ma60 - htf_ma60_prev2) >= 0.25 * htf_atr14
+        ):
+            v_rev_dir = "long"
+        elif (
+            htf_close < htf_ma99
+            and htf_ma7 < htf_ma99
+            and htf_ma25 < htf_ma99
+            and (htf_ma60_prev2 - htf_ma60) >= 0.25 * htf_atr14
+        ):
+            v_rev_dir = "short"
+
+    return {"surge_ok": surge_ok, "v_rev_dir": v_rev_dir}
 
 
 class MAStrategy:
@@ -578,7 +633,29 @@ class MAStrategy:
             h_short = h_short and (htf_close < htf_ma200) and ((htf_ma60 < htf_ma200) or early_short_rev)
             if mode == "balanced":
                 ref_c = htf_close if math.isnan(ltf_close) else ltf_close
-                macro_bias_ok = not plan_a_macro_bias_exceeded(ref_c, htf_ma200, htf_atr14)
+                regime = detect_plan_a_regime(
+                    ref_c=ref_c,
+                    htf_close=htf_close,
+                    htf_ma7=htf_ma7,
+                    htf_ma25=htf_ma25,
+                    htf_ma60=htf_ma60,
+                    htf_ma60_prev2=htf_ma60_prev2,
+                    htf_ma99=htf_ma99,
+                    htf_ma200=htf_ma200,
+                    htf_atr14=htf_atr14,
+                )
+                # V-reversal regime: if raw 15m alignment is long/short and V-reversal crossed MA99 decisively,
+                # allow entry before slow MA200 catches up.
+                raw_long = (htf_ma7 > htf_ma25 > htf_ma60) and (htf_ma25 > htf_ma25_prev2) and (htf_ma60 > htf_ma60_prev2)
+                raw_short = (htf_ma7 < htf_ma25 < htf_ma60) and (htf_ma25 < htf_ma25_prev2) and (htf_ma60 < htf_ma60_prev2)
+                if not h_long and raw_long and regime["v_rev_dir"] == "long":
+                    h_long = True
+                if not h_short and raw_short and regime["v_rev_dir"] == "short":
+                    h_short = True
+
+                macro_bias_ok = not plan_a_macro_bias_exceeded(
+                    ref_c, htf_ma200, htf_atr14, surge_regime=regime["surge_ok"]
+                )
                 # 15m MA25 deviation filter (both directions): block entries stretched away from the HTF MA25
                 if PLAN_A_MAX_HTF_MA25_ATR_MULT > 0 and not math.isnan(htf_atr14) and htf_atr14 > 0:
                     macro_bias_ok = macro_bias_ok and (
@@ -724,6 +801,7 @@ class MAStrategy:
         fast_dir: Optional[str] = None,
         vol_recent_avg: float = math.nan,
         vol_ma20: float = math.nan,
+        htf_regime: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Single-bar entry signal state machine (identical for live and backtest):
@@ -860,6 +938,8 @@ class MAStrategy:
         }
         if used_fast_override:
             signal_info["fast_momentum"] = True
+        elif htf_regime:
+            signal_info["htf_regime"] = htf_regime
 
         if self.confirm_count < eff_confirm:
             return {**signal_info, "pending": True}
@@ -991,6 +1071,26 @@ class MAStrategy:
                     strategy_mode=mode,
                     htf_ma99=htf_ma99,
                 )
+        htf_regime = None
+        if mode == "balanced" and htf_dir in ("long", "short") and df_htf is not None and len(df_htf) >= 62:
+            reg = detect_plan_a_regime(
+                ref_c=ltf_close,
+                htf_close=float(htf_last["close"]),
+                htf_ma7=float(htf_last["ma7"]),
+                htf_ma25=htf_ma25,
+                htf_ma60=htf_ma60,
+                htf_ma60_prev2=float(df_htf_calc.iloc[-3]["ma60"]),
+                htf_ma99=htf_ma99,
+                htf_ma200=htf_ma200,
+                htf_atr14=htf_atr14,
+            )
+            if reg["v_rev_dir"] == htf_dir and (
+                (htf_dir == "long" and float(htf_last["close"]) <= htf_ma200)
+                or (htf_dir == "short" and float(htf_last["close"]) >= htf_ma200)
+            ):
+                htf_regime = "v_reversal"
+            elif reg["surge_ok"] and plan_a_macro_bias_exceeded(ltf_close, htf_ma200, htf_atr14, surge_regime=False):
+                htf_regime = "surge_continuation"
 
         ma7_s = df_1m["ma7"].iloc[-3:]
         ma25_s = df_1m["ma25"].iloc[-3:]
@@ -1043,6 +1143,7 @@ class MAStrategy:
             fast_dir=fast_dir,
             vol_recent_avg=vol_recent3,
             vol_ma20=vol_prior20,
+            htf_regime=htf_regime,
         )
 
     def check_exit(self, df: pd.DataFrame, position: dict, is_htf_rail: bool = False) -> Optional[str]:

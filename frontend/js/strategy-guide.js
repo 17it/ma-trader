@@ -334,8 +334,8 @@
           badgeCls: 'bg-primary-subtle text-primary border border-primary-subtle',
           items: [
             '<strong>大周期（15m）趋势共振</strong>：<code>MA7 &gt; MA25 &gt; MA60</code>（做空反之），且 <code>MA25</code>、<code>MA60</code> 较 2 根前同向倾斜发散；',
-            '<strong>宏观 MA200 牛熊过滤 + 早期反转豁免</strong>：<code>15m 收盘价</code> 与 <code>MA60</code> 均需位于 <code>MA200</code> 顺势侧；若遇 V 反大级别转向，当 <code>MA7</code> 已过 <code>MA200</code>、<code>MA25</code> 已过 <code>MA99</code>、<code>|MA7-MA60| ≥ 3.8×HTF_ATR</code> 且 <code>MA60</code> 两根斜率 <code>≥ 0.22×HTF_ATR</code> 时，免等慢速 <code>MA60</code> 跨过 <code>MA200</code> 提前放行；',
-            '<strong>防追空 / 防追高宏观偏离上限（最新）</strong>：价格偏离 <code>15m MA200</code> 不得超过 <code>max(10%, 6×HTF_ATR14/MA200)</code>（BTC 等主流币封顶 <code>10%</code>，高波动山寨币按波动率自动放宽），防止暴跌/暴涨末端接最后一棒；',
+            '<strong>宏观 MA200 牛熊过滤 + V反切换 MA99</strong>：<code>15m 收盘价</code> 与 <code>MA60</code> 需位于 <code>MA200</code> 顺势侧；若遇<strong>大级别 V 型反转</strong>（收盘、<code>MA7</code>、<code>MA25</code> 均已跨过 <code>MA99</code>、<code>|MA7-MA60| ≥ 1.2×HTF_ATR</code>、<code>MA60</code> 斜率 <code>≥ 0.25×HTF_ATR</code> 且贴近 <code>MA25</code>），自动切换 <code>MA99</code> 接管，不再被慢速 <code>MA200</code> 压制；',
+            '<strong>防追空 / 防追高 + 大单边中继放宽</strong>：常规偏离 <code>15m MA200</code> 上限 <code>max(10%, 6×HTF_ATR/MA200)</code>；若识别为<strong>大涨/大跌单边中继</strong>（<code>|MA7-MA60| ≥ 1.2×HTF_ATR</code> 且价格贴近 <code>MA25 ≤ 1.8×HTF_ATR</code>），上限自动放宽至 <code>max(18%, 9×HTF_ATR/MA200)</code>，既抓大单边又拦截底部远离均线追单；',
             '<strong>小周期（1m）精准切入</strong>：<code>收盘价 &gt; MA7 &gt; MA25 &gt; MA60</code>，<code>MA7</code> 与 <code>MA25</code> 较 2 根前向上，乖离 <code>|Close - MA25| ≤ 2.5×LTF_ATR14</code>，连续满足 <code>N</code> 根确认 K 线且当根无长反向影线（<code>≤ 1.5×实体</code>）。'
           ]
         },

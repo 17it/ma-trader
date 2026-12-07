@@ -1101,10 +1101,13 @@ class TradingBot:
                 self.broadcast({"type": "trade_opened", "trade": trade_dict})
 
                 mode_tag_str = f"PAPER·{STRATEGY_SHORT_NAMES.get(cur_mode, cur_mode)}" if is_paper else "LIVE"
+                regime_map = {"surge_continuation": "单边中继", "v_reversal": "V反切换"}
+                regime_cn = regime_map.get(signal.get("htf_regime") or "", "")
+                regime_tag = f" [{regime_cn}]" if regime_cn else ""
                 msg = (
                     f"🟢 {symbol} {'LONG' if direction == 'long' else 'SHORT'} opened\n"
                     f"Entry: {entry_price}  SL: {stop_loss:.4f}  TP: {take_profit:.4f}\n"
-                    f"Qty: {quantity}  [{mode_tag_str}]"
+                    f"Qty: {quantity}  [{mode_tag_str}]{regime_tag}"
                 )
                 try:
                     try:
@@ -1115,7 +1118,7 @@ class TradingBot:
                     strat_suffix = f" ({STRATEGY_SHORT_NAMES.get(cur_mode, cur_mode)})" if is_paper else ""
                     record_operation_log(
                         log_type="open",
-                        title=f"{symbol} {dir_label}开仓{strat_suffix}",
+                        title=f"{symbol} {dir_label}开仓{strat_suffix}{regime_tag}",
                         message=f"入场价: {entry_price} | 止损: {stop_loss:.4f} | 止盈: {take_profit:.4f} | 数量: {quantity}",
                         level="info",
                         symbol=symbol,
