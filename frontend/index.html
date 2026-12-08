@@ -24,7 +24,7 @@
   <!-- FontAwesome 6 -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha384-PPIZEGYM1v8zp5Py7UjFb79S58UeqCL9pYVnVPURKEqvioPROaVAJKKLzvH2rDnI" crossorigin="anonymous" />
   <!-- Custom Element-UI themed styles -->
-  <link rel="stylesheet" href="css/style.css?v=20261204_1" />
+  <link rel="stylesheet" href="css/style.css?v=20261208_1" />
 </head>
 <body>
 
@@ -287,72 +287,101 @@
               </div>
               <div class="card-body">
                 <form id="globalSettingsForm">
-                  <div class="mb-3" id="binanceKeyGroup">
-                    <label class="form-label small">Binance API Key</label>
-                    <input type="password" class="form-control form-control-sm" id="binanceKey" placeholder="••••••••" autocomplete="new-password" />
-                  </div>
-                  <div class="mb-3" id="binanceSecretGroup">
-                    <label class="form-label small">Binance Secret</label>
-                    <input type="password" class="form-control form-control-sm" id="binanceSecret" placeholder="••••••••" autocomplete="new-password" />
-                  </div>
-                  <div class="mb-3">
-                    <label class="form-label small">HTTP 代理 (全局共享)</label>
-                    <input type="text" class="form-control form-control-sm" id="httpProxy" placeholder="http://127.0.0.1:7890" />
-                    <div class="form-text text-secondary" style="font-size:11px">国内直连 Binance 超时时填入梯子端口（实盘与模拟盘共享）</div>
-                  </div>
-                  <div class="mb-3">
-                    <label class="form-label small">Telegram Token</label>
-                    <div class="input-group input-group-sm">
-                      <input type="password" class="form-control" id="telegramToken" placeholder="bot token（留空或保持脱敏值不变）" autocomplete="new-password" />
-                      <button class="btn btn-outline-info" type="button" id="btnTestTg" title="测试发送消息到 Telegram">
-                        <i class="fa-solid fa-paper-plane me-1"></i>测试
-                      </button>
+                  <!-- 1. Binance Exchange API -->
+                  <div class="settings-section-box" id="binanceSettingsBlock">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-coins me-1 text-warning"></i>Binance 交易所 API</span>
+                      <span class="badge bg-warning-subtle text-warning border border-warning-subtle" style="font-size:10px">实盘专用</span>
+                    </div>
+                    <div class="mb-2" id="binanceKeyGroup">
+                      <label class="form-label small">Binance API Key</label>
+                      <input type="password" class="form-control form-control-sm" id="binanceKey" placeholder="••••••••" autocomplete="new-password" />
+                    </div>
+                    <div class="mb-0" id="binanceSecretGroup">
+                      <label class="form-label small">Binance Secret</label>
+                      <input type="password" class="form-control form-control-sm" id="binanceSecret" placeholder="••••••••" autocomplete="new-password" />
                     </div>
                   </div>
-                  <div class="mb-3">
-                    <label class="form-label small">Telegram Chat ID</label>
-                    <input type="text" class="form-control form-control-sm" id="telegramChatId" placeholder="纯数字 Chat ID (如留空或填写 Bot 名字，点击上方测试可自动识别)" />
-                    <div class="form-text text-secondary" style="font-size:11px">在 Telegram 给机器人发消息后点击上方“测试”可自动获取并绑定数字 ID</div>
-                  </div>
-                  <div class="mb-3" id="pushplusSettingsGroup">
-                    <label class="form-label small">微信 PushPlus Token <span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size:10px">实盘+异动直连</span><span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle ms-1" id="wechatQuotaBadge" style="font-size:10px" title="微信每日发送上限 200 条，北京时间 00:00 自动重置">今日 0/200</span></label>
-                    <div class="input-group input-group-sm">
-                      <input type="password" class="form-control" id="pushplusToken" placeholder="PushPlus Token（留空不启用，保持脱敏值不变）" autocomplete="new-password" />
-                      <button class="btn btn-outline-success" type="button" id="btnTestWechat" title="测试发送微信 PushPlus 通知">
-                        <i class="fa-solid fa-comment-dots me-1"></i>测试
-                      </button>
+
+                  <!-- 2. Network Proxy -->
+                  <div class="settings-section-box" id="proxySettingsBlock">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-globe me-1 text-info"></i>网络代理</span>
+                      <span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle" style="font-size:10px">全局共享</span>
                     </div>
-                    <div class="form-text text-secondary" style="font-size:11px">微信扫码登录 pushplus.plus 获取 Token；仅推送实盘开平仓与全市场异动（每日最多 200 条，自动脱敏文案，国内直连无延迟）</div>
-                  </div>
-                  <div class="mb-3 p-2 rounded border border-primary-subtle bg-body-tertiary" id="strategyModeGroup">
-                    <label class="form-label small fw-semibold mb-1"><i class="fa-solid fa-wand-magic-sparkles me-1 text-primary"></i>交易策略方案</label>
-                    <select class="form-select form-select-sm" id="strategyMode">
-                      <option value="balanced">方案 A：高胜率均衡版（1m/15m 推荐）</option>
-                      <option value="breakout">方案 B：单边爆发版（强单边行情）</option>
-                      <option value="ribbon">方案 C：双均线贴线版（1m 单边贴线波段）</option>
-                      <option value="classic">经典多均线版（适合 1h/4h 大周期）</option>
-                    </select>
-                    <div class="form-text text-secondary mt-1" id="strategyModeDesc" style="font-size:11px;line-height:1.45">
-                      严格大周期三线+斜率+MA200顺势 · 2.0×HTF_ATR波段止损 · 1.0R锁+0.35R后沿大周期均线追踪（建议确认K线=2）
+                    <div class="mb-0">
+                      <label class="form-label small">HTTP / SOCKS5 代理地址</label>
+                      <input type="text" class="form-control form-control-sm" id="httpProxy" placeholder="http://127.0.0.1:7890" />
+                      <div class="form-text text-secondary mt-1" style="font-size:11px">国内直连 Binance 超时时填入梯子端口（海外服务器留空即可）</div>
                     </div>
                   </div>
-                  <div class="row g-2 mb-3">
-                    <div class="col-6">
-                      <label class="form-label small">平仓冷却 (K线数)</label>
-                      <input type="number" class="form-control form-control-sm" id="cooldownBars" min="0" max="500" step="1" value="30" />
-                      <div class="form-text text-secondary" style="font-size:11px">1m下30=30分钟，0关闭</div>
+
+                  <!-- 3. Notifications (Telegram + PushPlus WeChat) -->
+                  <div class="settings-section-box" id="notifySettingsBlock">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-bell me-1 text-primary"></i>消息通知（TG &amp; 微信）</span>
                     </div>
-                    <div class="col-6">
-                      <label class="form-label small">每日最大亏损 (%)</label>
-                      <input type="number" class="form-control form-control-sm" id="maxDailyLoss" min="0.1" max="100" step="0.1" value="5" />
-                      <div class="form-text text-secondary" style="font-size:11px">当日超限暂停开新单</div>
+                    <div class="mb-2">
+                      <label class="form-label small">Telegram Token</label>
+                      <div class="input-group input-group-sm">
+                        <input type="password" class="form-control" id="telegramToken" placeholder="bot token（留空或保持脱敏值不变）" autocomplete="new-password" />
+                        <button class="btn btn-outline-info" type="button" id="btnTestTg" title="测试发送消息到 Telegram">
+                          <i class="fa-solid fa-paper-plane me-1"></i>测试
+                        </button>
+                      </div>
+                    </div>
+                    <div class="mb-2">
+                      <label class="form-label small">Telegram Chat ID</label>
+                      <input type="text" class="form-control form-control-sm" id="telegramChatId" placeholder="纯数字 Chat ID (留空时点击上方测试可自动识别)" />
+                      <div class="form-text text-secondary mt-1" style="font-size:11px">先给机器人发条消息再点“测试”即可自动绑定数字 ID</div>
+                    </div>
+                    <div class="pt-2 mt-2 border-top border-secondary-subtle mb-0" id="pushplusSettingsGroup">
+                      <label class="form-label small">微信 PushPlus Token <span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size:10px">实盘+异动直连</span><span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle ms-1" id="wechatQuotaBadge" style="font-size:10px" title="微信每日发送上限 200 条，北京时间 00:00 自动重置">今日 0/200</span></label>
+                      <div class="input-group input-group-sm">
+                        <input type="password" class="form-control" id="pushplusToken" placeholder="PushPlus Token（留空不启用，保持脱敏值不变）" autocomplete="new-password" />
+                        <button class="btn btn-outline-success" type="button" id="btnTestWechat" title="测试发送微信 PushPlus 通知">
+                          <i class="fa-solid fa-comment-dots me-1"></i>测试
+                        </button>
+                      </div>
+                      <div class="form-text text-secondary mt-1" style="font-size:11px">仅推送实盘开平仓与全市场异动（每日上限 200 条，自动脱敏）</div>
                     </div>
                   </div>
-                  <div class="mb-3 p-2 rounded border border-secondary-subtle bg-body-tertiary" id="anomalySettingsGroup">
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                      <label class="form-label small fw-semibold mb-0" for="anomalyAlertEnabled">
-                        <i class="fa-solid fa-bolt text-warning me-1"></i>全市场振幅异动推送 (TG)
-                      </label>
+
+                  <!-- 4. Trading Strategy & Risk Control -->
+                  <div class="settings-section-box" id="strategyRiskBlock">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-wand-magic-sparkles me-1 text-primary"></i>交易策略与风控</span>
+                    </div>
+                    <div class="mb-2" id="strategyModeGroup">
+                      <label class="form-label small">交易策略方案</label>
+                      <select class="form-select form-select-sm" id="strategyMode">
+                        <option value="balanced">方案 A：高胜率均衡版（1m/15m 推荐）</option>
+                        <option value="breakout">方案 B：单边爆发版（强单边行情）</option>
+                        <option value="ribbon">方案 C：双均线贴线版（1m 单边贴线波段）</option>
+                        <option value="classic">经典多均线版（适合 1h/4h 大周期）</option>
+                      </select>
+                      <div class="form-text text-secondary mt-1" id="strategyModeDesc" style="font-size:11px;line-height:1.45">
+                        严格大周期三线+斜率+MA200顺势 · 2.0×HTF_ATR波段止损 · 1.0R锁+0.35R后沿大周期均线追踪（建议确认K线=2）
+                      </div>
+                    </div>
+                    <div class="row g-2 mb-0">
+                      <div class="col-6">
+                        <label class="form-label small">平仓冷却 (K线数)</label>
+                        <input type="number" class="form-control form-control-sm" id="cooldownBars" min="0" max="500" step="1" value="30" />
+                        <div class="form-text text-secondary" style="font-size:11px">1m下30=30分钟，0关闭</div>
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label small">每日最大亏损 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="maxDailyLoss" min="0.1" max="100" step="0.1" value="5" />
+                        <div class="form-text text-secondary" style="font-size:11px">当日超限暂停开新单</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 5. All-Market Anomaly Scanner -->
+                  <div class="settings-section-box" id="anomalySettingsGroup">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-bolt me-1 text-warning"></i>全市场振幅异动监控</span>
                       <div class="form-check form-switch mb-0">
                         <input class="form-check-input" type="checkbox" id="anomalyAlertEnabled" checked />
                       </div>
@@ -376,15 +405,14 @@
                       </div>
                     </div>
                     <div class="form-text text-secondary mt-1" style="font-size:11px">
-                      通过币安 `!miniTicker@arr` 实时扫描全市场合约，命中后推送到全局设置的 TG 频道（共享配置）
+                      实时扫描全市场合约，命中后同步推送 TG 与微信
                     </div>
                   </div>
-                  <!-- AI Decision Advisor (SenseNova / OpenAI-compatible) -->
-                  <div class="mb-3 pt-2 border-top border-secondary-subtle" id="aiSettingsGroup">
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                      <label class="form-label mb-0 fw-semibold small" for="aiEnabled">
-                        <i class="fa-solid fa-robot me-1 text-info"></i>AI 开平仓决策辅助（日日新）
-                      </label>
+
+                  <!-- 6. AI Decision Advisor (SenseNova / OpenAI-compatible) -->
+                  <div class="settings-section-box" id="aiSettingsGroup">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-robot me-1 text-info"></i>AI 开平仓决策辅助（日日新）</span>
                       <div class="form-check form-switch mb-0">
                         <input class="form-check-input" type="checkbox" role="switch" id="aiEnabled" />
                       </div>
@@ -410,7 +438,7 @@
                       </div>
                       <div class="col-12">
                         <label class="form-label" style="font-size:11px">API Base URL</label>
-                        <input type="text" class="form-control form-control-sm" id="aiApiBase" placeholder="https://api.sensenova.cn/compatible-mode/v1" />
+                        <input type="text" class="form-control form-control-sm" id="aiApiBase" placeholder="https://token.sensenova.cn/v1" />
                       </div>
                       <div class="col-12">
                         <label class="form-label" style="font-size:11px">AI API Key</label>
@@ -418,7 +446,7 @@
                       </div>
                       <div class="col-6">
                         <label class="form-label" style="font-size:11px">模型名称</label>
-                        <input type="text" class="form-control form-control-sm" id="aiModel" placeholder="SenseNova-V6-Pro" />
+                        <input type="text" class="form-control form-control-sm" id="aiModel" placeholder="sensenova-6.8-flash-lite" />
                       </div>
                       <div class="col-3">
                         <label class="form-label" style="font-size:11px" title="置信度达到该阈值才执行拦截或平仓">置信度</label>
@@ -436,13 +464,16 @@
                       <span class="small text-secondary" id="aiTestResult" style="font-size:11px"></span>
                     </div>
                     <div class="form-text text-secondary mt-1" style="font-size:11px">
-                      结合 1m/15m K线、均线、ATR、资金费率、期现基差与全市场异动综合复核；拦截仅推 TG 不占微信额度；超时自动放行、不影响硬止损。
+                      结合 K线/均线/ATR、资金费率、期现基差与全市场异动综合复核；拦截仅推 TG 不占微信额度；超时自动放行。
                     </div>
                   </div>
-                  <button type="submit" class="btn btn-primary btn-sm w-100">
-                    <i class="fa-solid fa-floppy-disk me-1"></i>保存设置
-                  </button>
-                  <div id="settingsSaveMsg" class="mt-2 text-success small" style="display:none">✓ 已保存</div>
+
+                  <div class="settings-save-sticky">
+                    <button type="submit" class="btn btn-primary btn-sm w-100">
+                      <i class="fa-solid fa-floppy-disk me-1"></i>保存全局设置
+                    </button>
+                    <div id="settingsSaveMsg" class="mt-2 text-success small" style="display:none">✓ 已保存</div>
+                  </div>
                 </form>
               </div>
             </div>
@@ -1703,7 +1734,7 @@
 <script src="js/chart.js?v=20261201_1"></script>
 <script src="js/settings.js?v=20261207_1"></script>
 <script src="js/backtest.js?v=20261207_1"></script>
-<script src="js/app.js?v=20261207_1"></script>
+<script src="js/app.js?v=20261208_1"></script>
 <script src="js/strategy-guide.js?v=20261207_1"></script>
 </body>
 </html>

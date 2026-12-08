@@ -1220,3 +1220,40 @@ hr {
   font-size: 12px;
   line-height: 1.55;
 }
+
+/* ─── Global Settings Grouped Section Cards ─── */
+.settings-section-box {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 11px 12px;
+  margin-bottom: 12px;
+}
+.settings-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  padding-bottom: 7px;
+  margin-bottom: 9px;
+  border-bottom: 1px dashed var(--border-light);
+}
+.settings-section-header i {
+  width: 16px;
+  text-align: center;
+}
+.settings-section-box .form-label {
+  margin-bottom: 3px;
+  color: var(--text-regular);
+}
+.settings-save-sticky {
+  position: sticky;
+  bottom: 0;
+  padding-top: 8px;
+  background: var(--bg-card);
+  border-top: 1px solid var(--border-light);
+  margin-top: 4px;
+}

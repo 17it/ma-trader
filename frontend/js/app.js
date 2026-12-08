@@ -427,12 +427,14 @@ const AppController = (() => {
     }
 
     // Settings visibility: hide Binance API keys, live strategy selector & global anomaly settings on /demo
+    const binanceBlk = document.getElementById('binanceSettingsBlock');
     const bkGrp = document.getElementById('binanceKeyGroup');
     const bsGrp = document.getElementById('binanceSecretGroup');
     const smGrp = document.getElementById('strategyModeGroup');
     const anomGrp = document.getElementById('anomalySettingsGroup');
     const ppGrp = document.getElementById('pushplusSettingsGroup');
     const aiGrp = document.getElementById('aiSettingsGroup');
+    if (binanceBlk) binanceBlk.style.display = IS_DEMO ? 'none' : '';
     if (bkGrp) bkGrp.style.display = IS_DEMO ? 'none' : '';
     if (bsGrp) bsGrp.style.display = IS_DEMO ? 'none' : '';
     if (smGrp) smGrp.style.display = IS_DEMO ? 'none' : '';
