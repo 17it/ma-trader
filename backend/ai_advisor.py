@@ -236,6 +236,11 @@ class AIAdvisor:
         msg = choices[0].get("message") or {}
         return str(msg.get("content") or "")
 
+    def _format_exc_error(self, exc: Exception) -> str:
+        msg = str(exc).strip()
+        raw = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+        return raw.replace(self.api_key, "***") if self.api_key else raw
+
     async def _call_llm_async(self, messages: list[dict], max_tokens: int = 320) -> tuple[Optional[str], int, Optional[str]]:
         t0 = time.monotonic()
         url = self._endpoint_url()
@@ -262,7 +267,7 @@ class AIAdvisor:
             return self._extract_content(body), ms, None
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            err_s = str(exc).replace(self.api_key, "***") if self.api_key else str(exc)
+            err_s = self._format_exc_error(exc)
             self._note_failure(err_s)
             return None, ms, err_s
 
@@ -291,7 +296,7 @@ class AIAdvisor:
             return self._extract_content(body), ms, None
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            err_s = str(exc).replace(self.api_key, "***") if self.api_key else str(exc)
+            err_s = self._format_exc_error(exc)
             self._note_failure(err_s)
             return None, ms, err_s
 

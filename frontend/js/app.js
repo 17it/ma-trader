@@ -45,6 +45,9 @@ const AppController = (() => {
     archiveDetailStrategies: ['balanced', 'breakout', 'ribbon', 'classic'],
     tradesPage: 1,
     tradesPageSize: 20,
+    tradesTimeRange: 'ALL',
+    tradesTimeStart: '',
+    tradesTimeEnd: '',
     logs: [],
     logsTypeFilter: '',
     logsPage: 1,
@@ -190,6 +193,53 @@ const AppController = (() => {
     const tradesEqSym = document.getElementById('tradesEquitySymbol');
     if (tradesEqSym) {
       tradesEqSym.addEventListener('change', () => {
+        state.tradesPage = 1;
+        renderTradesView();
+      });
+    }
+    const tradesTimeRange = document.getElementById('tradesTimeRange');
+    const tradesCustomTimeWrap = document.getElementById('tradesCustomTimeWrap');
+    const tradesTimeStart = document.getElementById('tradesTimeStart');
+    const tradesTimeEnd = document.getElementById('tradesTimeEnd');
+    const btnTradesTimeReset = document.getElementById('btnTradesTimeReset');
+    if (tradesTimeRange) {
+      tradesTimeRange.addEventListener('change', () => {
+        state.tradesTimeRange = tradesTimeRange.value || 'ALL';
+        if (tradesCustomTimeWrap) {
+          const isCustom = state.tradesTimeRange === 'custom';
+          tradesCustomTimeWrap.classList.toggle('d-none', !isCustom);
+          tradesCustomTimeWrap.classList.toggle('d-flex', isCustom);
+        }
+        state.tradesPage = 1;
+        renderTradesView();
+      });
+    }
+    if (tradesTimeStart) {
+      tradesTimeStart.addEventListener('change', () => {
+        state.tradesTimeStart = tradesTimeStart.value || '';
+        state.tradesPage = 1;
+        renderTradesView();
+      });
+    }
+    if (tradesTimeEnd) {
+      tradesTimeEnd.addEventListener('change', () => {
+        state.tradesTimeEnd = tradesTimeEnd.value || '';
+        state.tradesPage = 1;
+        renderTradesView();
+      });
+    }
+    if (btnTradesTimeReset) {
+      btnTradesTimeReset.addEventListener('click', () => {
+        state.tradesTimeRange = 'ALL';
+        state.tradesTimeStart = '';
+        state.tradesTimeEnd = '';
+        if (tradesTimeRange) tradesTimeRange.value = 'ALL';
+        if (tradesTimeStart) tradesTimeStart.value = '';
+        if (tradesTimeEnd) tradesTimeEnd.value = '';
+        if (tradesCustomTimeWrap) {
+          tradesCustomTimeWrap.classList.add('d-none');
+          tradesCustomTimeWrap.classList.remove('d-flex');
+        }
         state.tradesPage = 1;
         renderTradesView();
       });
@@ -1434,9 +1484,10 @@ const AppController = (() => {
     if (typeof TradeKlineModal === 'undefined') return;
     const allTrades = state.trades || [];
     const selectedStrats = state.tradesStrategies || [];
-    const filtered = allTrades.filter(t =>
+    const modeTrades = allTrades.filter(t =>
       (state.tradesMode === 'live' ? !t.is_paper : Boolean(t.is_paper)) && _matchTradeStrategy(t, selectedStrats)
     );
+    const filtered = _filterTradesByOpenTime(modeTrades);
     const eqSym = document.getElementById('tradesEquitySymbol')?.value;
     const prefSym = (eqSym && eqSym !== 'ALL')
       ? eqSym
@@ -1648,6 +1699,53 @@ const AppController = (() => {
     }
   }
 
+  function _parseTradeTimestamp(isoStr) {
+    if (!isoStr) return NaN;
+    const s = String(isoStr).trim();
+    const normalized = (s.includes('Z') || s.includes('+')) ? s : (s.replace(' ', 'T') + 'Z');
+    return new Date(normalized).getTime();
+  }
+
+  function _getTradesOpenTimeBounds() {
+    const preset = state.tradesTimeRange || 'ALL';
+    if (preset === 'ALL') return { startMs: null, endMs: null };
+    const now = new Date();
+    if (preset === 'today') {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      return { startMs: start.getTime(), endMs: null };
+    }
+    const dayMap = { '3d': 3, '7d': 7, '30d': 30 };
+    if (dayMap[preset]) {
+      return { startMs: now.getTime() - dayMap[preset] * 86400000, endMs: null };
+    }
+    if (preset === 'custom') {
+      let startMs = null;
+      let endMs = null;
+      if (state.tradesTimeStart) {
+        const ts = new Date(state.tradesTimeStart).getTime();
+        if (!isNaN(ts)) startMs = ts;
+      }
+      if (state.tradesTimeEnd) {
+        const te = new Date(state.tradesTimeEnd).getTime();
+        if (!isNaN(te)) endMs = te + 59999; // include the selected minute
+      }
+      return { startMs, endMs };
+    }
+    return { startMs: null, endMs: null };
+  }
+
+  function _filterTradesByOpenTime(trades) {
+    const { startMs, endMs } = _getTradesOpenTimeBounds();
+    if (startMs === null && endMs === null) return trades || [];
+    return (trades || []).filter(t => {
+      const ms = _parseTradeTimestamp(t.open_time);
+      if (isNaN(ms)) return false;
+      if (startMs !== null && ms < startMs) return false;
+      if (endMs !== null && ms > endMs) return false;
+      return true;
+    });
+  }
+
   function _matchTradeStrategy(trade, selectedList) {
     if (!Array.isArray(selectedList) || selectedList.length === 0) return false;
     const tm = String(trade.strategy_mode || 'balanced').toLowerCase();
@@ -1665,7 +1763,8 @@ const AppController = (() => {
     if (pBadge) pBadge.textContent = paperTrades.length;
     if (lBadge) lBadge.textContent = liveTrades.length;
 
-    const filtered = state.tradesMode === 'live' ? liveTrades : paperTrades;
+    const modeTrades = state.tradesMode === 'live' ? liveTrades : paperTrades;
+    const filtered = _filterTradesByOpenTime(modeTrades);
     const countEl = document.getElementById('tradeCount');
     if (countEl) countEl.textContent = filtered.length;
 
@@ -1689,7 +1788,7 @@ const AppController = (() => {
         }
       });
     }
-    updateTradesEquitySymbols(filtered);
+    updateTradesEquitySymbols(modeTrades);
     renderTradesEquityCurve(filtered);
   }
 

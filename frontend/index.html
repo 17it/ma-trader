@@ -886,9 +886,25 @@
           <div class="card card-dark mb-3">
             <div class="card-header d-flex flex-wrap gap-2 align-items-center">
               <span><i class="fa-solid fa-chart-line me-2"></i>权益曲线</span>
-              <select class="form-select form-select-sm w-auto ms-2" id="tradesEquitySymbol">
+              <select class="form-select form-select-sm w-auto ms-2" id="tradesEquitySymbol" title="按币种筛选权益曲线">
                 <option value="ALL">全部币种</option>
               </select>
+              <select class="form-select form-select-sm w-auto" id="tradesTimeRange" title="按开仓时间筛选权益曲线与交易记录">
+                <option value="ALL">全部时间</option>
+                <option value="today">今天</option>
+                <option value="3d">近 3 天</option>
+                <option value="7d">近 7 天</option>
+                <option value="30d">近 30 天</option>
+                <option value="custom">自定义时间</option>
+              </select>
+              <div class="d-none align-items-center gap-1" id="tradesCustomTimeWrap">
+                <input type="datetime-local" class="form-control form-control-sm w-auto" id="tradesTimeStart" title="开仓开始时间">
+                <span class="text-secondary small">~</span>
+                <input type="datetime-local" class="form-control form-control-sm w-auto" id="tradesTimeEnd" title="开仓结束时间">
+                <button type="button" class="btn btn-xs btn-outline-secondary" id="btnTradesTimeReset" title="重置时间筛选">
+                  <i class="fa-solid fa-xmark"></i>
+                </button>
+              </div>
               <span class="small text-secondary fw-normal ms-2" id="tradesEquitySummary"></span>
             </div>
             <div class="card-body p-2">

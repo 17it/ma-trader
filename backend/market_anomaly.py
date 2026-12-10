@@ -32,6 +32,7 @@ SPOT_TICKER_URL = "https://api.binance.com/api/v3/ticker/price"
 _SCAN_INTERVAL_SEC = 5.0
 _WS_FRAME_TIMEOUT_SEC = 15.0
 _REST_FALLBACK_DURATION_SEC = 180.0
+_REST_FALLBACK_SCHEDULE_SEC = (180.0, 600.0, 1800.0, 3600.0)
 # REST /ticker/24hr (all symbols) costs weight 40; poll sparingly to protect the shared IP quota used by live trading.
 _REST_POLL_INTERVAL_SEC = 20.0
 _REST_RATE_LIMIT_BACKOFF_SEC = 120.0
@@ -170,6 +171,7 @@ class MarketAnomalyMonitor:
         self.data_source: str = "disconnected"
         self._last_frame_ts: float = 0.0
         self._rest_fallback_until: float = 0.0
+        self._ws_zero_frame_streak: int = 0
         self._rest_backoff_until: float = 0.0
         self._direct_fallback_warned: bool = False
 
@@ -209,6 +211,7 @@ class MarketAnomalyMonitor:
         if new_proxy != self._proxy:
             self._proxy = new_proxy
             self._rest_fallback_until = 0.0
+            self._ws_zero_frame_streak = 0
             if self._running and self._ws_task and not self._ws_task.done():
                 self._ws_task.cancel()
                 self._ws_task = asyncio.create_task(self._ws_loop(), name="market-anomaly-ws")
@@ -365,6 +368,7 @@ class MarketAnomalyMonitor:
                             data = data["data"]
                         if self._ingest_mini_tickers(data) > 0:
                             self._last_frame_ts = time.time()
+                            self._ws_zero_frame_streak = 0
                             self.ws_connected = True
                             self.data_source = "ws_futures"
             except asyncio.CancelledError:
@@ -375,12 +379,17 @@ class MarketAnomalyMonitor:
                 self.ws_connected = False
                 if not self._running:
                     break
+                fallback_sec = _REST_FALLBACK_SCHEDULE_SEC[
+                    min(self._ws_zero_frame_streak, len(_REST_FALLBACK_SCHEDULE_SEC) - 1)
+                ]
+                self._ws_zero_frame_streak += 1
                 logger.warning(
-                    "MarketAnomalyMonitor WS received 0 frames for %.0fs; switching to Futures REST /fapi/v1/ticker/24hr fallback for %.0fs",
+                    "MarketAnomalyMonitor WS received 0 frames for %.0fs (streak=%d); switching to Futures REST /fapi/v1/ticker/24hr fallback for %.0fs",
                     _WS_FRAME_TIMEOUT_SEC,
-                    _REST_FALLBACK_DURATION_SEC,
+                    self._ws_zero_frame_streak,
+                    fallback_sec,
                 )
-                self._rest_fallback_until = time.time() + _REST_FALLBACK_DURATION_SEC
+                self._rest_fallback_until = time.time() + fallback_sec
                 await self._poll_futures_rest_once(proxy=cfg.get("proxy"))
             except Exception as exc:
                 self.ws_connected = False
