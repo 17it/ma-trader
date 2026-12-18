@@ -1307,10 +1307,11 @@ class TradingBot:
                     )
             return False
 
-        # Exchange reports 0 position — check if our Algo SL order was filled to get exact fill price & fee
+        # Exchange reports 0 position — check if our Algo SL order was filled & reconcile exact Binance userTrades
         fill_price = fallback_price or pos["stop_loss"]
         close_reason = "exchange_closed"
         exit_fee = 0.0
+        exact_realized_pnl = None
         sl_order_id = pos.get("sl_order_id")
         if sl_order_id and hasattr(self.executor, "fetch_order_fill"):
             try:
@@ -1334,6 +1335,27 @@ class TradingBot:
                     else:
                         close_reason = "stop_loss"
 
+        # Authoritative Binance userTrades lookup (recovers exact market fill price, exit commission & missing entry fee)
+        if hasattr(self.executor, "fetch_position_close_fills"):
+            open_ts_ms = int(_to_utc_ts(pos.get("open_time")) * 1000)
+            if open_ts_ms > 0:
+                fill_info = await asyncio.to_thread(
+                    self.executor.fetch_position_close_fills,
+                    symbol,
+                    pos.get("direction", "long"),
+                    open_ts_ms,
+                    float(pos.get("quantity") or 0.0),
+                )
+                if isinstance(fill_info, dict):
+                    if fill_info.get("exit_price", 0) > 0:
+                        fill_price = float(fill_info["exit_price"])
+                    if fill_info.get("exit_fee", 0) > 0:
+                        exit_fee = float(fill_info["exit_fee"])
+                    if fill_info.get("realized_pnl") is not None:
+                        exact_realized_pnl = float(fill_info["realized_pnl"])
+                    if float(pos.get("entry_fee") or 0.0) <= 0 and fill_info.get("entry_fee", 0) > 0:
+                        pos["entry_fee"] = float(fill_info["entry_fee"])
+
         # A3-P2: Clean up any residual resting reduceOnly SL orders even on the skip_exchange_order reconciliation path
         if sl_order_id and hasattr(self.executor, "_cancel_sl_order"):
             await asyncio.to_thread(self.executor._cancel_sl_order, symbol, sl_order_id)
@@ -1344,11 +1366,17 @@ class TradingBot:
                 await asyncio.to_thread(self.executor._cancel_all_open_sl_orders, symbol)
 
         logger.info(
-            "[LIVE] Reconciled %s: exchange position is 0; marking trade #%s closed (%s @ %s)",
-            symbol, pos.get("id"), close_reason, fill_price,
+            "[LIVE] Reconciled %s: exchange position is 0; marking trade #%s closed (%s @ %s, exit_fee=%.4f)",
+            symbol, pos.get("id"), close_reason, fill_price, exit_fee,
         )
         await self._close_trade(
-            symbol, pos, close_reason, float(fill_price), skip_exchange_order=True, extra_exit_fee=exit_fee
+            symbol,
+            pos,
+            close_reason,
+            float(fill_price),
+            skip_exchange_order=True,
+            extra_exit_fee=exit_fee,
+            exact_realized_pnl=exact_realized_pnl,
         )
         return True
 
@@ -1797,6 +1825,7 @@ class TradingBot:
         exit_price: float,
         skip_exchange_order: bool = False,
         extra_exit_fee: float = 0.0,
+        exact_realized_pnl: Optional[float] = None,
     ):
         """Execute live close if needed, atomically persist closure under per-trade lock, and broadcast."""
         trade_id = pos["id"] if isinstance(pos, dict) else getattr(pos, "id", None)
@@ -1841,6 +1870,8 @@ class TradingBot:
                             reason = str(close_res["close_reason"])
                         if close_res.get("fee") is not None:
                             total_fee = float(close_res["fee"])
+                        if close_res.get("realized_pnl") is not None:
+                            exact_realized_pnl = float(close_res["realized_pnl"])
 
                 trade_dict = None
                 pnl = 0.0
@@ -1865,7 +1896,9 @@ class TradingBot:
                     db_trade.close_time = datetime.now(timezone.utc)
                     db_trade.status = "closed"
 
-                    if db_trade.direction == "long":
+                    if exact_realized_pnl is not None:
+                        gross_pnl = float(exact_realized_pnl)
+                    elif db_trade.direction == "long":
                         gross_pnl = (exit_price - db_trade.entry_price) * db_trade.quantity
                     else:
                         gross_pnl = (db_trade.entry_price - exit_price) * db_trade.quantity

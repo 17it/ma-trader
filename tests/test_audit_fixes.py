@@ -3112,6 +3112,155 @@ class TestFifthAuditFixes(unittest.TestCase):
         self.assertNotIn("wechat_title", kw)
         self.assertNotIn("wechat_content", kw)
 
+    def test_live_close_fills_exact_price_and_roundtrip_fee(self):
+        """Live Algo SL / close reconciliation must pull actual fill price, realizedPnl & round-trip fees."""
+        from datetime import datetime, timezone
+        from executor import Executor
+        from trader import TradingBot
+
+        open_dt = datetime(2026, 12, 17, 22, 0, 0, tzinfo=timezone.utc)
+        open_ms = int(open_dt.timestamp() * 1000)
+
+        ex = MagicMock()
+        ex.markets = {"BTCUSDT": {}}
+        # 1. _resolve_order_fee prefers info.actualOrderId over algoId
+        ex.fetch_my_trades.side_effect = lambda sym, since=None, limit=20, params=None: (
+            [{"order": "999001", "fee": {"cost": 0.0812, "currency": "USDT"}}]
+            if (params or {}).get("orderId") == "999001"
+            else [
+                # Opening fill (entry fee = 0.0810)
+                {
+                    "timestamp": open_ms + 500,
+                    "side": "sell",
+                    "price": 47600.0,
+                    "amount": 0.004,
+                    "fee": {"cost": 0.0810, "currency": "USDT"},
+                    "info": {"realizedPnl": "0"},
+                },
+                # Partial close fill 1
+                {
+                    "timestamp": open_ms + 60_000,
+                    "side": "buy",
+                    "price": 47820.0,
+                    "amount": 0.001,
+                    "fee": {"cost": 0.0205, "currency": "USDT"},
+                    "info": {"realizedPnl": "-0.2200"},
+                },
+                # Partial close fill 2
+                {
+                    "timestamp": open_ms + 60_010,
+                    "side": "buy",
+                    "price": 47860.0,
+                    "amount": 0.003,
+                    "fee": {"cost": 0.0615, "currency": "USDT"},
+                    "info": {"realizedPnl": "-0.7800"},
+                },
+            ]
+        )
+
+        executor = Executor(config=MagicMock(), is_paper=False, exchange=ex)
+        fee_from_actual = executor._resolve_order_fee(
+            "BTCUSDT", {"id": "algo_123", "info": {"actualOrderId": "999001"}}
+        )
+        self.assertAlmostEqual(fee_from_actual, 0.0812, places=6)
+
+        # 2. fetch_position_close_fills computes weighted exit_price, summed realized_pnl, exit_fee & entry_fee
+        summary = executor.fetch_position_close_fills("BTCUSDT", "short", open_ms, expected_qty=0.004)
+        self.assertIsNotNone(summary)
+        self.assertAlmostEqual(summary["exit_price"], 47850.0, places=4)
+        self.assertAlmostEqual(summary["realized_pnl"], -1.0, places=4)
+        self.assertAlmostEqual(summary["exit_fee"], 0.0820, places=6)
+        self.assertAlmostEqual(summary["entry_fee"], 0.0810, places=6)
+
+        # 3. close_position(already_closed_on_exchange) uses fill_summary for exact exit_price, fee & pnl
+        ex.fetch_positions.return_value = []
+        ex.fetch_order.return_value = {"id": "algo_123", "status": "triggered", "average": None, "price": 47822.0}
+        ex.cancel_order.return_value = {}
+        ex.fetch_open_orders.return_value = []
+        closed = executor.close_position(
+            {
+                "symbol": "BTCUSDT",
+                "direction": "short",
+                "entry_price": 47600.0,
+                "quantity": 0.004,
+                "is_paper": False,
+                "sl_order_id": "algo_123",
+                "entry_fee": 0.0,  # missed at entry, should be recovered
+                "open_time": open_dt,
+            },
+            exit_price=47822.0,
+            reason="stop_loss",
+        )
+        self.assertAlmostEqual(closed["exit_price"], 47850.0, places=4)
+        self.assertAlmostEqual(closed["fee"], 0.1630, places=6)
+        self.assertAlmostEqual(closed["pnl"], -1.1630, places=4)
+        self.assertAlmostEqual(closed["realized_pnl"], -1.0, places=4)
+
+        # 4. TradingBot._reconcile_live_position persists exact exit_price, round-trip fee, and pnl to DB
+        db = db_mod.SessionLocal()
+        try:
+            row = db_mod.Trade(
+                symbol="BTCUSDT",
+                direction="short",
+                entry_price=47600.0,
+                stop_loss=47822.0,
+                take_profit=47000.0,
+                quantity=0.004,
+                status="open",
+                is_paper=False,
+                timeframe="1m",
+                sl_order_id="algo_123",
+                fee=0.0,
+                open_time=open_dt,
+            )
+            db.add(row)
+            db.commit()
+            tid = row.id
+        finally:
+            db.close()
+
+        feed = MagicMock()
+        feed.get_ticker.return_value = 47830.0
+        bot = TradingBot(
+            db_session_factory=db_mod.SessionLocal,
+            data_feed=feed,
+            executor=executor,
+            notifier=None,
+            is_paper=False,
+        )
+        bot.positions["BTCUSDT"] = {
+            "id": tid,
+            "symbol": "BTCUSDT",
+            "direction": "short",
+            "entry_price": 47600.0,
+            "stop_loss": 47822.0,
+            "quantity": 0.004,
+            "is_paper": False,
+            "sl_order_id": "algo_123",
+            "entry_fee": 0.0,
+            "open_time": open_dt,
+            "trailing_active": False,
+        }
+        try:
+            asyncio.run(bot._reconcile_live_position("BTCUSDT", bot.positions["BTCUSDT"], 47830.0))
+
+            db = db_mod.SessionLocal()
+            try:
+                saved = db.query(db_mod.Trade).filter_by(id=tid).first()
+                self.assertEqual(saved.status, "closed")
+                self.assertAlmostEqual(saved.exit_price, 47850.0, places=4)
+                self.assertAlmostEqual(saved.fee, 0.1630, places=6)
+                self.assertAlmostEqual(saved.pnl, -1.1630, places=4)
+            finally:
+                db.close()
+        finally:
+            db = db_mod.SessionLocal()
+            try:
+                db.query(db_mod.Trade).filter_by(id=tid).delete()
+                db.commit()
+            finally:
+                db.close()
+
 
 def tearDownModule():
     db_mod.engine.dispose()

@@ -303,7 +303,8 @@ class Executor:
         direct_fee = _extract_usdt_fee(order)
         if direct_fee > 0 or self.exchange is None or not isinstance(order, dict):
             return direct_fee
-        order_id = order.get("id")
+        info = order.get("info") if isinstance(order.get("info"), dict) else {}
+        order_id = info.get("actualOrderId") or order.get("id")
         if not order_id or not hasattr(self.exchange, "fetch_my_trades"):
             return 0.0
         try:
@@ -321,6 +322,84 @@ class Executor:
         except Exception as exc:
             logger.debug("fetch_my_trades fee lookup failed for %s (%s): %s", symbol, order_id, exc)
             return 0.0
+
+    def fetch_position_close_fills(
+        self,
+        symbol: str,
+        direction: str,
+        open_time_ms: int,
+        expected_qty: float = 0.0,
+    ) -> Optional[dict]:
+        """
+        Query Binance userTrades since *open_time_ms* to obtain the exact closing fill(s):
+          - weighted average exit_price
+          - exact sum of realizedPnl (gross PnL reported by Binance)
+          - exact exit_fee (USDT commission on closing fills)
+          - recovered entry_fee (USDT commission on opening fills near open_time_ms, if missed at entry)
+        This is essential for Binance Futures Algo SL / trailing-stop orders where fetch_order(algoId)
+        often omits the child market order's average fill price and commission.
+        """
+        if self.exchange is None or self.is_paper or not hasattr(self.exchange, "fetch_my_trades"):
+            return None
+        close_side = "sell" if str(direction or "").lower() == "long" else "buy"
+        open_side = "buy" if close_side == "sell" else "sell"
+        since_ms = max(0, int(open_time_ms) - 10_000)
+        try:
+            fills = self.exchange.fetch_my_trades(symbol, since=since_ms, limit=100)
+        except Exception as exc:
+            logger.debug("fetch_position_close_fills(%s) failed: %s", symbol, exc)
+            return None
+        if not isinstance(fills, list) or not fills:
+            return None
+
+        close_qty_sum = 0.0
+        close_notional_sum = 0.0
+        close_realized_sum = 0.0
+        close_fee_sum = 0.0
+        entry_fee_sum = 0.0
+
+        # Collect matching fills from newest to oldest so we match the closing leg of THIS trade
+        close_fills = []
+        for t in fills:
+            if not isinstance(t, dict):
+                continue
+            ts = int(t.get("timestamp") or (t.get("info") or {}).get("time") or 0)
+            side = str(t.get("side") or (t.get("info") or {}).get("side") or "").lower()
+            info = t.get("info") if isinstance(t.get("info"), dict) else {}
+            rpnl = float(info.get("realizedPnl") or 0.0)
+            if side == open_side and abs(ts - int(open_time_ms)) <= 45_000 and rpnl == 0.0:
+                entry_fee_sum += _extract_usdt_fee(t)
+            elif side == close_side and ts >= int(open_time_ms) - 5_000 and (rpnl != 0.0 or ts > int(open_time_ms) + 1_000):
+                close_fills.append(t)
+
+        if not close_fills:
+            return None
+
+        # Walk from latest close fill backwards up to expected_qty (if provided) so earlier unrelated trades aren't mixed
+        close_fills.sort(key=lambda x: int(x.get("timestamp") or (x.get("info") or {}).get("time") or 0), reverse=True)
+        for t in close_fills:
+            qty = float(t.get("amount") or (t.get("info") or {}).get("qty") or 0.0)
+            px = float(t.get("price") or (t.get("info") or {}).get("price") or 0.0)
+            info = t.get("info") if isinstance(t.get("info"), dict) else {}
+            rpnl = float(info.get("realizedPnl") or 0.0)
+            if qty <= 0 or px <= 0:
+                continue
+            close_qty_sum += qty
+            close_notional_sum += qty * px
+            close_realized_sum += rpnl
+            close_fee_sum += _extract_usdt_fee(t)
+            if expected_qty > 0 and close_qty_sum >= expected_qty * 0.999:
+                break
+
+        if close_qty_sum <= 0:
+            return None
+        return {
+            "exit_price": round(close_notional_sum / close_qty_sum, 6),
+            "realized_pnl": round(close_realized_sum, 6),
+            "exit_fee": round(close_fee_sum, 6),
+            "entry_fee": round(entry_fee_sum, 6),
+            "filled_qty": round(close_qty_sum, 6),
+        }
 
     def _reconcile_order_by_client_id(self, symbol: str, client_order_id: str) -> Optional[dict]:
         """Check whether a timed-out entry order actually reached & filled on Binance."""
@@ -623,8 +702,18 @@ class Executor:
         symbol = trade["symbol"]
         actual_exit_price = float(exit_price)
         exit_fee = 0.0
+        entry_fee = float(trade.get("entry_fee") or 0.0)
+        exact_realized_pnl: Optional[float] = None
         already_closed_on_exchange = False
         sl_triggered = False
+
+        open_time_raw = trade.get("open_time")
+        open_time_ms = 0
+        if isinstance(open_time_raw, datetime):
+            ot = open_time_raw if open_time_raw.tzinfo is not None else open_time_raw.replace(tzinfo=timezone.utc)
+            open_time_ms = int(ot.timestamp() * 1000)
+        elif isinstance(open_time_raw, (int, float)) and open_time_raw > 0:
+            open_time_ms = int(open_time_raw if open_time_raw > 1e12 else open_time_raw * 1000)
 
         if trade.get("is_paper"):
             if reason != "manual":
@@ -651,6 +740,18 @@ class Executor:
                     if avg > 0:
                         actual_exit_price = avg
                     exit_fee = self._resolve_order_fee(symbol, sl_order)
+                if open_time_ms > 0:
+                    fill_summary = self.fetch_position_close_fills(
+                        symbol, direction, open_time_ms, expected_qty=qty
+                    )
+                    if fill_summary:
+                        if fill_summary.get("exit_price", 0.0) > 0:
+                            actual_exit_price = float(fill_summary["exit_price"])
+                        if fill_summary.get("exit_fee", 0.0) > 0:
+                            exit_fee = float(fill_summary["exit_fee"])
+                        if entry_fee <= 0 and fill_summary.get("entry_fee", 0.0) > 0:
+                            entry_fee = float(fill_summary["entry_fee"])
+                        exact_realized_pnl = float(fill_summary["realized_pnl"])
             else:
                 if pos_info and pos_info["size"] > 0:
                     qty = float(pos_info["size"])
@@ -693,18 +794,31 @@ class Executor:
                     if avg > 0:
                         actual_exit_price = avg
                     exit_fee = self._resolve_order_fee(symbol, close_order)
+                if open_time_ms > 0 and (exit_fee <= 0 or entry_fee <= 0):
+                    fill_summary = self.fetch_position_close_fills(
+                        symbol, direction, open_time_ms, expected_qty=qty
+                    )
+                    if fill_summary:
+                        if fill_summary.get("exit_price", 0.0) > 0:
+                            actual_exit_price = float(fill_summary["exit_price"])
+                        if exit_fee <= 0 and fill_summary.get("exit_fee", 0.0) > 0:
+                            exit_fee = float(fill_summary["exit_fee"])
+                        if entry_fee <= 0 and fill_summary.get("entry_fee", 0.0) > 0:
+                            entry_fee = float(fill_summary["entry_fee"])
+                        exact_realized_pnl = float(fill_summary["realized_pnl"])
 
             # 2. Clean up resting SL order(s) after position is closed (prevents -4045 stop order accumulation)
             if sl_order_id:
                 self._cancel_sl_order(symbol, sl_order_id)
             self._cancel_all_open_sl_orders(symbol, direction=direction)
 
-        if direction == "long":
+        if exact_realized_pnl is not None:
+            gross_pnl = exact_realized_pnl
+        elif direction == "long":
             gross_pnl = (actual_exit_price - entry) * qty
         else:
             gross_pnl = (entry - actual_exit_price) * qty
 
-        entry_fee = float(trade.get("entry_fee") or 0.0)
         pnl = gross_pnl - entry_fee - exit_fee
         notional = entry * qty
         pnl_pct = (pnl / notional * 100.0) if notional > 0 else 0.0
@@ -723,6 +837,8 @@ class Executor:
         trade["pnl"] = round(pnl, 4)
         trade["pnl_pct"] = round(pnl_pct, 4)
         trade["fee"] = round(entry_fee + exit_fee, 6)
+        if exact_realized_pnl is not None:
+            trade["realized_pnl"] = round(exact_realized_pnl, 6)
         trade["close_time"] = datetime.now(timezone.utc)
         trade["close_reason"] = final_close_reason
         trade["status"] = "closed"
@@ -805,6 +921,7 @@ class Executor:
                 "is_paper": getattr(trade, "is_paper", True),
                 "sl_order_id": getattr(trade, "sl_order_id", None),
                 "entry_fee": float(getattr(trade, "fee", 0.0) or 0.0),
+                "open_time": getattr(trade, "open_time", None),
             }
         else:
             t_dict = dict(trade)
