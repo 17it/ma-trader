@@ -1876,7 +1876,7 @@ class TestZFourthAuditFixes(unittest.TestCase):
             htf_ma60=60550.0,
             htf_ma60_prev2=60600.0,  # falling by 50 >= 0.22 * 180 (39.6)
             htf_ma200=59950.0,       # MA60 still above MA200, but C & MA7 < MA200 and MA25 < MA99
-            htf_atr14=180.0,         # |59700 - 60550| = 850 >= 3.8 * 180 (684)
+            htf_atr14=180.0,         # |59700 - 60550| = 850 >= 2.0 * 180 (360)
             strategy_mode="balanced",
             htf_ma99=60480.0,
         )
@@ -2446,8 +2446,8 @@ class TestFifthAuditFixes(unittest.TestCase):
         self.assertIsNone(self._htf(htf_ma99=math.nan))
         self.assertIsNone(self._htf(htf_atr14=math.nan))
         self.assertIsNone(self._htf(htf_atr14=0.0))
-        # Spread below 3.8*ATR (850 < 3.8*230)
-        self.assertIsNone(self._htf(htf_atr14=230.0))
+        # Spread below 2.0*ATR (850 < 2.0*430)
+        self.assertIsNone(self._htf(htf_atr14=430.0))
         # MA60 slope below 0.22*ATR (39.6)
         self.assertIsNone(self._htf(htf_ma60_prev2=60580.0))
         # MA7 not yet below MA200 / MA25 not below MA99

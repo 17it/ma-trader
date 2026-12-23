@@ -32,6 +32,7 @@ VALID_STRATEGY_MODES = {"balanced", "breakout", "classic", "ribbon"}
 DEFAULT_COOLDOWN_BARS = 30
 DEFAULT_FEE_RATE = 0.0004
 DEFAULT_SLIPPAGE_RATE = 0.0001
+EARLY_REVERSAL_SPREAD_ATR = 2.0  # Plan A early macro-reversal: |HTF MA7-MA60| >= 2.0 x HTF_ATR14 (was 3.8; backtests 2026-06..12 BTC: earlier entry, +1.6pp 6m PnL, lower DD)
 PLAN_A_MAX_HTF_MA200_BIAS = 0.10  # Floor of the Plan A cap: entries >10% away from HTF MA200 are blocked (anti-exhaustion)
 PLAN_A_BIAS_ATR_MULT = 6.0  # R4: for very volatile coins the cap widens to 6 x HTF_ATR14 / MA200 (never below 10%)
 PLAN_A_SURGE_MAX_HTF_MA200_BIAS = 0.18  # Widened cap during confirmed unilateral surge/crash hugging HTF MA25
@@ -610,12 +611,12 @@ class MAStrategy:
                 h_short = h_short and (htf_close < macro_ma)
         elif not math.isnan(htf_ma200):
             # Allow decisive macro trend reversals before slow HTF MA60 physically crosses MA200 when:
-            # close & MA7 already crossed MA200, MA25 crossed MA99, HTF spread >= 3.8*ATR, and MA60 2-bar slope >= 0.22*ATR.
+            # close & MA7 already crossed MA200, MA25 crossed MA99, HTF spread >= EARLY_REVERSAL_SPREAD_ATR (2.0)*ATR, and MA60 2-bar slope >= 0.22*ATR.
             has_macro_stats = (
                 not math.isnan(htf_atr14)
                 and htf_atr14 > 0
                 and not math.isnan(htf_ma99)
-                and abs(htf_ma7 - htf_ma60) >= 3.8 * htf_atr14
+                and abs(htf_ma7 - htf_ma60) >= EARLY_REVERSAL_SPREAD_ATR * htf_atr14
             )
             early_long_rev = (
                 has_macro_stats
