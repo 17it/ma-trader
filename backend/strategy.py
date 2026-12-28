@@ -33,6 +33,12 @@ DEFAULT_COOLDOWN_BARS = 30
 DEFAULT_FEE_RATE = 0.0004
 DEFAULT_SLIPPAGE_RATE = 0.0001
 EARLY_REVERSAL_SPREAD_ATR = 2.0  # Plan A early macro-reversal: |HTF MA7-MA60| >= 2.0 x HTF_ATR14 (was 3.8; backtests 2026-06..12 BTC: earlier entry, +1.6pp 6m PnL, lower DD)
+# Range-regime risk throttle (Plan A / balanced): when the trailing-24h high-low range is < 3.5% of price the market is
+# choppy and trend entries get stopped out repeatedly -> halve the per-trade risk. Backtests BTC 2026-06..12: half-year
+# +28.6% -> +29.6%, max drawdown 13.3% -> 8.3%, Sharpe 1.60 -> 2.00 (thresholds >= 4.5% degrade; < 2.5% has no effect).
+RANGE_RISK_THRESHOLD = 0.035
+RANGE_RISK_SCALE = 0.5
+RANGE_RISK_MIN_BARS_24H = 0.5  # require >= 50% of the 24h window, otherwise fail open (scale 1.0)
 PLAN_A_MAX_HTF_MA200_BIAS = 0.10  # Floor of the Plan A cap: entries >10% away from HTF MA200 are blocked (anti-exhaustion)
 PLAN_A_BIAS_ATR_MULT = 6.0  # R4: for very volatile coins the cap widens to 6 x HTF_ATR14 / MA200 (never below 10%)
 PLAN_A_SURGE_MAX_HTF_MA200_BIAS = 0.18  # Widened cap during confirmed unilateral surge/crash hugging HTF MA25
@@ -43,6 +49,29 @@ try:
     PLAN_A_MAX_HTF_MA25_ATR_MULT = float(os.environ.get("PLAN_A_MA25_ATR_MULT", "0") or 0)
 except ValueError:
     PLAN_A_MAX_HTF_MA25_ATR_MULT = 0.0
+
+
+def range_risk_scale(
+    high_max: float,
+    low_min: float,
+    close: float,
+    bars: int = 0,
+    expected_bars: int = 0,
+    threshold: float = RANGE_RISK_THRESHOLD,
+    scale: float = RANGE_RISK_SCALE,
+) -> float:
+    """
+    Risk multiplier from the trailing-24h range: *scale* when (high_max - low_min) / close < *threshold*, else 1.0.
+    Fails open (1.0) on missing/invalid data or when fewer than 50% of the expected bars are available.
+    """
+    try:
+        if any(math.isnan(v) for v in (high_max, low_min, close)) or close <= 0 or high_max < low_min:
+            return 1.0
+    except TypeError:
+        return 1.0
+    if expected_bars > 0 and bars < expected_bars * RANGE_RISK_MIN_BARS_24H:
+        return 1.0
+    return float(scale) if (high_max - low_min) / close < threshold else 1.0
 
 
 def plan_a_macro_bias_exceeded(

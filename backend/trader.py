@@ -30,6 +30,7 @@ from strategy import (
     TRAILING_MA_DEFAULT,
     VALID_STRATEGY_MODES,
     VALID_TRAILING_MAS,
+    range_risk_scale,
 )
 from binance_ws import BinanceWSStreamer
 from notifier import build_wechat_close, build_wechat_open
@@ -971,6 +972,24 @@ class TradingBot:
                 self.broadcast({"type": "log", "level": "error", "message": msg})
                 return
             self.last_known_equity = float(balance)
+
+        # Range-regime throttle (balanced only): halve risk when trailing-24h range < 3.5% (choppy market). Fail-open.
+        if cur_mode == "balanced":
+            try:
+                df_24h = await asyncio.to_thread(self.data_feed.get_ohlcv, symbol, "5m", 288)
+                if df_24h is not None and not df_24h.empty:
+                    r_scale = range_risk_scale(
+                        float(df_24h["high"].max()), float(df_24h["low"].min()), float(df_24h["close"].iloc[-1]),
+                        bars=len(df_24h), expected_bars=288,
+                    )
+                    if r_scale < 1.0:
+                        risk_pct = risk_pct * r_scale
+                        self.broadcast({
+                            "type": "log", "level": "info",
+                            "message": f"[{symbol}] 24h 波幅 <3.5%（震荡行情），本单风险降为 {r_scale:.0%}",
+                        })
+            except Exception as exc:  # never block an entry on this helper
+                logger.warning("[%s] range risk throttle skipped: %s", symbol, exc)
 
         quantity = MAStrategy.calc_position_size(
             capital=balance,

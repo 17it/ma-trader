@@ -2440,6 +2440,19 @@ class TestFifthAuditFixes(unittest.TestCase):
         base.update(over)
         return MAStrategy.check_htf_mode_scalars(**base)
 
+    def test_range_risk_scale_halves_only_in_choppy_range(self):
+        from strategy import range_risk_scale
+        # 3.0% range -> choppy -> half risk; 4.0% range -> normal
+        self.assertEqual(range_risk_scale(50500.0, 49000.0, 50000.0, bars=288, expected_bars=288), 0.5)
+        self.assertEqual(range_risk_scale(51000.0, 49000.0, 50000.0, bars=288, expected_bars=288), 1.0)
+        # exactly at the 3.5% boundary is NOT choppy
+        self.assertEqual(range_risk_scale(50875.0, 49125.0, 50000.0, bars=288, expected_bars=288), 1.0)
+        # fail-open on bad / insufficient data
+        self.assertEqual(range_risk_scale(math.nan, 49000.0, 50000.0), 1.0)
+        self.assertEqual(range_risk_scale(50500.0, 49000.0, 0.0), 1.0)
+        self.assertEqual(range_risk_scale(49000.0, 50500.0, 50000.0), 1.0)
+        self.assertEqual(range_risk_scale(50500.0, 49000.0, 50000.0, bars=100, expected_bars=288), 1.0)
+
     def test_n6_early_reversal_boundaries(self):
         self.assertEqual(self._htf(), "short")
         # Missing MA99 / ATR -> early reversal disabled (MA60 still above MA200)
