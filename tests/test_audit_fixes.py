@@ -3274,6 +3274,267 @@ class TestFifthAuditFixes(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_n1_zero_realized_pnl_falls_back_to_price_diff(self):
+        """N1: When all matched close fills report realizedPnl=0, return realized_pnl=None so callers fall back to price diff."""
+        from datetime import datetime, timezone
+        from executor import Executor
+        from trader import TradingBot
+
+        open_dt = datetime.now(timezone.utc)
+        open_ms = int(open_dt.timestamp() * 1000) - 60_000
+
+        ex = MagicMock()
+        ex.markets = {"BTCUSDT": {}}
+        ex.fetch_positions.return_value = []
+        ex.fetch_order.return_value = {"id": "algo_n1", "status": "triggered", "average": None, "price": 50000.0}
+        ex.cancel_order.return_value = {}
+        ex.fetch_open_orders.return_value = []
+        ex.fetch_my_trades.return_value = [
+            {
+                "id": "1001",
+                "timestamp": open_ms + 200,
+                "side": "buy",
+                "price": 50000.0,
+                "amount": 0.01,
+                "fee": {"cost": 0.2, "currency": "USDT"},
+                "info": {"id": "1001", "realizedPnl": "0"},
+            },
+            {
+                "id": "1002",
+                "timestamp": open_ms + 30_000,
+                "side": "sell",
+                "price": 51000.0,
+                "amount": 0.01,
+                "fee": {"cost": 0.25, "currency": "USDT"},
+                # Missing/zero realizedPnl (e.g. non-closing fill or omitted field)
+                "info": {"id": "1002", "realizedPnl": "0"},
+            },
+        ]
+
+        executor = Executor(config=MagicMock(), is_paper=False, exchange=ex)
+        summary = executor.fetch_position_close_fills("BTCUSDT", "long", open_ms, expected_qty=0.01)
+        self.assertIsNotNone(summary)
+        self.assertIsNone(summary["realized_pnl"])
+        self.assertAlmostEqual(summary["exit_price"], 51000.0, places=4)
+        self.assertAlmostEqual(summary["exit_fee"], 0.25, places=6)
+
+        # Executor.close_position must fall back to (51000 - 50000) * 0.01 = +10.0 gross, minus 0.45 fee = +9.55
+        closed = executor.close_position(
+            {
+                "symbol": "BTCUSDT",
+                "direction": "long",
+                "entry_price": 50000.0,
+                "quantity": 0.01,
+                "is_paper": False,
+                "sl_order_id": "algo_n1",
+                "entry_fee": 0.0,
+                "open_time": open_ms,
+            },
+            exit_price=50000.0,
+            reason="stop_loss",
+        )
+        self.assertNotIn("realized_pnl", closed)
+        self.assertAlmostEqual(closed["pnl"], 9.55, places=4)
+
+        # TradingBot._reconcile_live_position must also fall back to price-diff gross_pnl
+        db = db_mod.SessionLocal()
+        try:
+            row = db_mod.Trade(
+                symbol="BTCUSDT",
+                direction="long",
+                entry_price=50000.0,
+                stop_loss=49500.0,
+                take_profit=52000.0,
+                quantity=0.01,
+                status="open",
+                is_paper=False,
+                timeframe="1m",
+                sl_order_id="algo_n1",
+                fee=0.0,
+                open_time=datetime.fromtimestamp(open_ms / 1000.0, tz=timezone.utc),
+            )
+            db.add(row)
+            db.commit()
+            tid = row.id
+        finally:
+            db.close()
+
+        feed = MagicMock()
+        feed.get_ticker.return_value = 51000.0
+        bot = TradingBot(
+            db_session_factory=db_mod.SessionLocal,
+            data_feed=feed,
+            executor=executor,
+            notifier=None,
+            is_paper=False,
+        )
+        bot.positions["BTCUSDT"] = {
+            "id": tid,
+            "symbol": "BTCUSDT",
+            "direction": "long",
+            "entry_price": 50000.0,
+            "stop_loss": 49500.0,
+            "quantity": 0.01,
+            "is_paper": False,
+            "sl_order_id": "algo_n1",
+            "entry_fee": 0.0,
+            "open_time": datetime.fromtimestamp(open_ms / 1000.0, tz=timezone.utc),
+            "trailing_active": False,
+        }
+        try:
+            asyncio.run(bot._reconcile_live_position("BTCUSDT", bot.positions["BTCUSDT"], 51000.0))
+            db = db_mod.SessionLocal()
+            try:
+                saved = db.query(db_mod.Trade).filter_by(id=tid).first()
+                self.assertEqual(saved.status, "closed")
+                self.assertAlmostEqual(saved.exit_price, 51000.0, places=4)
+                self.assertAlmostEqual(saved.fee, 0.45, places=6)
+                self.assertAlmostEqual(saved.pnl, 9.55, places=4)
+            finally:
+                db.close()
+        finally:
+            db = db_mod.SessionLocal()
+            try:
+                db.query(db_mod.Trade).filter_by(id=tid).delete()
+                db.commit()
+            finally:
+                db.close()
+
+    def test_n2_fetch_position_close_fills_pagination_and_7day_window(self):
+        """N2: fetch_position_close_fills paginates past full pages (fromId & tail fallback) and 7-day Binance windows."""
+        from executor import Executor
+
+        now_ms = int(time.time() * 1000)
+
+        # 1. Full-page pagination via fromId (> page_limit trades, including same-ms boundary)
+        open_ms = now_ms - 3_600_000
+        trades = [
+            {
+                "id": "1000",
+                "timestamp": open_ms + 100,
+                "side": "buy",
+                "price": 100.0,
+                "amount": 1.0,
+                "fee": {"cost": 0.05, "currency": "USDT"},
+                "info": {"id": "1000", "realizedPnl": "0"},
+            }
+        ]
+        # 549 intermediate unrelated trades + final closing trade at id=1550
+        for i in range(1, 550):
+            trades.append(
+                {
+                    "id": str(1000 + i),
+                    "timestamp": open_ms + 50_000 + (i // 3) * 10,  # multiple trades share same ms
+                    "side": "buy",
+                    "price": 101.0,
+                    "amount": 0.1,
+                    "fee": {"cost": 0.01, "currency": "USDT"},
+                    "info": {"id": str(1000 + i), "realizedPnl": "0"},
+                }
+            )
+        trades.append(
+            {
+                "id": "1550",
+                "timestamp": open_ms + 120_000,
+                "side": "sell",
+                "price": 105.0,
+                "amount": 1.0,
+                "fee": {"cost": 0.06, "currency": "USDT"},
+                "info": {"id": "1550", "realizedPnl": "5.0"},
+            }
+        )
+
+        calls = []
+
+        def fake_fetch_my_trades(symbol, since=None, limit=500, params=None):
+            calls.append((since, limit, params))
+            p = params or {}
+            if "fromId" in p:
+                fid = int(p["fromId"])
+                matched = [t for t in trades if int(t["id"]) >= fid]
+                return matched[:limit]
+            if since is not None:
+                matched = [t for t in trades if t["timestamp"] >= since]
+                return matched[:limit]
+            return trades[-limit:]
+
+        ex = MagicMock()
+        ex.fetch_my_trades.side_effect = fake_fetch_my_trades
+        executor = Executor(config=MagicMock(), is_paper=False, exchange=ex)
+
+        summary = executor.fetch_position_close_fills("SOLUSDT", "long", open_ms, expected_qty=1.0)
+        self.assertIsNotNone(summary)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][2], {"fromId": 1500})
+        self.assertAlmostEqual(summary["exit_price"], 105.0, places=4)
+        self.assertAlmostEqual(summary["realized_pnl"], 5.0, places=4)
+        self.assertAlmostEqual(summary["exit_fee"], 0.06, places=6)
+        self.assertAlmostEqual(summary["entry_fee"], 0.05, places=6)
+
+        # 2. Exhausted max_pages triggers tail fetch so latest closing fill is still recovered
+        calls.clear()
+        fetched = executor._fetch_my_trades_paginated("SOLUSDT", open_ms - 10_000, page_limit=10, max_pages=2)
+        ids = {t["id"] for t in fetched}
+        self.assertIn("1000", ids)
+        self.assertIn("1550", ids)
+        # 2 forward pages + 1 tail call (since=None)
+        self.assertEqual(len(calls), 3)
+        self.assertIsNone(calls[-1][0])
+
+        # 3. Timestamp-cursor fallback when exchange fills omit numeric IDs
+        no_id_trades = [
+            {"timestamp": open_ms + i * 1000, "side": "buy", "price": 100.0, "amount": 0.1, "info": {"realizedPnl": "0"}}
+            for i in range(1, 16)
+        ]
+        ex_no_id = MagicMock()
+        ex_no_id.fetch_my_trades.side_effect = (
+            lambda sym, since=None, limit=10, params=None: [t for t in no_id_trades if since is None or t["timestamp"] >= since][:limit]
+        )
+        fetched_no_id = Executor(config=MagicMock(), is_paper=False, exchange=ex_no_id)._fetch_my_trades_paginated(
+            "SOLUSDT", open_ms, page_limit=10, max_pages=5
+        )
+        self.assertEqual(len(fetched_no_id), 15)
+
+        # 4. Position held > 7 days (Binance startTime window cap): recovers entry on day 1 & close on day 10
+        day_ms = 24 * 60 * 60 * 1000
+        old_open_ms = now_ms - 10 * day_ms
+        long_hold_trades = [
+            {
+                "id": "2001",
+                "timestamp": old_open_ms + 500,
+                "side": "buy",
+                "price": 200.0,
+                "amount": 2.0,
+                "fee": {"cost": 0.16, "currency": "USDT"},
+                "info": {"id": "2001", "realizedPnl": "0"},
+            },
+            {
+                "id": "2002",
+                "timestamp": now_ms - 5_000,
+                "side": "sell",
+                "price": 215.0,
+                "amount": 2.0,
+                "fee": {"cost": 0.17, "currency": "USDT"},
+                "info": {"id": "2002", "realizedPnl": "30.0"},
+            },
+        ]
+
+        def fake_binance_7day_fetch(symbol, since=None, limit=500, params=None):
+            if since is not None:
+                end = since + 7 * day_ms
+                return [t for t in long_hold_trades if since <= t["timestamp"] <= end][:limit]
+            return long_hold_trades[-limit:]
+
+        ex7 = MagicMock()
+        ex7.fetch_my_trades.side_effect = fake_binance_7day_fetch
+        executor7 = Executor(config=MagicMock(), is_paper=False, exchange=ex7)
+        summary7 = executor7.fetch_position_close_fills("ETHUSDT", "long", old_open_ms, expected_qty=2.0)
+        self.assertIsNotNone(summary7)
+        self.assertAlmostEqual(summary7["exit_price"], 215.0, places=4)
+        self.assertAlmostEqual(summary7["realized_pnl"], 30.0, places=4)
+        self.assertAlmostEqual(summary7["exit_fee"], 0.17, places=6)
+        self.assertAlmostEqual(summary7["entry_fee"], 0.16, places=6)
+
 
 def tearDownModule():
     db_mod.engine.dispose()

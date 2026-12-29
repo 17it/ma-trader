@@ -24,6 +24,10 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_CLOSE_FILLS_PAGE_LIMIT = 500
+_CLOSE_FILLS_MAX_PAGES = 10
+_BINANCE_TRADES_WINDOW_MS = 7 * 24 * 60 * 60 * 1000  # Binance Futures userTrades max startTime span
+
 
 def _clean_symbol(symbol: str) -> str:
     return (symbol or "").replace("/", "").replace(":USDT", "").upper()
@@ -323,6 +327,143 @@ class Executor:
             logger.debug("fetch_my_trades fee lookup failed for %s (%s): %s", symbol, order_id, exc)
             return 0.0
 
+    def _fetch_my_trades_paginated(
+        self,
+        symbol: str,
+        since_ms: int,
+        page_limit: int = _CLOSE_FILLS_PAGE_LIMIT,
+        max_pages: int = _CLOSE_FILLS_MAX_PAGES,
+    ) -> list:
+        """
+        Query Binance userTrades from *since_ms* up to now, paginating across both:
+          - full pages (len(batch) >= page_limit) via fromId or timestamp cursor
+          - Binance's 7-day startTime window cap when a position was held > 7 days
+        If *max_pages* is exhausted before reaching recent trades, performs one final
+        tail query (latest *page_limit* fills) so closing fills are not missed.
+        """
+        now_ms = int(time.time() * 1000)
+        start_ms = max(0, int(since_ms))
+        cursor_ms = start_ms
+        from_id: Optional[int] = None
+        all_fills: list = []
+        seen_ids: set = set()
+        highest_ts = -1
+        truncated = False
+        pages_limit = max(1, int(max_pages))
+        limit = max(1, int(page_limit))
+
+        def _append_batch(batch: list, min_ts: Optional[int]) -> tuple:
+            added = 0
+            batch_last_ts = -1
+            batch_last_int_id: Optional[int] = None
+            for t in batch:
+                if not isinstance(t, dict):
+                    continue
+                info = t.get("info") if isinstance(t.get("info"), dict) else {}
+                ts = int(t.get("timestamp") or info.get("time") or 0)
+                if min_ts is not None and ts > 0 and ts < min_ts:
+                    continue
+                raw_id = t.get("id") if t.get("id") is not None else info.get("id")
+                if raw_id is not None and str(raw_id) != "":
+                    sid = str(raw_id)
+                    if sid in seen_ids:
+                        continue
+                    seen_ids.add(sid)
+                    try:
+                        int_id = int(sid)
+                        if batch_last_int_id is None or int_id > batch_last_int_id:
+                            batch_last_int_id = int_id
+                    except (TypeError, ValueError):
+                        pass
+                if ts > batch_last_ts:
+                    batch_last_ts = ts
+                all_fills.append(t)
+                added += 1
+            return added, batch_last_ts, batch_last_int_id
+
+        for page_idx in range(pages_limit):
+            try:
+                if from_id is not None:
+                    try:
+                        batch = self.exchange.fetch_my_trades(
+                            symbol, since=None, limit=limit, params={"fromId": from_id}
+                        )
+                    except TypeError:
+                        # Fallback for simplified exchange wrappers/mocks without a params argument
+                        from_id = None
+                        if highest_ts >= cursor_ms:
+                            cursor_ms = highest_ts + 1
+                        batch = self.exchange.fetch_my_trades(
+                            symbol, since=cursor_ms, limit=limit
+                        )
+                else:
+                    batch = self.exchange.fetch_my_trades(
+                        symbol, since=cursor_ms, limit=limit
+                    )
+            except Exception as exc:
+                if all_fills:
+                    logger.debug("fetch_position_close_fills(%s) pagination stopped on error: %s", symbol, exc)
+                    break
+                logger.debug("fetch_position_close_fills(%s) failed: %s", symbol, exc)
+                return []
+
+            if not isinstance(batch, list):
+                break
+
+            min_ts = cursor_ms if from_id is None else None
+            added, batch_last_ts, batch_last_int_id = _append_batch(batch, min_ts)
+            if batch_last_ts > highest_ts:
+                highest_ts = batch_last_ts
+
+            # Case 1: Full page — more trades may follow immediately
+            if len(batch) >= limit:
+                if added == 0:
+                    break
+                if page_idx == pages_limit - 1:
+                    truncated = True
+                    break
+                if batch_last_int_id is not None and (from_id is None or batch_last_int_id >= from_id):
+                    from_id = batch_last_int_id + 1
+                    continue
+                if batch_last_ts >= cursor_ms:
+                    cursor_ms = batch_last_ts + 1
+                    from_id = None
+                    continue
+                break
+
+            # Case 2: Partial/empty page under fromId -> reached the end
+            if from_id is not None:
+                break
+
+            # Case 3: Partial/empty page under startTime — if caller ignored since (stale repeat), stop
+            if batch and added == 0:
+                break
+
+            # Binance Futures caps startTime queries to 7 days; advance window if open_time was > 7 days ago
+            if now_ms - cursor_ms >= _BINANCE_TRADES_WINDOW_MS:
+                next_cursor = cursor_ms + _BINANCE_TRADES_WINDOW_MS
+                if next_cursor > now_ms:
+                    break
+                if page_idx == pages_limit - 1:
+                    truncated = True
+                    break
+                cursor_ms = next_cursor
+                continue
+
+            break
+
+        # If max_pages was exhausted before reaching present time, pull the latest tail so closing fills aren't missed
+        if truncated:
+            try:
+                tail = self.exchange.fetch_my_trades(symbol, since=None, limit=limit)
+                if isinstance(tail, list) and tail:
+                    tail_min_ts = start_ms if seen_ids else max(start_ms, highest_ts + 1)
+                    _append_batch(tail, tail_min_ts)
+            except Exception as exc:
+                logger.debug("fetch_position_close_fills(%s) tail fetch failed: %s", symbol, exc)
+
+        return all_fills
+
     def fetch_position_close_fills(
         self,
         symbol: str,
@@ -333,7 +474,7 @@ class Executor:
         """
         Query Binance userTrades since *open_time_ms* to obtain the exact closing fill(s):
           - weighted average exit_price
-          - exact sum of realizedPnl (gross PnL reported by Binance)
+          - exact sum of realizedPnl (gross PnL reported by Binance; None if all matched fills report 0)
           - exact exit_fee (USDT commission on closing fills)
           - recovered entry_fee (USDT commission on opening fills near open_time_ms, if missed at entry)
         This is essential for Binance Futures Algo SL / trailing-stop orders where fetch_order(algoId)
@@ -344,17 +485,14 @@ class Executor:
         close_side = "sell" if str(direction or "").lower() == "long" else "buy"
         open_side = "buy" if close_side == "sell" else "sell"
         since_ms = max(0, int(open_time_ms) - 10_000)
-        try:
-            fills = self.exchange.fetch_my_trades(symbol, since=since_ms, limit=100)
-        except Exception as exc:
-            logger.debug("fetch_position_close_fills(%s) failed: %s", symbol, exc)
-            return None
-        if not isinstance(fills, list) or not fills:
+        fills = self._fetch_my_trades_paginated(symbol, since_ms)
+        if not fills:
             return None
 
         close_qty_sum = 0.0
         close_notional_sum = 0.0
         close_realized_sum = 0.0
+        has_nonzero_realized_pnl = False
         close_fee_sum = 0.0
         entry_fee_sum = 0.0
 
@@ -376,7 +514,14 @@ class Executor:
             return None
 
         # Walk from latest close fill backwards up to expected_qty (if provided) so earlier unrelated trades aren't mixed
-        close_fills.sort(key=lambda x: int(x.get("timestamp") or (x.get("info") or {}).get("time") or 0), reverse=True)
+        def _fill_sort_key(x: dict) -> tuple:
+            info_x = x.get("info") if isinstance(x.get("info"), dict) else {}
+            ts_x = int(x.get("timestamp") or info_x.get("time") or 0)
+            raw_id_x = x.get("id") if x.get("id") is not None else info_x.get("id")
+            id_x = int(raw_id_x) if str(raw_id_x or "").isdigit() else 0
+            return (ts_x, id_x)
+
+        close_fills.sort(key=_fill_sort_key, reverse=True)
         for t in close_fills:
             qty = float(t.get("amount") or (t.get("info") or {}).get("qty") or 0.0)
             px = float(t.get("price") or (t.get("info") or {}).get("price") or 0.0)
@@ -387,6 +532,8 @@ class Executor:
             close_qty_sum += qty
             close_notional_sum += qty * px
             close_realized_sum += rpnl
+            if rpnl != 0.0:
+                has_nonzero_realized_pnl = True
             close_fee_sum += _extract_usdt_fee(t)
             if expected_qty > 0 and close_qty_sum >= expected_qty * 0.999:
                 break
@@ -395,7 +542,7 @@ class Executor:
             return None
         return {
             "exit_price": round(close_notional_sum / close_qty_sum, 6),
-            "realized_pnl": round(close_realized_sum, 6),
+            "realized_pnl": round(close_realized_sum, 6) if has_nonzero_realized_pnl else None,
             "exit_fee": round(close_fee_sum, 6),
             "entry_fee": round(entry_fee_sum, 6),
             "filled_qty": round(close_qty_sum, 6),
@@ -751,7 +898,8 @@ class Executor:
                             exit_fee = float(fill_summary["exit_fee"])
                         if entry_fee <= 0 and fill_summary.get("entry_fee", 0.0) > 0:
                             entry_fee = float(fill_summary["entry_fee"])
-                        exact_realized_pnl = float(fill_summary["realized_pnl"])
+                        if fill_summary.get("realized_pnl") is not None:
+                            exact_realized_pnl = float(fill_summary["realized_pnl"])
             else:
                 if pos_info and pos_info["size"] > 0:
                     qty = float(pos_info["size"])
@@ -805,7 +953,8 @@ class Executor:
                             exit_fee = float(fill_summary["exit_fee"])
                         if entry_fee <= 0 and fill_summary.get("entry_fee", 0.0) > 0:
                             entry_fee = float(fill_summary["entry_fee"])
-                        exact_realized_pnl = float(fill_summary["realized_pnl"])
+                        if fill_summary.get("realized_pnl") is not None:
+                            exact_realized_pnl = float(fill_summary["realized_pnl"])
 
             # 2. Clean up resting SL order(s) after position is closed (prevents -4045 stop order accumulation)
             if sl_order_id:
