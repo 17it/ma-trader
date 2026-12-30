@@ -405,8 +405,14 @@ const SettingsManager = (() => {
     const aaModeVal = String(settings.anomaly_auto_mode || 'paper').toLowerCase();
     const aaPaperEl = document.getElementById('anomalyAutoModePaper');
     const aaLiveEl = document.getElementById('anomalyAutoModeLive');
-    if (aaPaperEl) aaPaperEl.checked = (aaModeVal === 'paper' || aaModeVal === 'both');
-    if (aaLiveEl) aaLiveEl.checked = (aaModeVal === 'live' || aaModeVal === 'both');
+    if (aaPaperEl) {
+      aaPaperEl.disabled = false;
+      aaPaperEl.checked = (aaModeVal === 'paper' || aaModeVal === 'both');
+    }
+    if (aaLiveEl) {
+      aaLiveEl.disabled = false;
+      aaLiveEl.checked = (aaModeVal === 'live' || aaModeVal === 'both');
+    }
     const aaSetVal = (id, key, def) => {
       const el = document.getElementById(id);
       if (el) el.value = (settings[key] !== undefined && settings[key] !== '') ? settings[key] : def;

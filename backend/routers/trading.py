@@ -1798,10 +1798,25 @@ def get_market_anomaly_history(
 
 @router.delete("/market-anomalies/history")
 @router.post("/market-anomalies/history/clear")
-def clear_market_anomaly_history(db: Session = Depends(get_db)):
+def clear_market_anomaly_history(
+    request: Request,
+    confirm: bool = Query(False, description="二次确认标记，必须传 true 才执行清空"),
+    mode: str = Query("paper", pattern="^(paper|live)$"),
+    db: Session = Depends(get_db),
+):
     """Clear persisted market anomaly alert history."""
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空异动历史需二次确认（confirm=true）")
     deleted = db.query(MarketAnomalyLog).delete()
     db.commit()
+    client_ip = request.client.host if request.client else "unknown"
+    record_operation_log(
+        log_type="clear_anomaly_history",
+        title="清空全市场异动记录",
+        message=f"已清空 {deleted} 条全市场异动历史记录 (来源 IP: {client_ip})",
+        level="warning",
+        mode=mode,
+    )
     return {"status": "cleared", "deleted": deleted}
 
 
@@ -1846,10 +1861,16 @@ def list_anomaly_trades(
     else:
         chosen = all_rows[:limit]
 
+    sub_k = (cfg.get("sub_binance_key") or "").strip()
+    sub_s = (cfg.get("sub_binance_secret") or "").strip()
+    main_k = (cfg.get("main_binance_key") or "").strip()
+    live_ready = bool(sub_k and sub_s and (not main_k or sub_k != main_k))
+
     return {
         "enabled": bool(cfg.get("enabled", False)),
         "mode": configured_mode,
         "filter_mode": filter_mode,
+        "live_ready": live_ready,
         "max_concurrent": int(cfg.get("max_concurrent", 8)),
         "notional_usdt": float(cfg.get("notional_usdt", 100.0)),
         "sl_pct": float(cfg.get("sl_pct", 50.0)),
@@ -1872,22 +1893,53 @@ async def manual_close_anomaly_trade(trade_id: int, request: Request):
     trader = getattr(request.app.state, "anomaly_trader", None)
     if trader is None:
         raise HTTPException(status_code=503, detail="异动自动交易执行器未初始化")
-    closed = await trader.close_trade_manually(trade_id)
+    try:
+        closed = await trader.close_trade_manually(trade_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"交易所实盘平仓失败: {exc}")
     if closed is None:
         raise HTTPException(status_code=404, detail="未找到该持仓或已平仓")
+    # Note: live mode already writes OperationLog inside _execute_live_close_and_persist; write for paper here
+    if closed.get("mode") != "live":
+        pnl_val = float(closed.get("realized_pnl") or 0.0)
+        record_operation_log(
+            log_type="anomaly_manual_close",
+            title=f"{closed.get('symbol', '')} 异动单手动平仓",
+            message=(
+                f"异动单 #{trade_id} 手动平仓 | 入场: {closed.get('entry_price')} | "
+                f"出场: {closed.get('exit_price')} | 累计净盈亏: {pnl_val:+.2f} U"
+            ),
+            level="success" if pnl_val >= 0 else "warning",
+            symbol=closed.get("symbol"),
+            mode=closed.get("mode") or "paper",
+        )
     return {"status": "closed", "trade": closed}
 
 
 @router.post("/anomaly-trades/clear")
 def clear_closed_anomaly_trades(
+    request: Request,
     mode: str = Query("paper", pattern="^(paper|live)$"),
+    confirm: bool = Query(False, description="二次确认标记，必须传 true 才执行清空"),
     db: Session = Depends(get_db),
 ):
     """Clear closed anomaly trade records (never deletes active positions)."""
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空异动交易记录需二次确认（confirm=true）")
     deleted = (
         db.query(AnomalyTrade)
         .filter(AnomalyTrade.mode == mode, AnomalyTrade.status == "closed")
         .delete()
     )
     db.commit()
+    client_ip = request.client.host if request.client else "unknown"
+    record_operation_log(
+        log_type="clear_anomaly_trades",
+        title="清空异动自动交易记录",
+        message=f"已清空 {mode} 模式下 {deleted} 条已平仓异动自动交易记录 (来源 IP: {client_ip})",
+        level="warning",
+        mode=mode,
+    )
     return {"status": "cleared", "deleted": deleted}

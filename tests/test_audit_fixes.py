@@ -3536,6 +3536,688 @@ class TestFifthAuditFixes(unittest.TestCase):
         self.assertAlmostEqual(summary7["entry_fee"], 0.16, places=6)
 
 
+class TestZSixthAuditAnomalyFixes(unittest.TestCase):
+    """Tests for AnomalyAutoTrader lifecycle and 2026-12-30 audit fixes (N2-N8)."""
+
+    def setUp(self):
+        s = db_mod.SessionLocal()
+        try:
+            s.query(db_mod.AnomalyTrade).delete()
+            s.query(db_mod.MarketAnomalyLog).delete()
+            s.commit()
+        finally:
+            s.close()
+
+    def _auth_headers(self, client: TestClient) -> dict:
+        auth_mod._login_fails.clear()
+        r_login = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"})
+        if r_login.status_code != 200:
+            r_init = client.post("/api/auth/login", json={"username": "admin", "password": "InitPass123"})
+            tok = r_init.json()["token"]
+            client.post(
+                "/api/auth/change-password",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"old_password": "InitPass123", "new_password": "StrongPass99"},
+            )
+            r_login = client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass99"})
+        return {"Authorization": f"Bearer {r_login.json()['token']}"}
+
+    def _make_cfg_manager(self, overrides: dict | None = None):
+        from config import ConfigManager
+
+        base = {
+            "anomaly_auto_enabled": "1",
+            "anomaly_auto_mode": "paper",
+            "anomaly_auto_notional_usdt": "100",
+            "anomaly_auto_leverage": "10",
+            "anomaly_auto_sl_pct": "50",
+            "anomaly_auto_tp_half_pct": "100",
+            "anomaly_auto_max_concurrent": "2",
+            "anomaly_auto_sl_cooldown_hours": "2",
+            "anomaly_auto_vol_spike_ratio": "5",
+            "anomaly_auto_max_pre_24h_amp_pct": "35",
+            "anomaly_auto_trail_drawdown_pct": "25",
+            "anomaly_auto_high_funding_pct": "0.15",
+            "anomaly_auto_high_funding_streak": "3",
+            "anomaly_auto_funding_profit_ratio_pct": "15",
+            "telegram_token": "",
+            "telegram_chat_id": "",
+            "pushplus_token": "",
+        }
+        if overrides:
+            base.update(overrides)
+        cm = MagicMock(spec=ConfigManager)
+        cm.get_all_cached.return_value = base
+        return cm
+
+    def test_n2_n7_settings_subaccount_guard_and_clear_endpoints_require_confirm_and_audit_log(self):
+        with TestClient(main_mod.app) as client:
+            headers = self._auth_headers(client)
+
+            # Reset baseline keys first
+            client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={
+                    "binance_key": "mainAccountKey12345",
+                    "anomaly_auto_enabled": "0",
+                    "anomaly_auto_mode": "paper",
+                    "anomaly_sub_binance_key": "",
+                    "anomaly_sub_binance_secret": "",
+                },
+            )
+
+            # N2-a: Enabling live/both mode without sub-account credentials must return 400
+            for live_mode in ("live", "both"):
+                r_no_key = client.post(
+                    "/api/settings?env=live",
+                    headers=headers,
+                    json={"anomaly_auto_enabled": "1", "anomaly_auto_mode": live_mode},
+                )
+                self.assertEqual(r_no_key.status_code, 400)
+
+            # N2-b: Using the main account API key as the sub-account API key must return 400
+            r_same_key = client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={
+                    "anomaly_sub_binance_key": "mainAccountKey12345",
+                    "anomaly_sub_binance_secret": "subSecret987654321",
+                },
+            )
+            self.assertEqual(r_same_key.status_code, 400)
+
+            # N2-c: Configuring distinct sub-account credentials allows live & both modes
+            r_ok = client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={
+                    "anomaly_auto_enabled": "1",
+                    "anomaly_auto_mode": "both",
+                    "anomaly_sub_binance_key": "subKey1234567890",
+                    "anomaly_sub_binance_secret": "subSecret987654321",
+                },
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json()["anomaly_auto_mode"], "both")
+            self.assertIn("*", r_ok.json()["anomaly_sub_binance_key"])
+            self.assertIn("*", r_ok.json()["anomaly_sub_binance_secret"])
+
+            # Restore anomaly_auto_enabled=0 after validation check
+            client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={"anomaly_auto_enabled": "0", "anomaly_auto_mode": "paper"},
+            )
+
+            # Seed one anomaly history row & one closed anomaly trade
+            db_mod.record_market_anomaly_log(
+                {"symbol": "TESTUSDT", "price": 1.0, "win_low": 0.9, "win_high": 1.05, "amp_pct": 12.0, "net_change_pct": 10.0},
+                suggestion={"action": "顺势轻仓偏多", "reason": "突破"},
+            )
+            s = db_mod.SessionLocal()
+            try:
+                s.add(
+                    db_mod.AnomalyTrade(
+                        symbol="TESTUSDT",
+                        direction="long",
+                        mode="paper",
+                        status="closed",
+                        notional_usdt=100.0,
+                        leverage=10,
+                        entry_price=1.0,
+                        initial_qty=100.0,
+                        remaining_qty=0.0,
+                        stop_loss_price=0.5,
+                        tp_half_price=2.0,
+                        peak_price=1.1,
+                        last_price=0.5,
+                        exit_price=0.5,
+                        close_reason="stop_loss",
+                    )
+                )
+                s.commit()
+            finally:
+                s.close()
+
+            # N7: Clear endpoints reject missing confirm=true
+            self.assertEqual(
+                client.post("/api/market-anomalies/history/clear", headers=headers).status_code,
+                400,
+            )
+            self.assertEqual(
+                client.post("/api/anomaly-trades/clear?mode=paper", headers=headers).status_code,
+                400,
+            )
+
+            # With confirm=true, clear succeeds and writes OperationLog audit entries
+            r_clr_hist = client.post(
+                "/api/market-anomalies/history/clear?mode=paper&confirm=true", headers=headers
+            )
+            self.assertEqual(r_clr_hist.status_code, 200)
+            self.assertEqual(r_clr_hist.json()["deleted"], 1)
+
+            r_clr_tr = client.post(
+                "/api/anomaly-trades/clear?mode=paper&confirm=true", headers=headers
+            )
+            self.assertEqual(r_clr_tr.status_code, 200)
+            self.assertEqual(r_clr_tr.json()["deleted"], 1)
+
+            s = db_mod.SessionLocal()
+            try:
+                log_types = {
+                    row.log_type
+                    for row in s.query(db_mod.OperationLog)
+                    .order_by(db_mod.OperationLog.id.desc())
+                    .limit(10)
+                    .all()
+                }
+            finally:
+                s.close()
+            self.assertIn("clear_anomaly_history", log_types)
+            self.assertIn("clear_anomaly_trades", log_types)
+
+    def test_n3_precheck_before_klines_and_kline_cache(self):
+        from anomaly_trader import AnomalyAutoTrader
+
+        cm = self._make_cfg_manager({"anomaly_auto_max_concurrent": "2"})
+        trader = AnomalyAutoTrader(cm)
+
+        kline_calls = []
+
+        async def fake_http_get(url, params=None, **kwargs):
+            kline_calls.append((url, dict(params or {})))
+            resp = MagicMock()
+            resp.status_code = 200
+            if (params or {}).get("interval") == "1h":
+                # 24 1h bars: 23 quiet bars (low=100, high=110 -> 10% amp, qvol=1200 -> avg 5m = 100) + 1 breakout bar
+                bars = [[0, "100", "110", "100", "105", "10", 0, "1200"] for _ in range(23)]
+                bars.append([0, "105", "125", "105", "120", "100", 0, "9000"])
+                resp.json.return_value = bars
+            else:
+                # 5m bar with qvol=800 -> vol_ratio = 8.0x (>= 5.0x)
+                resp.json.return_value = [[0, "110", "125", "110", "120", "50", 0, "800"]]
+            return resp
+
+        async def _run():
+            with patch("anomaly_trader.httpx.AsyncClient.get", side_effect=fake_http_get):
+                # 1. Non-bullish suggestion skipped without klines
+                res_skip = await trader.on_anomaly_alert(
+                    {"symbol": "AAAUSDT", "price": 100.0}, {"action": "高危观望"}
+                )
+                self.assertIsNone(res_skip)
+                self.assertEqual(len(kline_calls), 0)
+
+                # 2. First valid alert opens AAAUSDT (2 HTTP calls: 1h + 5m)
+                t1 = await trader.on_anomaly_alert(
+                    {"symbol": "AAAUSDT", "price": 100.0, "amp_pct": 12.0, "net_change_pct": 10.0},
+                    {"action": "顺势轻仓偏多（真突破）"},
+                )
+                self.assertIsNotNone(t1)
+                self.assertEqual(len(kline_calls), 2)
+
+                # 3. Duplicate alert on open AAAUSDT rejected by local DB pre-check BEFORE kline check
+                trader._kline_cache.clear()
+                t_dup = await trader.on_anomaly_alert(
+                    {"symbol": "AAAUSDT", "price": 102.0},
+                    {"action": "顺势轻仓偏多"},
+                )
+                self.assertIsNone(t_dup)
+                self.assertEqual(len(kline_calls), 2)  # zero extra HTTP calls!
+
+                # 4. Open BBBUSDT (reaches max_concurrent = 2)
+                t2 = await trader.on_anomaly_alert(
+                    {"symbol": "BBBUSDT", "price": 50.0},
+                    {"action": "顺势轻仓偏多"},
+                )
+                self.assertIsNotNone(t2)
+                self.assertEqual(len(kline_calls), 4)
+
+                # 5. CCCUSDT rejected by max_concurrent pre-check BEFORE kline check
+                t3 = await trader.on_anomaly_alert(
+                    {"symbol": "CCCUSDT", "price": 20.0},
+                    {"action": "顺势轻仓偏多"},
+                )
+                self.assertIsNone(t3)
+                self.assertEqual(len(kline_calls), 4)
+
+                # 6. Kline cache deduplicates repeated lookups for same symbol within TTL
+                v1 = await trader._check_consolidation_and_volume_spike("DDDUSDT")
+                v2 = await trader._check_consolidation_and_volume_spike("DDDUSDT")
+                self.assertEqual(v1, (8.0, 10.0))
+                self.assertEqual(v2, (8.0, 10.0))
+                self.assertEqual(len(kline_calls), 6)  # only 1 pair of requests for DDDUSDT
+
+                # 7. Stop-loss cooldown pre-check also skips klines
+                s = db_mod.SessionLocal()
+                try:
+                    s.query(db_mod.AnomalyTrade).delete()
+                    s.add(
+                        db_mod.AnomalyTrade(
+                            symbol="SLCOOLUSDT",
+                            direction="long",
+                            mode="paper",
+                            status="closed",
+                            notional_usdt=100.0,
+                            leverage=10,
+                            entry_price=10.0,
+                            initial_qty=10.0,
+                            remaining_qty=0.0,
+                            stop_loss_price=5.0,
+                            tp_half_price=20.0,
+                            peak_price=10.0,
+                            last_price=5.0,
+                            exit_price=5.0,
+                            close_reason="stop_loss",
+                            close_time=datetime.now(timezone.utc) - timedelta(minutes=30),
+                        )
+                    )
+                    s.commit()
+                finally:
+                    s.close()
+
+                t_cool = await trader.on_anomaly_alert(
+                    {"symbol": "SLCOOLUSDT", "price": 10.0},
+                    {"action": "顺势轻仓偏多"},
+                )
+                self.assertIsNone(t_cool)
+                self.assertEqual(len(kline_calls), 6)
+
+        asyncio.run(_run())
+
+    def test_n4_n5_funding_settlement_qty_accounting_streak_and_cleanup(self):
+        from anomaly_trader import AnomalyAutoTrader
+
+        cm = self._make_cfg_manager({"anomaly_auto_vol_spike_ratio": "0", "anomaly_auto_max_pre_24h_amp_pct": "0"})
+        mon = MagicMock()
+        now_ts = time.time()
+        mon._latest_ticks = {}
+        trader = AnomalyAutoTrader(cm, anomaly_monitor=mon)
+
+        async def _run():
+            opened = await trader.on_anomaly_alert(
+                {"symbol": "FUNDUSDT", "price": 100.0, "amp_pct": 10.0, "net_change_pct": 9.0},
+                {"action": "顺势轻仓偏多"},
+            )
+            self.assertIsNotNone(opened)
+            tid = opened["id"]
+            cfg = trader._read_settings()
+
+            t0 = time.time() - 120.0
+            s = db_mod.SessionLocal()
+            try:
+                row = s.query(db_mod.AnomalyTrade).filter(db_mod.AnomalyTrade.id == tid).first()
+                row.last_funding_ts = t0
+                s.commit()
+            finally:
+                s.close()
+
+            # 1. High funding settlement while status == "open" increments high_funding_streak (1)
+            ev1 = [{"fundingTime": int((t0 + 10.0) * 1000), "fundingRate": "0.0020", "markPrice": "100.0"}]
+            trader._update_single_trade_sync(tid, 120.0, ev1, cfg)
+
+            s = db_mod.SessionLocal()
+            try:
+                row = s.query(db_mod.AnomalyTrade).filter(db_mod.AnomalyTrade.id == tid).first()
+                self.assertEqual(row.high_funding_streak, 1)
+                self.assertAlmostEqual(row.funding_paid, 1.0 * 100.0 * 0.002, places=6)
+            finally:
+                s.close()
+
+            # 2. Hit TP_HALF at price=200.0 -> remaining_qty becomes 0.5, tp_half_time ~= now (t0 + 120)
+            ev_tp = trader._update_single_trade_sync(tid, 200.0, [], cfg)
+            self.assertIsNotNone(ev_tp)
+            self.assertEqual(ev_tp["type"], "tp_half")
+            self.assertAlmostEqual(ev_tp["trade"]["remaining_qty"], 0.5, places=6)
+            self.assertAlmostEqual(ev_tp["trade"]["stop_loss_price"], 100.5, places=4)
+
+            s = db_mod.SessionLocal()
+            try:
+                row = s.query(db_mod.AnomalyTrade).filter(db_mod.AnomalyTrade.id == tid).first()
+                tp_ts = row.tp_half_time.replace(tzinfo=timezone.utc).timestamp()
+            finally:
+                s.close()
+
+            # 3. Delayed funding fetch brings one event BEFORE tp_half_time (must bill initial_qty=1.0)
+            #    and one event AFTER tp_half_time (must bill remaining_qty=0.5). Both >= 0.15% -> streak=3.
+            pre_tp_ms = int((tp_ts - 30.0) * 1000)
+            post_tp_ms = int((tp_ts + 5.0) * 1000)
+            delayed_evs = [
+                {"fundingTime": pre_tp_ms, "fundingRate": "0.0020", "markPrice": "150.0"},   # 1.0 * 150 * 0.002 = 0.30
+                {"fundingTime": post_tp_ms, "fundingRate": "0.0020", "markPrice": "200.0"},  # 0.5 * 200 * 0.002 = 0.20
+            ]
+            # Pullback from peak 200 -> 178 (11% >= 10% momentum exhaustion) triggers funding_exhaustion_trailing!
+            trader._last_funding_check[tid] = now_ts - 1000.0
+            mon._latest_ticks["FUNDUSDT"] = (178.0, 1_000_000.0, time.time())
+            with patch.object(trader, "_fetch_new_funding_events", return_value=delayed_evs):
+                await trader.evaluate_open_positions()
+
+            # N5: _last_funding_check cleaned up on close
+            self.assertNotIn(tid, trader._last_funding_check)
+
+            s = db_mod.SessionLocal()
+            try:
+                row = s.query(db_mod.AnomalyTrade).filter(db_mod.AnomalyTrade.id == tid).first()
+                self.assertEqual(row.status, "closed")
+                self.assertEqual(row.close_reason, "funding_exhaustion_trailing")
+                self.assertEqual(row.high_funding_streak, 3)
+                # Total funding = 0.20 (ev1) + 0.30 (pre-tp @ 1.0 qty) + 0.20 (post-tp @ 0.5 qty) = 0.70
+                self.assertAlmostEqual(row.funding_paid, 0.70, places=5)
+            finally:
+                s.close()
+
+        asyncio.run(_run())
+
+    def test_n6_batch_ticker_evaluation_and_manual_close_audit_log(self):
+        from anomaly_trader import AnomalyAutoTrader
+
+        cm = self._make_cfg_manager(
+            {
+                "anomaly_auto_max_concurrent": "5",
+                "anomaly_auto_vol_spike_ratio": "0",
+                "anomaly_auto_max_pre_24h_amp_pct": "0",
+            }
+        )
+        # anomaly_monitor=None forces REST fallback so batch ticker endpoint is exercised
+        trader = AnomalyAutoTrader(cm, anomaly_monitor=None)
+        price_http_calls = []
+
+        async def fake_bulk_http_get(url, params=None, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            if "ticker/price" in url:
+                price_http_calls.append(params)
+                if not params:
+                    resp.json.return_value = [
+                        {"symbol": "SYM1USDT", "price": "45.0"},   # triggers stop_loss (<= 50)
+                        {"symbol": "SYM2USDT", "price": "220.0"},  # triggers tp_half (>= 200)
+                        {"symbol": "SYM3USDT", "price": "110.0"},  # stays open
+                    ]
+                else:
+                    resp.json.return_value = {"symbol": params["symbol"], "price": "112.0"}
+            else:
+                resp.json.return_value = []
+            return resp
+
+        async def _run():
+            for sym in ("SYM1USDT", "SYM2USDT", "SYM3USDT"):
+                created = await trader.on_anomaly_alert(
+                    {"symbol": sym, "price": 100.0},
+                    {"action": "顺势轻仓偏多"},
+                )
+                self.assertIsNotNone(created)
+                if sym == "SYM3USDT":
+                    sym3_id = created["id"]
+
+            with patch("anomaly_trader.httpx.AsyncClient.get", side_effect=fake_bulk_http_get):
+                await trader.evaluate_open_positions()
+
+            # N6: 3 missing symbols resolved via a SINGLE bulk ticker/price HTTP call (params=None)
+            self.assertEqual(price_http_calls, [None])
+
+            s = db_mod.SessionLocal()
+            try:
+                by_sym = {r.symbol: r for r in s.query(db_mod.AnomalyTrade).all()}
+                self.assertEqual(by_sym["SYM1USDT"].status, "closed")
+                self.assertEqual(by_sym["SYM1USDT"].close_reason, "stop_loss")
+                self.assertEqual(by_sym["SYM2USDT"].status, "half_closed")
+                self.assertEqual(by_sym["SYM3USDT"].status, "open")
+            finally:
+                s.close()
+
+            return sym3_id
+
+        sym3_id = asyncio.run(_run())
+
+        # Exercise manual close API endpoint -> verifies close + OperationLog recording
+        with TestClient(main_mod.app) as client:
+            headers = self._auth_headers(client)
+            main_mod.app.state.anomaly_trader = trader
+            with patch("anomaly_trader.httpx.AsyncClient.get", side_effect=fake_bulk_http_get):
+                r_close = client.post(f"/api/anomaly-trades/{sym3_id}/close", headers=headers)
+            self.assertEqual(r_close.status_code, 200)
+            self.assertEqual(r_close.json()["trade"]["close_reason"], "manual")
+            self.assertNotIn(sym3_id, trader._last_funding_check)
+
+            s = db_mod.SessionLocal()
+            try:
+                op = (
+                    s.query(db_mod.OperationLog)
+                    .filter(db_mod.OperationLog.log_type == "anomaly_manual_close")
+                    .order_by(db_mod.OperationLog.id.desc())
+                    .first()
+                )
+                self.assertIsNotNone(op)
+                self.assertEqual(op.symbol, "SYM3USDT")
+            finally:
+                s.close()
+
+    def test_n2_subaccount_live_open_tp_half_trailing_and_exchange_sl_reconcile(self):
+        from anomaly_trader import AnomalyAutoTrader
+
+        cm = self._make_cfg_manager(
+            {
+                "anomaly_auto_mode": "both",
+                "anomaly_auto_max_concurrent": "5",
+                "anomaly_auto_vol_spike_ratio": "0",
+                "anomaly_auto_max_pre_24h_amp_pct": "0",
+                "anomaly_sub_binance_key": "sub_key_isolated",
+                "anomaly_sub_binance_secret": "sub_secret_isolated",
+                "binance_key": "main_key_primary",
+            }
+        )
+
+        # Simulated sub-account Binance Futures exchange state
+        ex = MagicMock()
+        ex.markets = {"LIVESYM1USDT": {}, "LIVESYM2USDT": {}}
+        ex.amount_to_precision.side_effect = lambda sym, q: f"{float(q):.4f}"
+        ex.price_to_precision.side_effect = lambda sym, p: f"{float(p):.4f}"
+        ex.fetch_position_mode.return_value = {"hedged": False}
+        ex.set_leverage.return_value = {"leverage": 10}
+
+        pos_qty = {"LIVESYM1USDT": 0.0, "LIVESYM2USDT": 0.0}
+        entry_px = {"LIVESYM1USDT": 100.0, "LIVESYM2USDT": 50.0}
+        sl_orders = {}
+        order_seq = [100]
+        my_trades = {"LIVESYM1USDT": [], "LIVESYM2USDT": []}
+
+        def _next_oid(prefix: str) -> str:
+            order_seq[0] += 1
+            return f"{prefix}_{order_seq[0]}"
+
+        def fake_fetch_positions(symbols=None):
+            syms = symbols or list(pos_qty.keys())
+            return [
+                {
+                    "symbol": s,
+                    "contracts": pos_qty.get(s, 0.0),
+                    "side": "long" if pos_qty.get(s, 0.0) > 0 else None,
+                    "entryPrice": entry_px.get(s, 0.0),
+                    "info": {"symbol": s, "positionAmt": str(pos_qty.get(s, 0.0)), "entryPrice": str(entry_px.get(s, 0.0))},
+                }
+                for s in syms
+            ]
+
+        def fake_market_buy(symbol, qty, params=None):
+            oid = _next_oid("buy")
+            px = entry_px[symbol]
+            pos_qty[symbol] = round(pos_qty.get(symbol, 0.0) + float(qty), 6)
+            fee = round(float(qty) * px * 0.0005, 6)
+            return {
+                "id": oid,
+                "filled": float(qty),
+                "average": px,
+                "price": px,
+                "fee": {"cost": fee, "currency": "USDT"},
+                "info": {"orderId": oid},
+            }
+
+        sell_fill_price = {"LIVESYM1USDT": 200.0, "LIVESYM2USDT": 25.0}
+
+        def fake_market_sell(symbol, qty, params=None):
+            oid = _next_oid("sell")
+            px = sell_fill_price[symbol]
+            pos_qty[symbol] = round(max(0.0, pos_qty.get(symbol, 0.0) - float(qty)), 6)
+            fee = round(float(qty) * px * 0.0005, 6)
+            return {
+                "id": oid,
+                "filled": float(qty),
+                "average": px,
+                "price": px,
+                "fee": {"cost": fee, "currency": "USDT"},
+                "info": {"orderId": oid},
+            }
+
+        def fake_create_order(symbol, order_type, side, qty, price=None, params=None):
+            oid = _next_oid("sl")
+            sl_orders[oid] = {
+                "id": oid,
+                "symbol": symbol,
+                "qty": float(qty),
+                "stopPrice": float((params or {}).get("stopPrice") or 0.0),
+                "status": "open",
+            }
+            return {"id": oid, "status": "open"}
+
+        def fake_cancel_order(order_id, symbol=None, params=None):
+            if order_id in sl_orders:
+                sl_orders[order_id]["status"] = "canceled"
+            return {"id": order_id, "status": "canceled"}
+
+        def fake_fetch_order(order_id, symbol=None, params=None):
+            return sl_orders.get(order_id, {"id": order_id, "status": "open"})
+
+        def fake_fetch_open_orders(symbol=None, params=None):
+            return [
+                {"id": oid, "side": "sell", "reduceOnly": True, "info": {"reduceOnly": "true"}}
+                for oid, od in sl_orders.items()
+                if od["symbol"] == symbol and od["status"] == "open"
+            ]
+
+        def fake_fetch_my_trades(symbol, since=None, limit=500, params=None):
+            rows = my_trades.get(symbol, [])
+            if since is not None:
+                return [r for r in rows if r["timestamp"] >= since][:limit]
+            return rows[-limit:]
+
+        ex.fetch_positions.side_effect = fake_fetch_positions
+        ex.create_market_buy_order.side_effect = fake_market_buy
+        ex.create_market_sell_order.side_effect = fake_market_sell
+        ex.create_order.side_effect = fake_create_order
+        ex.cancel_order.side_effect = fake_cancel_order
+        ex.fetch_order.side_effect = fake_fetch_order
+        ex.fetch_open_orders.side_effect = fake_fetch_open_orders
+        ex.fetch_my_trades.side_effect = fake_fetch_my_trades
+
+        sub_exec = Executor(exchange=ex, config={"trading_mode": "live"}, is_paper=False)
+        mon = MagicMock()
+        mon._latest_ticks = {}
+        trader = AnomalyAutoTrader(cm, anomaly_monitor=mon, sub_executor=sub_exec)
+
+        async def _run():
+            # 1. mode='both' opens BOTH an isolated paper trade AND a live sub-account trade
+            await trader.on_anomaly_alert(
+                {"symbol": "LIVESYM1USDT", "price": 100.0, "amp_pct": 14.0, "net_change_pct": 12.0},
+                {"action": "顺势轻仓偏多"},
+            )
+            s = db_mod.SessionLocal()
+            try:
+                rows = s.query(db_mod.AnomalyTrade).filter_by(symbol="LIVESYM1USDT").all()
+                self.assertEqual({r.mode for r in rows}, {"paper", "live"})
+                live1 = next(r for r in rows if r.mode == "live")
+                live1_id = live1.id
+                orig_sl_oid = live1.sl_order_id
+                self.assertIsNotNone(live1.exchange_order_id)
+                self.assertIsNotNone(orig_sl_oid)
+                self.assertEqual(sl_orders[orig_sl_oid]["status"], "open")
+                self.assertAlmostEqual(pos_qty["LIVESYM1USDT"], 1.0, places=4)
+            finally:
+                s.close()
+
+            # 2. Price doubles to 200 -> partial sell 0.5 on sub-account + breakeven SL (100.5) replaces old SL
+            sell_fill_price["LIVESYM1USDT"] = 200.0
+            mon._latest_ticks["LIVESYM1USDT"] = (200.0, 5_000_000.0, time.time())
+            await trader.evaluate_open_positions()
+
+            s = db_mod.SessionLocal()
+            try:
+                live1 = s.query(db_mod.AnomalyTrade).filter_by(id=live1_id).first()
+                self.assertEqual(live1.status, "half_closed")
+                self.assertAlmostEqual(live1.remaining_qty, 0.5, places=4)
+                self.assertAlmostEqual(pos_qty["LIVESYM1USDT"], 0.5, places=4)
+                self.assertAlmostEqual(live1.stop_loss_price, 100.5, places=4)
+                new_sl_oid = live1.sl_order_id
+                self.assertNotEqual(new_sl_oid, orig_sl_oid)
+                self.assertEqual(sl_orders[orig_sl_oid]["status"], "canceled")
+                self.assertEqual(sl_orders[new_sl_oid]["status"], "open")
+                self.assertAlmostEqual(sl_orders[new_sl_oid]["qty"], 0.5, places=4)
+            finally:
+                s.close()
+
+            # 3. Pullback 28% from peak 200 -> 144 (>= 25% trail_drawdown_pct) -> live trailing_stop closes remaining 0.5
+            sell_fill_price["LIVESYM1USDT"] = 144.0
+            mon._latest_ticks["LIVESYM1USDT"] = (144.0, 5_000_000.0, time.time())
+            await trader.evaluate_open_positions()
+
+            s = db_mod.SessionLocal()
+            try:
+                live1 = s.query(db_mod.AnomalyTrade).filter_by(id=live1_id).first()
+                self.assertEqual(live1.status, "closed")
+                self.assertEqual(live1.close_reason, "trailing_stop")
+                self.assertAlmostEqual(pos_qty["LIVESYM1USDT"], 0.0, places=4)
+                # Gross PnL = 0.5*(200-100) + 0.5*(144-100) = 50 + 22 = 72.0; Fees = 0.05 + 0.05 + 0.036 = 0.136 -> Net = 71.864
+                self.assertAlmostEqual(live1.realized_pnl, 71.864, places=3)
+                self.assertEqual(sl_orders[new_sl_oid]["status"], "canceled")
+            finally:
+                s.close()
+
+            # 4. Exchange-side STOP_MARKET trigger reconciliation on LIVESYM2USDT (wicked to SL between ticks)
+            await trader.on_anomaly_alert(
+                {"symbol": "LIVESYM2USDT", "price": 50.0},
+                {"action": "顺势轻仓偏多"},
+            )
+            s = db_mod.SessionLocal()
+            try:
+                live2 = s.query(db_mod.AnomalyTrade).filter_by(symbol="LIVESYM2USDT", mode="live").first()
+                live2_id = live2.id
+                live2_sl_oid = live2.sl_order_id
+                open2_ms = int(live2.open_time.replace(tzinfo=timezone.utc).timestamp() * 1000)
+            finally:
+                s.close()
+
+            # Simulate Binance triggering the STOP_MARKET order at 24.80 before our next tick (price bounced to 26.0)
+            pos_qty["LIVESYM2USDT"] = 0.0
+            sl_orders[live2_sl_oid]["status"] = "closed"
+            sl_orders[live2_sl_oid]["average"] = 24.80
+            my_trades["LIVESYM2USDT"].append(
+                {
+                    "id": "9001",
+                    "timestamp": open2_ms + 5000,
+                    "side": "sell",
+                    "price": 24.80,
+                    "amount": 2.0,
+                    "fee": {"cost": 0.0248, "currency": "USDT"},
+                    "info": {"id": "9001", "realizedPnl": "-50.40"},
+                }
+            )
+            mon._latest_ticks["LIVESYM2USDT"] = (26.0, 2_000_000.0, time.time())
+            trader._last_live_pos_sync = 0.0  # force exchange position sync
+            await trader.evaluate_open_positions()
+
+            s = db_mod.SessionLocal()
+            try:
+                live2 = s.query(db_mod.AnomalyTrade).filter_by(id=live2_id).first()
+                self.assertEqual(live2.status, "closed")
+                self.assertEqual(live2.close_reason, "stop_loss")
+                self.assertAlmostEqual(live2.exit_price, 24.80, places=4)
+                # Gross = -50.40, open_fee = 0.05, exit_fee = 0.0248 -> Net = -50.4748
+                self.assertAlmostEqual(live2.realized_pnl, -50.4748, places=3)
+            finally:
+                s.close()
+
+        asyncio.run(_run())
+
+
 def tearDownModule():
     db_mod.engine.dispose()
     _TMP_DIR.cleanup()

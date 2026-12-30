@@ -503,6 +503,34 @@ def write_settings(
             elif k in PAPER_SHARED_WRITABLE_KEYS:
                 paper_updates[k] = v
         updates = paper_updates
+    else:
+        touching_anomaly_live = any(
+            k in updates
+            for k in (
+                "anomaly_auto_enabled",
+                "anomaly_auto_mode",
+                "anomaly_sub_binance_key",
+                "anomaly_sub_binance_secret",
+                "binance_key",
+            )
+        )
+        if touching_anomaly_live:
+            merged = {**get_all_settings(db), **updates}
+            sub_k = (merged.get("anomaly_sub_binance_key") or "").strip()
+            sub_s = (merged.get("anomaly_sub_binance_secret") or "").strip()
+            main_k = (merged.get("binance_key") or "").strip()
+            if sub_k and main_k and sub_k == main_k:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="异动子账户 API Key 不能与主账户 API Key 相同，请使用独立子账户",
+                )
+            aa_en = str(merged.get("anomaly_auto_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"}
+            aa_mode = str(merged.get("anomaly_auto_mode", "paper")).strip().lower()
+            if aa_en and aa_mode in {"live", "both"} and (not sub_k or not sub_s):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="开启异动子账户实盘交易前，请先填写独立的子账户 API Key 和 Secret",
+                )
 
     updated = update_settings(db, updates) if updates else get_all_settings(db)
 

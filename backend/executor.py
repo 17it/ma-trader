@@ -1000,6 +1000,146 @@ class Executor:
         )
         return trade
 
+    def partial_close_position(
+        self,
+        trade: dict,
+        close_ratio: float,
+        new_sl: Optional[float],
+        fallback_price: float,
+    ) -> dict:
+        """
+        Partially market-close *close_ratio* (e.g. 0.5) of an open live position and move
+        the protective STOP_MARKET order for the remaining quantity to *new_sl* (e.g. breakeven).
+        Never leaves the remaining contracts without a protective SL on the exchange.
+        """
+        symbol = trade["symbol"]
+        direction = trade.get("direction", "long")
+        orig_sl = float(trade["stop_loss"])
+        target_sl = float(new_sl) if (new_sl is not None and new_sl > 0) else orig_sl
+        sl_order_id = trade.get("sl_order_id")
+
+        if trade.get("is_paper") or self.is_paper or self.exchange is None:
+            live_qty = float(trade["quantity"])
+            closed_qty = live_qty * float(close_ratio)
+            rem_qty = max(0.0, live_qty - closed_qty)
+            fee = round(fallback_price * closed_qty * DEFAULT_FEE_RATE, 6)
+            return {
+                "already_closed_on_exchange": False,
+                "closed_qty": closed_qty,
+                "remaining_qty": rem_qty,
+                "fill_price": float(fallback_price),
+                "fee": fee,
+                "sl_order_id": sl_order_id,
+                "stop_loss": target_sl,
+            }
+
+        pos_info = self.get_position(symbol, direction=direction)
+        if pos_info is not None and pos_info["size"] == 0.0:
+            return {"already_closed_on_exchange": True}
+
+        live_qty = float(pos_info["size"]) if (pos_info and pos_info["size"] > 0) else float(trade["quantity"])
+        part_qty = self._fmt_qty(symbol, live_qty * float(close_ratio))
+        rem_qty = self._fmt_qty(symbol, max(0.0, live_qty - part_qty))
+
+        # Edge case: position is a single minimum lot and cannot be split in half -> still move SL to breakeven
+        if part_qty <= 0 or rem_qty <= 0:
+            sl_res = self.update_stop_loss(
+                symbol, direction, target_sl, live_qty, old_sl_order_id=sl_order_id
+            )
+            return {
+                "already_closed_on_exchange": False,
+                "closed_qty": 0.0,
+                "remaining_qty": live_qty,
+                "fill_price": float(fallback_price),
+                "fee": 0.0,
+                "sl_order_id": sl_res.get("sl_order_id", sl_order_id),
+                "stop_loss": float(sl_res.get("stop_loss") or (target_sl if sl_res.get("updated") else orig_sl)),
+            }
+
+        part_order = None
+        sl_cancelled_for_retry = False
+        try:
+            part_order = self._submit_close_order(symbol, direction, part_qty)
+        except Exception as first_exc:
+            if sl_order_id:
+                logger.warning(
+                    "Partial close failed for %s (%s); cancelling SL %s and retrying...",
+                    symbol, first_exc, sl_order_id,
+                )
+                self._cancel_sl_order(symbol, sl_order_id)
+                sl_cancelled_for_retry = True
+                try:
+                    part_order = self._submit_close_order(symbol, direction, part_qty)
+                except Exception as second_exc:
+                    try:
+                        rearmed = self._place_sl_order(symbol, direction, live_qty, orig_sl)
+                        rearmed_id = rearmed.get("id") if isinstance(rearmed, dict) else None
+                        if rearmed_id:
+                            setattr(second_exc, "rearmed_sl_order_id", rearmed_id)
+                    except Exception as rearm_exc:
+                        logger.critical("Failed to re-arm SL for %s after partial close failure: %s", symbol, rearm_exc)
+                    raise second_exc
+            else:
+                raise first_exc
+
+        filled_part = float(part_order.get("filled") or part_qty) if isinstance(part_order, dict) else part_qty
+        if filled_part <= 0:
+            filled_part = part_qty
+        rem_qty = self._fmt_qty(symbol, max(0.0, live_qty - filled_part))
+        fill_price = (
+            float(part_order.get("average") or part_order.get("price") or fallback_price)
+            if isinstance(part_order, dict)
+            else float(fallback_price)
+        )
+        if fill_price <= 0:
+            fill_price = float(fallback_price)
+        part_fee = self._resolve_order_fee(symbol, part_order)
+
+        active_old_sl_id = None if sl_cancelled_for_retry else sl_order_id
+        final_sl = orig_sl
+        final_sl_id = active_old_sl_id
+
+        if rem_qty > 0:
+            sl_res = self.update_stop_loss(
+                symbol, direction, target_sl, rem_qty, old_sl_order_id=active_old_sl_id
+            )
+            if sl_res.get("updated"):
+                final_sl = float(sl_res.get("stop_loss") or target_sl)
+                final_sl_id = sl_res.get("sl_order_id")
+            elif sl_cancelled_for_retry:
+                # Old SL was cancelled during retry and breakeven SL failed -> restore original SL or emergency close
+                try:
+                    fallback_sl_order = self._place_sl_order(symbol, direction, rem_qty, orig_sl)
+                    final_sl_id = fallback_sl_order.get("id") if isinstance(fallback_sl_order, dict) else None
+                    final_sl = orig_sl
+                except Exception as sl_exc:
+                    logger.error(
+                        "[LIVE] Failed to restore SL after partial close for %s (%s); emergency closing remaining %s!",
+                        symbol, sl_exc, rem_qty,
+                    )
+                    self._emergency_close(symbol, direction, rem_qty)
+                    rem_qty = 0.0
+                    final_sl_id = None
+        else:
+            if active_old_sl_id:
+                self._cancel_sl_order(symbol, active_old_sl_id)
+            self._cancel_all_open_sl_orders(symbol, direction=direction)
+            final_sl_id = None
+
+        logger.info(
+            "[LIVE] Partial closed %s %s closed_qty=%s @ %s rem_qty=%s new_SL=%s (sl_oid=%s)",
+            direction, symbol, filled_part, fill_price, rem_qty, final_sl, final_sl_id,
+        )
+        return {
+            "already_closed_on_exchange": False,
+            "closed_qty": filled_part,
+            "remaining_qty": rem_qty,
+            "fill_price": fill_price,
+            "fee": round(part_fee, 6),
+            "sl_order_id": final_sl_id,
+            "stop_loss": final_sl,
+        }
+
     # ------------------------------------------------------------------
     # Leverage & Account helpers
     # ------------------------------------------------------------------

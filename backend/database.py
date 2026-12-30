@@ -326,6 +326,8 @@ class AnomalyTrade(Base):
     vol_ratio = Column(Float, nullable=True)
     pre_24h_amp_pct = Column(Float, nullable=True)
     entry_note = Column(String, nullable=True)
+    exchange_order_id = Column(String(64), nullable=True)
+    sl_order_id = Column(String(64), nullable=True)
     open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     close_time = Column(DateTime, nullable=True)
 
@@ -679,6 +681,13 @@ def create_tables() -> None:
         user_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
         if "must_change_password" not in user_cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT 0"))
+
+        anom_trade_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(anomaly_trades)")).fetchall()}
+        if anom_trade_cols:
+            if "exchange_order_id" not in anom_trade_cols:
+                conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN exchange_order_id VARCHAR(64)"))
+            if "sl_order_id" not in anom_trade_cols:
+                conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN sl_order_id VARCHAR(64)"))
 
         # Drop the redundant duplicate index (covered by uix_kline_sym_tf_ts)
         conn.execute(text("DROP INDEX IF EXISTS ix_kline_lookup"))

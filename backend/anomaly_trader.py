@@ -17,15 +17,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+import ccxt
 import httpx
 
 from config import ConfigManager
 from data_feed import _normalize_httpx_proxy
-from database import AnomalyTrade, SessionLocal
+from database import AnomalyTrade, SessionLocal, record_operation_log
+from executor import Executor, _clean_symbol
 from notifier import TelegramNotifier, _format_neutral_symbol
 
 logger = logging.getLogger(__name__)
@@ -36,7 +39,13 @@ FUTURES_TICKER_PRICE_URL = "https://fapi.binance.com/fapi/v1/ticker/price"
 TAKER_FEE_RATE = 0.0005  # 0.05% Binance Futures Taker
 _MONITOR_INTERVAL_SEC = 5.0
 _FUNDING_CHECK_INTERVAL_SEC = 600.0  # check funding settlements every 10 minutes
+_FUNDING_TRANSITION_MIN_GAP_SEC = 15.0
 _MOMENTUM_EXHAUSTION_DD_PCT = 10.0   # >=10% pullback from peak counts as momentum fading
+_KLINE_CACHE_TTL_SEC = 45.0
+_KLINE_CONCURRENCY = 4
+_FUNDING_CONCURRENCY = 4
+_PRICE_FALLBACK_CONCURRENCY = 8
+_LIVE_EXCHANGE_SYNC_INTERVAL_SEC = 15.0
 
 
 def _fmt_price(price: float) -> str:
@@ -54,15 +63,87 @@ def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 
 class AnomalyAutoTrader:
-    """Independent anomaly breakout auto-trader (Paper Mode + Sub-account Live guard)."""
+    """Independent anomaly breakout auto-trader (Paper Mode + Dedicated Sub-account Live Mode)."""
 
-    def __init__(self, config: ConfigManager, anomaly_monitor: Any = None):
+    def __init__(
+        self,
+        config: ConfigManager,
+        anomaly_monitor: Any = None,
+        sub_executor: Optional[Executor] = None,
+    ):
         self.config = config
         self.anomaly_monitor = anomaly_monitor
+        self._injected_sub_executor: Optional[Executor] = sub_executor
+        self._sub_executor: Optional[Executor] = sub_executor
+        self._sub_executor_fp: Optional[Tuple[str, str, str]] = None
         self._running: bool = False
         self._monitor_task: Optional[asyncio.Task] = None
         self._entry_lock = asyncio.Lock()
+        self._trade_locks: Dict[int, asyncio.Lock] = {}
         self._last_funding_check: Dict[int, float] = {}
+        self._last_live_pos_sync: float = 0.0
+        self._kline_sem = asyncio.Semaphore(_KLINE_CONCURRENCY)
+        self._funding_sem = asyncio.Semaphore(_FUNDING_CONCURRENCY)
+        self._price_sem = asyncio.Semaphore(_PRICE_FALLBACK_CONCURRENCY)
+        self._kline_cache: Dict[str, Tuple[float, Optional[float], Optional[float]]] = {}
+
+    def _get_trade_lock(self, trade_id: int) -> asyncio.Lock:
+        lock = self._trade_locks.get(trade_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._trade_locks[trade_id] = lock
+        return lock
+
+    def _get_sub_executor(self, cfg: dict, *, warn_symbol: Optional[str] = None) -> Optional[Executor]:
+        """Return a dedicated Binance Futures Executor isolated to the configured sub-account."""
+        if self._injected_sub_executor is not None:
+            return self._injected_sub_executor
+
+        sub_key = (cfg.get("sub_binance_key") or "").strip()
+        sub_secret = (cfg.get("sub_binance_secret") or "").strip()
+        main_key = (cfg.get("main_binance_key") or "").strip()
+
+        if not sub_key or not sub_secret:
+            if warn_symbol:
+                logger.warning(
+                    "[ANOMALY_AUTO] Skip LIVE entry for %s: dedicated sub-account API Key/Secret not configured.",
+                    warn_symbol,
+                )
+            return None
+        if main_key and sub_key == main_key:
+            if warn_symbol:
+                logger.warning(
+                    "[ANOMALY_AUTO] Skip LIVE entry for %s: sub-account API Key must differ from main account!",
+                    warn_symbol,
+                )
+            return None
+
+        proxy = (
+            (cfg.get("proxy") or "").strip()
+            or os.environ.get("HTTP_PROXY", "").strip()
+            or os.environ.get("HTTPS_PROXY", "").strip()
+        )
+        fp = (sub_key, sub_secret, proxy)
+        if self._sub_executor is not None and self._sub_executor_fp == fp:
+            return self._sub_executor
+
+        try:
+            ccxt_cfg: Dict[str, Any] = {
+                "apiKey": sub_key,
+                "secret": sub_secret,
+                "options": {"defaultType": "future"},
+                "enableRateLimit": True,
+                "timeout": 10000,
+            }
+            if proxy:
+                ccxt_cfg["proxies"] = {"http": proxy, "https": proxy}
+            ex = ccxt.binance(ccxt_cfg)
+            self._sub_executor = Executor(exchange=ex, config={"trading_mode": "live"}, is_paper=False)
+            self._sub_executor_fp = fp
+            return self._sub_executor
+        except Exception as exc:
+            logger.error("[ANOMALY_AUTO] Failed to initialize sub-account Binance exchange: %s", exc)
+            return None
 
     def _read_settings(self) -> dict:
         raw = self.config.get_all_cached() if self.config else {}
@@ -147,47 +228,64 @@ class AnomalyAutoTrader:
           - pre_24h_amp_pct: price amplitude of the 23h consolidation window BEFORE the current 1h breakout bar
           - vol_ratio: current 5m quote volume / average 5m quote volume over the prior 23h
         """
-        norm_proxy = _normalize_httpx_proxy(proxy)
-        kwargs: Dict[str, Any] = {"timeout": 2.5}
-        if norm_proxy:
-            kwargs["proxy"] = norm_proxy
+        now_mono = time.monotonic()
+        cached = self._kline_cache.get(symbol)
+        if cached is not None and (now_mono - cached[0]) < _KLINE_CACHE_TTL_SEC:
+            return cached[1], cached[2]
 
-        try:
-            async with httpx.AsyncClient(**kwargs) as client:
-                r1h, r5m = await asyncio.gather(
-                    client.get(FUTURES_KLINES_URL, params={"symbol": symbol, "interval": "1h", "limit": 24}),
-                    client.get(FUTURES_KLINES_URL, params={"symbol": symbol, "interval": "5m", "limit": 2}),
-                    return_exceptions=True,
-                )
-            if isinstance(r1h, Exception) or r1h.status_code != 200:
+        async with self._kline_sem:
+            now_mono = time.monotonic()
+            cached = self._kline_cache.get(symbol)
+            if cached is not None and (now_mono - cached[0]) < _KLINE_CACHE_TTL_SEC:
+                return cached[1], cached[2]
+
+            norm_proxy = _normalize_httpx_proxy(proxy)
+            kwargs: Dict[str, Any] = {"timeout": 2.5}
+            if norm_proxy:
+                kwargs["proxy"] = norm_proxy
+
+            try:
+                async with httpx.AsyncClient(**kwargs) as client:
+                    r1h, r5m = await asyncio.gather(
+                        client.get(FUTURES_KLINES_URL, params={"symbol": symbol, "interval": "1h", "limit": 24}),
+                        client.get(FUTURES_KLINES_URL, params={"symbol": symbol, "interval": "5m", "limit": 2}),
+                        return_exceptions=True,
+                    )
+                if isinstance(r1h, Exception) or r1h.status_code != 200:
+                    return None, None
+                if isinstance(r5m, Exception) or r5m.status_code != 200:
+                    return None, None
+
+                k1h = r1h.json()
+                k5m = r5m.json()
+                if not isinstance(k1h, list) or len(k1h) < 6 or not isinstance(k5m, list) or not k5m:
+                    return None, None
+
+                # Exclude the current breaking 1h bar so we measure the prior consolidation base
+                prior_1h = k1h[:-1]
+                lows = [float(b[3]) for b in prior_1h if float(b[3]) > 0]
+                highs = [float(b[2]) for b in prior_1h if float(b[2]) > 0]
+                qvols = [float(b[7]) for b in prior_1h]
+                if not lows or not highs:
+                    return None, None
+
+                min_l = min(lows)
+                max_h = max(highs)
+                pre_24h_amp_pct = round((max_h - min_l) / min_l * 100.0, 2) if min_l > 0 else None
+
+                avg_5m_qvol = (sum(qvols) / (len(prior_1h) * 12.0)) if prior_1h else 0.0
+                cur_5m_qvol = max(float(b[7]) for b in k5m)
+                vol_ratio = round(cur_5m_qvol / avg_5m_qvol, 2) if avg_5m_qvol > 0 else None
+
+                store_mono = time.monotonic()
+                for k, v in list(self._kline_cache.items()):
+                    if (store_mono - v[0]) >= _KLINE_CACHE_TTL_SEC:
+                        self._kline_cache.pop(k, None)
+                self._kline_cache[symbol] = (store_mono, vol_ratio, pre_24h_amp_pct)
+                return vol_ratio, pre_24h_amp_pct
+            except Exception as exc:
+                logger.debug("Consolidation/volume check failed for %s: %s", symbol, exc)
                 return None, None
-            if isinstance(r5m, Exception) or r5m.status_code != 200:
-                return None, None
-
-            k1h = r1h.json()
-            k5m = r5m.json()
-            if not isinstance(k1h, list) or len(k1h) < 6 or not isinstance(k5m, list) or not k5m:
-                return None, None
-
-            # Exclude the current breaking 1h bar so we measure the prior consolidation base
-            prior_1h = k1h[:-1]
-            lows = [float(b[3]) for b in prior_1h if float(b[3]) > 0]
-            highs = [float(b[2]) for b in prior_1h if float(b[2]) > 0]
-            qvols = [float(b[7]) for b in prior_1h]
-            if not lows or not highs:
-                return None, None
-
-            min_l = min(lows)
-            max_h = max(highs)
-            pre_24h_amp_pct = round((max_h - min_l) / min_l * 100.0, 2) if min_l > 0 else None
-
-            avg_5m_qvol = (sum(qvols) / (len(prior_1h) * 12.0)) if prior_1h else 0.0
-            cur_5m_qvol = max(float(b[7]) for b in k5m)
-            vol_ratio = round(cur_5m_qvol / avg_5m_qvol, 2) if avg_5m_qvol > 0 else None
-            return vol_ratio, pre_24h_amp_pct
-        except Exception as exc:
-            logger.debug("Consolidation/volume check failed for %s: %s", symbol, exc)
-            return None, None
 
     async def on_anomaly_alert(self, item: dict, suggestion: dict) -> Optional[dict]:
         """Entry hook invoked by MarketAnomalyMonitor after suggestion generation."""
@@ -203,6 +301,32 @@ class AnomalyAutoTrader:
         symbol = str(item.get("symbol") or "").upper()
         price = float(item.get("price") or 0.0)
         if not symbol or price <= 0:
+            return None
+
+        run_paper = cfg["mode"] in ("paper", "both")
+        run_live = cfg["mode"] in ("live", "both")
+
+        sub_exec: Optional[Executor] = None
+        if run_live:
+            sub_exec = self._get_sub_executor(cfg, warn_symbol=symbol)
+
+        paper_cfg = dict(cfg)
+        paper_cfg["mode"] = "paper"
+        live_cfg = dict(cfg)
+        live_cfg["mode"] = "live"
+
+        # Fast local DB eligibility check (open mutex, SL cooldown, max concurrent) BEFORE hitting Binance klines REST
+        can_paper = (
+            await asyncio.to_thread(self._can_open_paper_trade_sync, symbol, paper_cfg)
+            if run_paper
+            else False
+        )
+        can_live = (
+            await asyncio.to_thread(self._can_open_paper_trade_sync, symbol, live_cfg)
+            if (run_live and sub_exec is not None)
+            else False
+        )
+        if not can_paper and not can_live:
             return None
 
         # Check consolidation + first volume breakout before acquiring entry lock
@@ -226,51 +350,45 @@ class AnomalyAutoTrader:
                     )
                     return None
 
-        run_paper = cfg["mode"] in ("paper", "both")
-        run_live = cfg["mode"] in ("live", "both")
-
-        # Safety guard for Live Mode: must use dedicated Binance sub-account credentials
-        if run_live:
-            if not cfg["sub_binance_key"] or not cfg["sub_binance_secret"]:
-                logger.warning(
-                    "[ANOMALY_AUTO] Skip LIVE entry for %s: dedicated sub-account API Key/Secret not configured.",
-                    symbol,
-                )
-            elif cfg["main_binance_key"] and cfg["sub_binance_key"] == cfg["main_binance_key"]:
-                logger.warning(
-                    "[ANOMALY_AUTO] Skip LIVE entry for %s: sub-account API Key must differ from main account!",
-                    symbol,
-                )
-            else:
-                logger.warning(
-                    "[ANOMALY_AUTO] Live sub-account order execution is staged behind paper validation; "
-                    "skipping live order for %s while paper continues independently.",
-                    symbol,
-                )
-
-        if not run_paper:
-            return None
-
-        paper_cfg = dict(cfg)
-        paper_cfg["mode"] = "paper"
+        opened_trades: List[dict] = []
         async with self._entry_lock:
-            created = await asyncio.to_thread(
-                self._try_open_paper_trade_sync,
-                symbol,
-                price,
-                paper_cfg,
-                vol_ratio,
-                pre_24h_amp_pct,
-                item,
-                suggestion,
-            )
+            if can_paper:
+                created_paper = await asyncio.to_thread(
+                    self._try_open_paper_trade_sync,
+                    symbol,
+                    price,
+                    paper_cfg,
+                    vol_ratio,
+                    pre_24h_amp_pct,
+                    item,
+                    suggestion,
+                )
+                if created_paper:
+                    opened_trades.append(created_paper)
 
-        if created:
+            if can_live and sub_exec is not None:
+                created_live = await asyncio.to_thread(
+                    self._try_open_live_trade_sync,
+                    symbol,
+                    price,
+                    live_cfg,
+                    sub_exec,
+                    vol_ratio,
+                    pre_24h_amp_pct,
+                    item,
+                    suggestion,
+                )
+                if created_live:
+                    opened_trades.append(created_live)
+
+        for created in opened_trades:
+            entry_p = float(created["entry_price"])
+            mode_label = "子账户实盘" if created["mode"] == "live" else "模拟"
             logger.info(
                 "[ANOMALY_AUTO] OPENED [%s] LONG %s @ %s notional=%.1fU qty=%.4f SL=%s TP_HALF=%s vol_ratio=%sx pre24h_amp=%s%%",
                 created["mode"].upper(),
                 symbol,
-                _fmt_price(price),
+                _fmt_price(entry_p),
                 created["notional_usdt"],
                 created["initial_qty"],
                 _fmt_price(created["stop_loss_price"]),
@@ -282,21 +400,89 @@ class AnomalyAutoTrader:
             tg_msg = (
                 f"🤖 *异动自动交易开多 ({created['mode'].upper()})*\n"
                 f"币种: `{symbol}` | 仓位: `{created['notional_usdt']:.0f} U` ({created['leverage']}x)\n"
-                f"开仓价: `{_fmt_price(price)}` | 数量: `{created['initial_qty']:.4f}`\n"
+                f"开仓价: `{_fmt_price(entry_p)}` | 数量: `{created['initial_qty']:.4f}`\n"
                 f"止损位 (-{cfg['sl_pct']:.0f}%): `{_fmt_price(created['stop_loss_price'])}`\n"
                 f"翻倍出半 (+{cfg['tp_half_pct']:.0f}%): `{_fmt_price(created['tp_half_price'])}`\n"
                 f"起爆特征: 5m量比 `{vol_ratio if vol_ratio is not None else 'N/A'}x` | 前24h振幅 `{pre_24h_amp_pct if pre_24h_amp_pct is not None else 'N/A'}%`"
             )
-            wx_title = f"异动模拟开多: {wx_sym} @ {_fmt_price(price)}"
+            wx_title = f"异动{mode_label}开多: {wx_sym} @ {_fmt_price(entry_p)}"
             wx_content = (
                 f"标的: {wx_sym} ({created['mode'].upper()})\n"
                 f"仓位: {created['notional_usdt']:.0f} U ({created['leverage']}x)\n"
-                f"开仓价: {_fmt_price(price)}\n"
+                f"开仓价: {_fmt_price(entry_p)}\n"
                 f"止损: {_fmt_price(created['stop_loss_price'])} | 翻倍出半: {_fmt_price(created['tp_half_price'])}\n"
                 f"量比: {vol_ratio}x | 前24h振幅: {pre_24h_amp_pct}%"
             )
             await self._send_notice(cfg, tg_msg, wx_title, wx_content)
-        return created
+
+        return opened_trades[-1] if opened_trades else None
+
+    @staticmethod
+    def _is_eligible_to_open(session: Any, symbol: str, cfg: dict) -> bool:
+        mode = cfg["mode"]
+        # 1. Per-symbol open mutex
+        existing = (
+            session.query(AnomalyTrade)
+            .filter(
+                AnomalyTrade.mode == mode,
+                AnomalyTrade.symbol == symbol,
+                AnomalyTrade.status.in_(["open", "half_closed"]),
+            )
+            .first()
+        )
+        if existing is not None:
+            logger.info("[ANOMALY_AUTO] Skip %s: already holding open anomaly position #%d", symbol, existing.id)
+            return False
+
+        # 2. Per-symbol stop-loss cooldown (default 2h)
+        if cfg["sl_cooldown_hours"] > 0:
+            last_sl = (
+                session.query(AnomalyTrade)
+                .filter(
+                    AnomalyTrade.mode == mode,
+                    AnomalyTrade.symbol == symbol,
+                    AnomalyTrade.status == "closed",
+                    AnomalyTrade.close_reason == "stop_loss",
+                )
+                .order_by(AnomalyTrade.close_time.desc(), AnomalyTrade.id.desc())
+                .first()
+            )
+            if last_sl and last_sl.close_time:
+                closed_utc = _ensure_utc(last_sl.close_time)
+                elapsed_h = (datetime.now(timezone.utc) - closed_utc).total_seconds() / 3600.0
+                if elapsed_h < cfg["sl_cooldown_hours"]:
+                    logger.info(
+                        "[ANOMALY_AUTO] Skip %s: in stop-loss cooldown (%.2fh < %.1fh)",
+                        symbol, elapsed_h, cfg["sl_cooldown_hours"],
+                    )
+                    return False
+
+        # 3. Max concurrent open positions (default 8)
+        active_count = (
+            session.query(AnomalyTrade)
+            .filter(
+                AnomalyTrade.mode == mode,
+                AnomalyTrade.status.in_(["open", "half_closed"]),
+            )
+            .count()
+        )
+        if active_count >= cfg["max_concurrent"]:
+            logger.info(
+                "[ANOMALY_AUTO] Skip %s: active positions %d >= max_concurrent %d",
+                symbol, active_count, cfg["max_concurrent"],
+            )
+            return False
+        return True
+
+    def _can_open_paper_trade_sync(self, symbol: str, cfg: dict) -> bool:
+        session = SessionLocal()
+        try:
+            return self._is_eligible_to_open(session, symbol, cfg)
+        except Exception as exc:
+            logger.debug("[ANOMALY_AUTO] Pre-check open eligibility failed for %s: %s", symbol, exc)
+            return True
+        finally:
+            session.close()
 
     def _try_open_paper_trade_sync(
         self,
@@ -310,59 +496,9 @@ class AnomalyAutoTrader:
     ) -> Optional[dict]:
         session = SessionLocal()
         try:
+            if not self._is_eligible_to_open(session, symbol, cfg):
+                return None
             mode = cfg["mode"]
-            # 1. Per-symbol open mutex
-            existing = (
-                session.query(AnomalyTrade)
-                .filter(
-                    AnomalyTrade.mode == mode,
-                    AnomalyTrade.symbol == symbol,
-                    AnomalyTrade.status.in_(["open", "half_closed"]),
-                )
-                .first()
-            )
-            if existing is not None:
-                logger.info("[ANOMALY_AUTO] Skip %s: already holding open anomaly position #%d", symbol, existing.id)
-                return None
-
-            # 2. Per-symbol stop-loss cooldown (default 2h)
-            if cfg["sl_cooldown_hours"] > 0:
-                last_sl = (
-                    session.query(AnomalyTrade)
-                    .filter(
-                        AnomalyTrade.mode == mode,
-                        AnomalyTrade.symbol == symbol,
-                        AnomalyTrade.status == "closed",
-                        AnomalyTrade.close_reason == "stop_loss",
-                    )
-                    .order_by(AnomalyTrade.close_time.desc(), AnomalyTrade.id.desc())
-                    .first()
-                )
-                if last_sl and last_sl.close_time:
-                    closed_utc = _ensure_utc(last_sl.close_time)
-                    elapsed_h = (datetime.now(timezone.utc) - closed_utc).total_seconds() / 3600.0
-                    if elapsed_h < cfg["sl_cooldown_hours"]:
-                        logger.info(
-                            "[ANOMALY_AUTO] Skip %s: in stop-loss cooldown (%.2fh < %.1fh)",
-                            symbol, elapsed_h, cfg["sl_cooldown_hours"],
-                        )
-                        return None
-
-            # 3. Max concurrent open positions (default 8)
-            active_count = (
-                session.query(AnomalyTrade)
-                .filter(
-                    AnomalyTrade.mode == mode,
-                    AnomalyTrade.status.in_(["open", "half_closed"]),
-                )
-                .count()
-            )
-            if active_count >= cfg["max_concurrent"]:
-                logger.info(
-                    "[ANOMALY_AUTO] Skip %s: active positions %d >= max_concurrent %d",
-                    symbol, active_count, cfg["max_concurrent"],
-                )
-                return None
 
             notional = cfg["notional_usdt"]
             qty = notional / price
@@ -413,6 +549,137 @@ class AnomalyAutoTrader:
         finally:
             session.close()
 
+    def _try_open_live_trade_sync(
+        self,
+        symbol: str,
+        price: float,
+        cfg: dict,
+        sub_exec: Executor,
+        vol_ratio: Optional[float],
+        pre_24h_amp_pct: Optional[float],
+        item: dict,
+        suggestion: dict,
+    ) -> Optional[dict]:
+        """Execute a real long entry + protective STOP_MARKET order on the isolated Binance sub-account."""
+        check_session = SessionLocal()
+        try:
+            if not self._is_eligible_to_open(check_session, symbol, cfg):
+                return None
+        finally:
+            check_session.close()
+
+        # Verify sub-account does not already hold an active long position for this symbol on Binance
+        pos = sub_exec.get_position(symbol, direction="long")
+        if pos is not None and pos.get("size", 0.0) > 0:
+            logger.warning(
+                "[ANOMALY_AUTO] Skip LIVE %s: sub-account already holds exchange long position (size=%s)",
+                symbol, pos["size"],
+            )
+            return None
+
+        notional = cfg["notional_usdt"]
+        raw_qty = notional / price
+        target_sl = price * (1.0 - cfg["sl_pct"] / 100.0)
+        target_tp_half = price * (1.0 + cfg["tp_half_pct"] / 100.0)
+
+        try:
+            live_res = sub_exec.open_trade(
+                symbol=symbol,
+                direction="long",
+                entry_price=price,
+                stop_loss=target_sl,
+                take_profit=target_tp_half,
+                quantity=raw_qty,
+                leverage=cfg["leverage"],
+                is_paper=False,
+            )
+        except Exception as exc:
+            logger.error("[ANOMALY_AUTO] Sub-account LIVE open failed for %s: %s", symbol, exc)
+            record_operation_log(
+                log_type="anomaly_live_open_error",
+                title=f"{symbol} 异动子账户开仓失败",
+                message=f"子账户实盘开多失败: {exc}",
+                level="warning",
+                symbol=symbol,
+                mode="live",
+            )
+            return None
+
+        actual_entry = float(live_res.get("entry_price") or price)
+        actual_qty = float(live_res.get("quantity") or raw_qty)
+        actual_sl = float(live_res.get("stop_loss") or target_sl)
+        actual_notional = actual_entry * actual_qty
+        actual_tp_half = actual_entry * (1.0 + cfg["tp_half_pct"] / 100.0)
+        entry_fee = float(live_res.get("entry_fee") or 0.0)
+        ex_oid = str(live_res.get("exchange_order_id") or "") or None
+        sl_oid = str(live_res.get("sl_order_id") or "") or None
+        open_dt = _ensure_utc(live_res.get("open_time")) or datetime.now(timezone.utc)
+        note = (
+            f"5m振幅 {item.get('amp_pct')}% | 净变动 {item.get('net_change_pct')}% | "
+            f"{suggestion.get('action', '')}"
+        )
+
+        session = SessionLocal()
+        try:
+            trade = AnomalyTrade(
+                symbol=symbol,
+                direction="long",
+                mode="live",
+                status="open",
+                notional_usdt=actual_notional,
+                leverage=cfg["leverage"],
+                entry_price=actual_entry,
+                initial_qty=actual_qty,
+                remaining_qty=actual_qty,
+                stop_loss_price=actual_sl,
+                tp_half_price=actual_tp_half,
+                tp_half_done=False,
+                tp_half_pnl=0.0,
+                peak_price=actual_entry,
+                last_price=actual_entry,
+                funding_paid=0.0,
+                high_funding_streak=0,
+                last_funding_ts=open_dt.timestamp(),
+                fee_paid=entry_fee,
+                realized_pnl=-entry_fee,
+                unrealized_pnl=0.0,
+                vol_ratio=vol_ratio,
+                pre_24h_amp_pct=pre_24h_amp_pct,
+                entry_note=note,
+                exchange_order_id=ex_oid,
+                sl_order_id=sl_oid,
+                open_time=open_dt,
+            )
+            session.add(trade)
+            session.commit()
+            session.refresh(trade)
+            serialized = self.serialize_trade(trade)
+        except Exception as db_exc:
+            session.rollback()
+            logger.critical(
+                "[ANOMALY_AUTO] DB persist failed after LIVE open for %s (%s); emergency closing on sub-account!",
+                symbol, db_exc,
+            )
+            if sl_oid:
+                sub_exec._cancel_sl_order(symbol, sl_oid)
+            sub_exec._emergency_close(symbol, "long", actual_qty)
+            return None
+        finally:
+            session.close()
+
+        record_operation_log(
+            log_type="anomaly_live_open",
+            title=f"{symbol} 异动子账户实盘开多",
+            message=(
+                f"成交均价: {actual_entry} | 数量: {actual_qty} ({actual_notional:.1f}U, {cfg['leverage']}x) | "
+                f"交易所止损: {actual_sl} | 翻倍出半: {_fmt_price(actual_tp_half)}"
+            ),
+            level="info",
+            symbol=symbol,
+            mode="live",
+        )
+        return serialized
+
     async def _get_live_price(self, symbol: str, proxy: Optional[str] = None) -> Optional[float]:
         # Prefer zero-cost in-memory tick from MarketAnomalyMonitor
         if self.anomaly_monitor is not None:
@@ -435,6 +702,73 @@ class AnomalyAutoTrader:
         except Exception:
             return None
         return None
+
+    async def _get_live_prices_batch(
+        self, symbols: List[str], proxy: Optional[str] = None
+    ) -> Dict[str, float]:
+        """Resolve live prices via zero-cost memory ticks first, then batch REST fallback."""
+        unique_syms = list(dict.fromkeys(s for s in symbols if s))
+        if not unique_syms:
+            return {}
+
+        prices: Dict[str, float] = {}
+        now_ts = time.time()
+        if self.anomaly_monitor is not None:
+            ticks = getattr(self.anomaly_monitor, "_latest_ticks", None)
+            if isinstance(ticks, dict):
+                for sym in unique_syms:
+                    entry = ticks.get(sym)
+                    if entry:
+                        p, _qvol, recv_ts = entry
+                        if p > 0 and (now_ts - recv_ts) <= 60.0:
+                            prices[sym] = float(p)
+
+        missing = [s for s in unique_syms if s not in prices]
+        if not missing:
+            return prices
+
+        if len(missing) == 1:
+            p = await self._get_live_price(missing[0], proxy)
+            if p is not None and p > 0:
+                prices[missing[0]] = p
+            return prices
+
+        # Batch fetch all Binance Futures ticker prices in a single HTTP request
+        norm_proxy = _normalize_httpx_proxy(proxy)
+        kwargs: Dict[str, Any] = {"timeout": 3.0}
+        if norm_proxy:
+            kwargs["proxy"] = norm_proxy
+        missing_set = set(missing)
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                r = await client.get(FUTURES_TICKER_PRICE_URL)
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, list):
+                        for item in data:
+                            if not isinstance(item, dict):
+                                continue
+                            sym = str(item.get("symbol") or "").upper()
+                            if sym in missing_set:
+                                p = float(item.get("price") or 0.0)
+                                if p > 0:
+                                    prices[sym] = p
+        except Exception as exc:
+            logger.debug("Batch ticker price fetch failed: %s", exc)
+
+        still_missing = [s for s in missing if s not in prices]
+        if still_missing:
+            async def _fetch_one(sym: str) -> Tuple[str, Optional[float]]:
+                async with self._price_sem:
+                    return sym, await self._get_live_price(sym, proxy)
+
+            results = await asyncio.gather(*(_fetch_one(s) for s in still_missing), return_exceptions=True)
+            for res in results:
+                if isinstance(res, tuple):
+                    sym, p = res
+                    if p is not None and p > 0:
+                        prices[sym] = p
+        return prices
 
     async def _fetch_new_funding_events(
         self, symbol: str, since_ts: float, proxy: Optional[str] = None
@@ -469,35 +803,173 @@ class AnomalyAutoTrader:
             except Exception as exc:
                 logger.warning("[ANOMALY_AUTO] Monitor loop error: %s", exc)
 
+    @staticmethod
+    def _fetch_sub_exchange_long_sizes(sub_exec: Executor, symbols: List[str]) -> Optional[Dict[str, float]]:
+        """Batch-query current sub-account long contract sizes on Binance Futures."""
+        if sub_exec.exchange is None or sub_exec.is_paper or not symbols:
+            return None
+        unique_syms = list(dict.fromkeys(symbols))
+        try:
+            sub_exec._ensure_markets()
+            raw_positions = sub_exec.exchange.fetch_positions(unique_syms)
+            sizes: Dict[str, float] = {_clean_symbol(s): 0.0 for s in unique_syms}
+            for p in raw_positions or []:
+                if not isinstance(p, dict):
+                    continue
+                info = p.get("info") if isinstance(p.get("info"), dict) else {}
+                p_sym = _clean_symbol(p.get("symbol") or info.get("symbol", ""))
+                if p_sym not in sizes:
+                    continue
+                raw_amt = info.get("positionAmt")
+                if raw_amt is not None:
+                    amt = float(raw_amt)
+                else:
+                    contracts = float(p.get("contracts") or 0.0)
+                    side_s = str(p.get("side") or "").lower()
+                    amt = -contracts if side_s == "short" else contracts
+                if amt > 0:
+                    sizes[p_sym] = abs(amt)
+            return sizes
+        except Exception as exc:
+            logger.debug("[ANOMALY_AUTO] Batch fetch_positions failed: %s", exc)
+            return None
+
     async def evaluate_open_positions(self) -> None:
         """Evaluate all active anomaly positions for SL, TP-half, funding-exhaustion, and trailing stop."""
         cfg = self._read_settings()
         active_rows = await asyncio.to_thread(self._load_active_trades_sync)
         if not active_rows:
+            self._last_funding_check.clear()
+            self._trade_locks.clear()
             return
 
+        active_ids = {row["id"] for row in active_rows}
+        for cached_id in list(self._last_funding_check.keys()):
+            if cached_id not in active_ids:
+                self._last_funding_check.pop(cached_id, None)
+        for lock_id in list(self._trade_locks.keys()):
+            if lock_id not in active_ids and not self._trade_locks[lock_id].locked():
+                self._trade_locks.pop(lock_id, None)
+
+        prices = await self._get_live_prices_batch(
+            [row["symbol"] for row in active_rows], cfg.get("proxy")
+        )
+
         now_ts = time.time()
+        live_rows = [r for r in active_rows if r.get("mode") == "live"]
+        sub_exec = self._get_sub_executor(cfg) if live_rows else None
+        exchange_closed_tids: set[int] = set()
+        if live_rows and sub_exec is not None:
+            near_sl = any(
+                (prices.get(r["symbol"]) or 0.0) > 0
+                and (prices.get(r["symbol"]) or 0.0) <= r["stop_loss_price"] * 1.02
+                for r in live_rows
+            )
+            if near_sl or (now_ts - self._last_live_pos_sync) >= _LIVE_EXCHANGE_SYNC_INTERVAL_SEC:
+                self._last_live_pos_sync = now_ts
+                live_sizes = await asyncio.to_thread(
+                    self._fetch_sub_exchange_long_sizes,
+                    sub_exec,
+                    [r["symbol"] for r in live_rows],
+                )
+                if isinstance(live_sizes, dict):
+                    for r in live_rows:
+                        clean_s = _clean_symbol(r["symbol"])
+                        if clean_s in live_sizes and live_sizes[clean_s] == 0.0:
+                            exchange_closed_tids.add(r["id"])
+
+        funding_by_tid: Dict[int, List[dict]] = {}
+        due_rows: List[dict] = []
         for row in active_rows:
             tid = row["id"]
-            sym = row["symbol"]
-            price = await self._get_live_price(sym, cfg.get("proxy"))
-            if price is None or price <= 0:
+            price = prices.get(row["symbol"])
+            if (price is None or price <= 0) and tid not in exchange_closed_tids:
+                continue
+            eff_price = price if (price is not None and price > 0) else float(row.get("last_price") or 0.0)
+            since_ts = float(row.get("last_funding_ts") or 0.0)
+            if since_ts <= 0:
+                continue
+            last_chk = self._last_funding_check.get(tid, 0.0)
+            peak_p = max(float(row.get("peak_price") or 0.0), eff_price)
+            dd_pct = ((peak_p - eff_price) / peak_p * 100.0) if peak_p > 0 else 0.0
+            will_transition = (
+                tid in exchange_closed_tids
+                or (row["status"] == "open" and (eff_price <= row["stop_loss_price"] or eff_price >= row["tp_half_price"]))
+                or (
+                    row["status"] == "half_closed"
+                    and (
+                        eff_price <= row["stop_loss_price"]
+                        or dd_pct >= _MOMENTUM_EXHAUSTION_DD_PCT
+                        or dd_pct >= cfg["trail_drawdown_pct"]
+                    )
+                )
+            )
+            if (now_ts - last_chk) >= _FUNDING_CHECK_INTERVAL_SEC or (
+                will_transition and (now_ts - last_chk) >= _FUNDING_TRANSITION_MIN_GAP_SEC
+            ):
+                self._last_funding_check[tid] = now_ts
+                due_rows.append(row)
+
+        if due_rows:
+            async def _fetch_funding_for_row(r: dict) -> Tuple[int, List[dict]]:
+                async with self._funding_sem:
+                    evs = await self._fetch_new_funding_events(
+                        r["symbol"], float(r.get("last_funding_ts") or 0.0), cfg.get("proxy")
+                    )
+                    return r["id"], evs
+
+            fetched = await asyncio.gather(
+                *(_fetch_funding_for_row(r) for r in due_rows),
+                return_exceptions=True,
+            )
+            for item in fetched:
+                if isinstance(item, tuple):
+                    tid, evs = item
+                    funding_by_tid[tid] = evs
+
+        events: List[dict] = []
+        for row in active_rows:
+            tid = row["id"]
+            is_ex_closed = tid in exchange_closed_tids
+            price = prices.get(row["symbol"])
+            if (price is None or price <= 0) and not is_ex_closed:
+                continue
+            eff_price = float(price) if (price is not None and price > 0) else float(row.get("last_price") or 0.0)
+            if eff_price <= 0:
                 continue
 
-            # Fetch new funding settlements periodically for held positions
-            funding_events: List[dict] = []
-            last_chk = self._last_funding_check.get(tid, 0.0)
-            if (now_ts - last_chk) >= _FUNDING_CHECK_INTERVAL_SEC:
-                self._last_funding_check[tid] = now_ts
-                since_ts = float(row.get("last_funding_ts") or 0.0)
-                if since_ts > 0:
-                    funding_events = await self._fetch_new_funding_events(sym, since_ts, cfg.get("proxy"))
-
-            event = await asyncio.to_thread(
-                self._update_single_trade_sync, tid, price, funding_events, cfg
-            )
+            async with self._get_trade_lock(tid):
+                if row.get("mode") == "live":
+                    if sub_exec is None:
+                        continue
+                    event = await asyncio.to_thread(
+                        self._update_live_trade_sync,
+                        tid,
+                        eff_price,
+                        funding_by_tid.get(tid, []),
+                        cfg,
+                        sub_exec,
+                        is_ex_closed,
+                    )
+                else:
+                    event = await asyncio.to_thread(
+                        self._update_single_trade_sync,
+                        tid,
+                        eff_price,
+                        funding_by_tid.get(tid, []),
+                        cfg,
+                    )
             if event:
-                await self._notify_trade_event(event, cfg)
+                if event.get("type") == "closed":
+                    self._last_funding_check.pop(tid, None)
+                    self._trade_locks.pop(tid, None)
+                events.append(event)
+
+        if events:
+            await asyncio.gather(
+                *(self._notify_trade_event(ev, cfg) for ev in events),
+                return_exceptions=True,
+            )
 
     def _load_active_trades_sync(self) -> List[dict]:
         session = SessionLocal()
@@ -511,13 +983,48 @@ class AnomalyAutoTrader:
                 {
                     "id": r.id,
                     "symbol": r.symbol,
+                    "mode": r.mode,
                     "status": r.status,
                     "last_funding_ts": r.last_funding_ts,
+                    "stop_loss_price": float(r.stop_loss_price or 0.0),
+                    "tp_half_price": float(r.tp_half_price or 0.0),
+                    "peak_price": float(r.peak_price or 0.0),
+                    "last_price": float(r.last_price or r.entry_price or 0.0),
                 }
                 for r in rows
             ]
         finally:
             session.close()
+
+    @staticmethod
+    def _apply_funding_events(
+        t: AnomalyTrade, funding_events: List[dict], cfg: dict, fallback_price: float
+    ) -> None:
+        if not funding_events:
+            return
+        tp_half_dt = _ensure_utc(t.tp_half_time) if (t.tp_half_done and t.tp_half_time) else None
+        tp_half_ts = tp_half_dt.timestamp() if tp_half_dt is not None else None
+        sorted_events = sorted(funding_events, key=lambda e: int(e.get("fundingTime") or 0))
+        for ev in sorted_events:
+            ft_ms = int(ev.get("fundingTime") or 0)
+            ft_sec = ft_ms / 1000.0
+            if ft_sec <= (t.last_funding_ts or 0.0):
+                continue
+            rate = float(ev.get("fundingRate") or 0.0)
+            mp = float(ev.get("markPrice") or fallback_price)
+            # Bill against the actual position quantity held at the settlement timestamp
+            if tp_half_ts is not None and ft_sec < tp_half_ts:
+                settled_qty = float(t.initial_qty)
+            else:
+                settled_qty = float(t.remaining_qty)
+            cost = settled_qty * mp * rate  # positive = long pays
+            t.funding_paid = float(t.funding_paid or 0.0) + cost
+            t.realized_pnl = float(t.realized_pnl or 0.0) - cost
+            t.last_funding_ts = ft_sec
+            if (rate * 100.0) >= cfg["high_funding_pct"]:
+                t.high_funding_streak = int(t.high_funding_streak or 0) + 1
+            else:
+                t.high_funding_streak = 0
 
     def _update_single_trade_sync(
         self, trade_id: int, price: float, funding_events: List[dict], cfg: dict
@@ -532,23 +1039,8 @@ class AnomalyAutoTrader:
             if price > t.peak_price:
                 t.peak_price = price
 
-            # Apply any new funding rate settlements
-            for ev in funding_events:
-                ft_ms = int(ev.get("fundingTime") or 0)
-                ft_sec = ft_ms / 1000.0
-                if ft_sec <= (t.last_funding_ts or 0.0):
-                    continue
-                rate = float(ev.get("fundingRate") or 0.0)
-                mp = float(ev.get("markPrice") or price)
-                cost = t.remaining_qty * mp * rate  # positive = long pays
-                t.funding_paid = float(t.funding_paid or 0.0) + cost
-                t.realized_pnl = float(t.realized_pnl or 0.0) - cost
-                t.last_funding_ts = ft_sec
-                if t.status == "half_closed":
-                    if (rate * 100.0) >= cfg["high_funding_pct"]:
-                        t.high_funding_streak = int(t.high_funding_streak or 0) + 1
-                    else:
-                        t.high_funding_streak = 0
+            # Apply any new funding rate settlements with settlement-time quantity accounting
+            self._apply_funding_events(t, funding_events, cfg, price)
 
             t.unrealized_pnl = t.remaining_qty * (price - t.entry_price)
             now_utc = datetime.now(timezone.utc)
@@ -631,47 +1123,385 @@ class AnomalyAutoTrader:
         finally:
             session.close()
 
-    async def close_trade_manually(self, trade_id: int) -> Optional[dict]:
-        """Manually close an open/half_closed anomaly position at current market price."""
-        cfg = self._read_settings()
+    @staticmethod
+    def _evaluate_exit_decision(t: AnomalyTrade, price: float, cfg: dict) -> Tuple[Optional[str], Optional[str]]:
+        """Determine ('tp_half', None) or ('close', reason) or (None, None) for an active trade."""
+        if t.status == "open":
+            if price <= t.stop_loss_price:
+                return "close", "stop_loss"
+            if price >= t.tp_half_price:
+                return "tp_half", None
+            return None, None
+
+        if t.status == "half_closed":
+            dd_pct = ((t.peak_price - price) / t.peak_price * 100.0) if t.peak_price > 0 else 0.0
+            momentum_fading = dd_pct >= _MOMENTUM_EXHAUSTION_DD_PCT
+            funding_exhausted = False
+            if momentum_fading:
+                if int(t.high_funding_streak or 0) >= cfg["high_funding_streak"]:
+                    funding_exhausted = True
+                elif (
+                    t.unrealized_pnl > 0
+                    and float(t.funding_paid or 0.0)
+                    >= t.unrealized_pnl * (cfg["funding_profit_ratio_pct"] / 100.0)
+                ):
+                    funding_exhausted = True
+
+            if funding_exhausted:
+                return "close", "funding_exhaustion_trailing"
+            if dd_pct >= cfg["trail_drawdown_pct"] and price > t.stop_loss_price:
+                return "close", "trailing_stop"
+            if price <= t.stop_loss_price:
+                return "close", "breakeven_stop"
+        return None, None
+
+    def _execute_live_close_and_persist(
+        self,
+        trade_id: int,
+        price: float,
+        reason: str,
+        sub_exec: Executor,
+        *,
+        raise_on_exchange_error: bool = False,
+    ) -> Optional[dict]:
+        """Close (or reconcile already-closed) live sub-account position and update SQLite."""
+        s_read = SessionLocal()
+        try:
+            t = s_read.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+            if not t or t.status == "closed":
+                return None
+            leg_open_dt = (
+                _ensure_utc(t.tp_half_time)
+                if (t.tp_half_done and t.tp_half_time)
+                else _ensure_utc(t.open_time)
+            )
+            recorded_open_fee = 0.0 if t.tp_half_done else float(t.fee_paid or 0.0)
+            trade_dict = {
+                "id": t.id,
+                "symbol": t.symbol,
+                "direction": "long",
+                "entry_price": float(t.entry_price),
+                "stop_loss": float(t.stop_loss_price),
+                "quantity": float(t.remaining_qty),
+                "is_paper": False,
+                "sl_order_id": t.sl_order_id,
+                "entry_fee": recorded_open_fee,
+                "open_time": leg_open_dt,
+                "trailing_active": bool(t.tp_half_done),
+            }
+            tp_half_done = bool(t.tp_half_done)
+        finally:
+            s_read.close()
+
+        try:
+            close_res = sub_exec.close_position(trade_dict, price, reason)
+        except Exception as exc:
+            rearmed_id = getattr(exc, "rearmed_sl_order_id", None)
+            if rearmed_id:
+                s_rearm = SessionLocal()
+                try:
+                    tr = s_rearm.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                    if tr and tr.status != "closed":
+                        tr.sl_order_id = str(rearmed_id)
+                        s_rearm.commit()
+                except Exception:
+                    s_rearm.rollback()
+                finally:
+                    s_rearm.close()
+            logger.error("[ANOMALY_AUTO] Sub-account LIVE close failed for #%d (%s): %s", trade_id, trade_dict["symbol"], exc)
+            if raise_on_exchange_error:
+                raise
+            return None
+
+        s_write = SessionLocal()
+        try:
+            t = s_write.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+            if not t or t.status == "closed":
+                return None
+
+            actual_exit = float(close_res.get("exit_price") or price)
+            leg_net_pnl = float(close_res.get("pnl") or 0.0)
+            leg_total_fee = float(close_res.get("fee") or 0.0)
+
+            if tp_half_done:
+                t.fee_paid = float(t.fee_paid or 0.0) + leg_total_fee
+                t.realized_pnl = float(t.realized_pnl or 0.0) + leg_net_pnl
+            else:
+                # open_fee was already subtracted at open; add it back before applying close_res["pnl"]
+                # (which subtracts final entry_fee + exit_fee, including any recovered entry_fee)
+                t.realized_pnl = float(t.realized_pnl or 0.0) + recorded_open_fee + leg_net_pnl
+                t.fee_paid = leg_total_fee
+
+            if close_res.get("already_closed_on_exchange"):
+                ex_reason = str(close_res.get("close_reason") or "")
+                if ex_reason == "exchange_closed":
+                    final_reason = "exchange_closed"
+                else:
+                    final_reason = "breakeven_stop" if tp_half_done else "stop_loss"
+            else:
+                final_reason = reason
+
+            t.unrealized_pnl = 0.0
+            t.remaining_qty = 0.0
+            t.last_price = actual_exit
+            if actual_exit > t.peak_price:
+                t.peak_price = actual_exit
+            t.exit_price = actual_exit
+            t.status = "closed"
+            t.close_reason = final_reason
+            t.close_time = datetime.now(timezone.utc)
+            s_write.commit()
+            serialized = self.serialize_trade(t)
+        except Exception as exc:
+            s_write.rollback()
+            logger.error("[ANOMALY_AUTO] Persist LIVE close failed for #%d: %s", trade_id, exc)
+            return None
+        finally:
+            s_write.close()
+
+        pnl_val = float(serialized["realized_pnl"])
+        record_operation_log(
+            log_type="anomaly_live_close",
+            title=f"{serialized['symbol']} 异动子账户平仓 ({serialized['close_reason']})",
+            message=(
+                f"异动单 #{trade_id} 实盘平仓 | 入场: {serialized['entry_price']} | "
+                f"出场: {serialized['exit_price']} | 累计净盈亏: {pnl_val:+.2f} U"
+            ),
+            level="success" if pnl_val >= 0 else "warning",
+            symbol=serialized["symbol"],
+            mode="live",
+        )
+        return serialized
+
+    def _update_live_trade_sync(
+        self,
+        trade_id: int,
+        price: float,
+        funding_events: List[dict],
+        cfg: dict,
+        sub_exec: Executor,
+        force_exchange_reconcile: bool = False,
+    ) -> Optional[dict]:
+        """Update a live sub-account anomaly trade without holding DB locks across exchange network calls."""
         session = SessionLocal()
+        action_type: Optional[str] = None
+        close_reason: Optional[str] = None
+        partial_req: Optional[dict] = None
+        be_sl: float = 0.0
         try:
             t = session.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
             if not t or t.status == "closed":
                 return None
-            sym = t.symbol
-            fallback_p = t.last_price
+
+            t.last_price = price
+            if price > t.peak_price:
+                t.peak_price = price
+            self._apply_funding_events(t, funding_events, cfg, price)
+            t.unrealized_pnl = t.remaining_qty * (price - t.entry_price)
+
+            if force_exchange_reconcile:
+                action_type = "close"
+                close_reason = "breakeven_stop" if t.status == "half_closed" else "stop_loss"
+            else:
+                action_type, close_reason = self._evaluate_exit_decision(t, price, cfg)
+
+            if action_type == "tp_half":
+                be_sl = t.entry_price * 1.005
+                partial_req = {
+                    "symbol": t.symbol,
+                    "direction": "long",
+                    "entry_price": float(t.entry_price),
+                    "stop_loss": float(t.stop_loss_price),
+                    "quantity": float(t.remaining_qty),
+                    "is_paper": False,
+                    "sl_order_id": t.sl_order_id,
+                }
+            session.commit()
+        except Exception as exc:
+            session.rollback()
+            logger.warning("[ANOMALY_AUTO] Pre-update LIVE trade #%d failed: %s", trade_id, exc)
+            return None
         finally:
             session.close()
 
-        price = await self._get_live_price(sym, cfg.get("proxy")) or fallback_p
+        if action_type is None:
+            return None
 
-        def _do_close() -> Optional[dict]:
-            s = SessionLocal()
+        if action_type == "tp_half" and partial_req is not None:
             try:
-                t = s.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                part_res = sub_exec.partial_close_position(
+                    partial_req, close_ratio=0.5, new_sl=be_sl, fallback_price=price
+                )
+            except Exception as exc:
+                rearmed_id = getattr(exc, "rearmed_sl_order_id", None)
+                if rearmed_id:
+                    s_rearm = SessionLocal()
+                    try:
+                        tr = s_rearm.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                        if tr and tr.status != "closed":
+                            tr.sl_order_id = str(rearmed_id)
+                            s_rearm.commit()
+                    except Exception:
+                        s_rearm.rollback()
+                    finally:
+                        s_rearm.close()
+                logger.error("[ANOMALY_AUTO] Sub-account LIVE tp_half failed for #%d: %s", trade_id, exc)
+                return None
+
+            if part_res.get("already_closed_on_exchange"):
+                closed = self._execute_live_close_and_persist(trade_id, price, "stop_loss", sub_exec)
+                return {"type": "closed", "trade": closed} if closed else None
+
+            s_tp = SessionLocal()
+            try:
+                t = s_tp.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
                 if not t or t.status == "closed":
                     return None
-                close_fee = t.remaining_qty * price * TAKER_FEE_RATE
-                pnl_gross = t.remaining_qty * (price - t.entry_price)
-                t.fee_paid += close_fee
-                t.realized_pnl += pnl_gross - close_fee
-                t.unrealized_pnl = 0.0
-                t.remaining_qty = 0.0
-                t.last_price = price
-                t.exit_price = price
-                t.status = "closed"
-                t.close_reason = "manual"
-                t.close_time = datetime.now(timezone.utc)
-                s.commit()
-                return self.serialize_trade(t)
-            except Exception:
-                s.rollback()
+                now_utc = datetime.now(timezone.utc)
+                closed_qty = float(part_res.get("closed_qty") or 0.0)
+                rem_qty = float(part_res.get("remaining_qty") or 0.0)
+                fill_p = float(part_res.get("fill_price") or price)
+                part_fee = float(part_res.get("fee") or 0.0)
+                half_gross = closed_qty * (fill_p - t.entry_price)
+                half_net = half_gross - part_fee
+
+                t.fee_paid = float(t.fee_paid or 0.0) + part_fee
+                t.tp_half_done = True
+                t.tp_half_time = now_utc
+                t.tp_half_pnl = half_net
+                t.realized_pnl = float(t.realized_pnl or 0.0) + half_net
+                t.remaining_qty = rem_qty
+                t.stop_loss_price = float(part_res.get("stop_loss") or be_sl)
+                t.sl_order_id = part_res.get("sl_order_id")
+                t.last_price = fill_p
+                if fill_p > t.peak_price:
+                    t.peak_price = fill_p
+
+                if rem_qty <= 0:
+                    t.unrealized_pnl = 0.0
+                    t.exit_price = fill_p
+                    t.status = "closed"
+                    t.close_reason = "tp_half_sl_fail_close"
+                    t.close_time = now_utc
+                    ev_type = "closed"
+                else:
+                    t.unrealized_pnl = rem_qty * (fill_p - t.entry_price)
+                    t.status = "half_closed"
+                    ev_type = "tp_half"
+
+                s_tp.commit()
+                serialized = self.serialize_trade(t)
+            except Exception as exc:
+                s_tp.rollback()
+                logger.error("[ANOMALY_AUTO] Persist LIVE tp_half failed for #%d: %s", trade_id, exc)
                 return None
             finally:
-                s.close()
+                s_tp.close()
 
-        return await asyncio.to_thread(_do_close)
+            record_operation_log(
+                log_type="anomaly_live_tp_half",
+                title=f"{serialized['symbol']} 异动子账户翻倍平半仓",
+                message=(
+                    f"异动单 #{trade_id} 翻倍平半仓 @ {serialized['last_price']} | "
+                    f"已落袋: {serialized['tp_half_pnl']:+.2f} U | 剩余数量: {serialized['remaining_qty']} | "
+                    f"保本止损: {serialized['stop_loss_price']}"
+                ),
+                level="success",
+                symbol=serialized["symbol"],
+                mode="live",
+            )
+            return {"type": ev_type, "trade": serialized}
+
+        if action_type == "close" and close_reason:
+            closed = self._execute_live_close_and_persist(trade_id, price, close_reason, sub_exec)
+            return {"type": "closed", "trade": closed} if closed else None
+
+        return None
+
+    async def close_trade_manually(self, trade_id: int) -> Optional[dict]:
+        """Manually close an open/half_closed anomaly position at current market price."""
+        cfg = self._read_settings()
+        async with self._get_trade_lock(trade_id):
+            session = SessionLocal()
+            try:
+                t = session.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                if not t or t.status == "closed":
+                    self._last_funding_check.pop(trade_id, None)
+                    return None
+                sym = t.symbol
+                trade_mode = t.mode
+                fallback_p = t.last_price
+                since_ts = float(t.last_funding_ts or 0.0)
+            finally:
+                session.close()
+
+            sub_exec: Optional[Executor] = None
+            if trade_mode == "live":
+                sub_exec = self._get_sub_executor(cfg)
+                if sub_exec is None:
+                    raise RuntimeError("未配置有效的异动子账户 API Key/Secret，无法执行实盘平仓")
+
+            if since_ts > 0:
+                live_p, funding_events = await asyncio.gather(
+                    self._get_live_price(sym, cfg.get("proxy")),
+                    self._fetch_new_funding_events(sym, since_ts, cfg.get("proxy")),
+                )
+            else:
+                live_p = await self._get_live_price(sym, cfg.get("proxy"))
+                funding_events = []
+            price = live_p or fallback_p
+
+            if trade_mode == "live" and sub_exec is not None:
+                def _do_live_manual_close() -> Optional[dict]:
+                    if funding_events:
+                        s_f = SessionLocal()
+                        try:
+                            tr = s_f.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                            if tr and tr.status != "closed":
+                                self._apply_funding_events(tr, funding_events, cfg, price)
+                                s_f.commit()
+                        except Exception:
+                            s_f.rollback()
+                        finally:
+                            s_f.close()
+                    return self._execute_live_close_and_persist(
+                        trade_id, price, "manual", sub_exec, raise_on_exchange_error=True
+                    )
+
+                result = await asyncio.to_thread(_do_live_manual_close)
+                if result is not None:
+                    self._last_funding_check.pop(trade_id, None)
+                return result
+
+            def _do_paper_close() -> Optional[dict]:
+                s = SessionLocal()
+                try:
+                    t = s.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                    if not t or t.status == "closed":
+                        return None
+                    self._apply_funding_events(t, funding_events, cfg, price)
+                    close_fee = t.remaining_qty * price * TAKER_FEE_RATE
+                    pnl_gross = t.remaining_qty * (price - t.entry_price)
+                    t.fee_paid += close_fee
+                    t.realized_pnl += pnl_gross - close_fee
+                    t.unrealized_pnl = 0.0
+                    t.remaining_qty = 0.0
+                    t.last_price = price
+                    t.exit_price = price
+                    t.status = "closed"
+                    t.close_reason = "manual"
+                    t.close_time = datetime.now(timezone.utc)
+                    s.commit()
+                    return self.serialize_trade(t)
+                except Exception:
+                    s.rollback()
+                    return None
+                finally:
+                    s.close()
+
+            result = await asyncio.to_thread(_do_paper_close)
+            self._last_funding_check.pop(trade_id, None)
+            return result
 
     async def _notify_trade_event(self, event: dict, cfg: dict) -> None:
         t = event["trade"]
@@ -740,6 +1570,8 @@ class AnomalyAutoTrader:
             "vol_ratio": t.vol_ratio,
             "pre_24h_amp_pct": t.pre_24h_amp_pct,
             "entry_note": t.entry_note,
+            "exchange_order_id": t.exchange_order_id,
+            "sl_order_id": t.sl_order_id,
             "open_time": open_dt.isoformat() if open_dt else None,
             "close_time": close_dt.isoformat() if close_dt else None,
         }

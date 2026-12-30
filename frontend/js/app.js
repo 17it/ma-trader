@@ -2224,7 +2224,7 @@ const AppController = (() => {
   async function clearAnomalyLogs() {
     if (!confirm('确定清空所有异动查询记录吗？此操作不可撤销。')) return;
     try {
-      const res = await fetch('/api/market-anomalies/history/clear', { method: 'POST' });
+      const res = await fetch(`/api/market-anomalies/history/clear?mode=${APP_ENV}&confirm=true`, { method: 'POST' });
       if (res.ok) {
         state.anomalyLogsPage = 1;
         loadAnomalyLogs();
@@ -2254,14 +2254,20 @@ const AppController = (() => {
     const wrEl = document.getElementById('anomalyAutoWinRate');
     const tbody = document.getElementById('anomalyTradesTableBody');
 
-    const activeForEnv = Boolean(
-      data.enabled && (data.mode === 'both' || data.mode === APP_ENV)
-    );
+    const isLiveEnv = APP_ENV === 'live';
+    const modeMatchesEnv = Boolean(data.enabled && (data.mode === 'both' || data.mode === APP_ENV));
+    const needsSubKey = isLiveEnv && modeMatchesEnv && data.live_ready === false;
     if (stBadge) {
-      stBadge.textContent = activeForEnv ? '运行中' : '未启用';
-      stBadge.className = activeForEnv
-        ? 'badge bg-success-subtle text-success border border-success-subtle'
-        : 'badge bg-secondary-subtle text-secondary';
+      if (needsSubKey) {
+        stBadge.textContent = '待配子账户Key';
+        stBadge.className = 'badge bg-warning-subtle text-warning border border-warning-subtle';
+      } else if (modeMatchesEnv) {
+        stBadge.textContent = '运行中';
+        stBadge.className = 'badge bg-success-subtle text-success border border-success-subtle';
+      } else {
+        stBadge.textContent = '未启用';
+        stBadge.className = 'badge bg-secondary-subtle text-secondary';
+      }
     }
     if (slotBadge) {
       slotBadge.textContent = `持仓 ${data.active_count ?? 0} / ${data.max_concurrent ?? 8}`;
@@ -2282,11 +2288,15 @@ const AppController = (() => {
       return;
     }
 
+    const rawSlPct = Number(data.sl_pct);
+    const slPctDisplay = Number.isFinite(rawSlPct) && rawSlPct > 0 ? Number(rawSlPct.toFixed(2)) : 50;
     const reasonLabel = {
-      stop_loss: '止损(-50%)',
+      stop_loss: `止损(-${slPctDisplay}%)`,
       breakeven_stop: '保本止损',
       trailing_stop: '回撤追踪止盈',
       funding_exhaustion_trailing: '高费率+衰减止盈',
+      exchange_closed: '交易所已平仓',
+      tp_half_sl_fail_close: '保本挂单失败平仓',
       manual: '手动平仓'
     };
 
@@ -2311,6 +2321,11 @@ const AppController = (() => {
         ? `<div class="text-secondary" style="font-size:11px;">平 ${_fmtLogTime(t.close_time)}</div>`
         : (t.tp_half_time ? `<div class="text-success" style="font-size:11px;">出半 ${_fmtLogTime(t.tp_half_time)}</div>` : '');
 
+      const fundingPnl = -Number(t.funding_paid || 0);
+      const fundingDisplay = Math.abs(fundingPnl) < 0.005
+        ? '0.00U'
+        : `${fundingPnl > 0 ? '+' : ''}${fundingPnl.toFixed(2)}U`;
+
       return `
         <tr>
           <td class="ps-3 py-2 text-secondary">#${Number(t.id)}</td>
@@ -2334,7 +2349,7 @@ const AppController = (() => {
           </td>
           <td class="py-2 font-monospace small">
             <div>落袋 ${Number(t.tp_half_pnl || 0) >= 0 ? '+' : ''}${Number(t.tp_half_pnl || 0).toFixed(2)}U | 浮 ${Number(t.unrealized_pnl || 0) >= 0 ? '+' : ''}${Number(t.unrealized_pnl || 0).toFixed(2)}U</div>
-            <div class="text-secondary" style="font-size:11px;">费率 -${Number(t.funding_paid || 0).toFixed(2)}U (连高${Number(t.high_funding_streak || 0)}次)</div>
+            <div class="text-secondary" style="font-size:11px;">费率 ${fundingDisplay} (连高${Number(t.high_funding_streak || 0)}次)</div>
           </td>
           <td class="py-2 font-monospace fw-semibold ${pnlCls}">
             <div>${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} U</div>
@@ -2363,7 +2378,7 @@ const AppController = (() => {
     const envLabel = APP_ENV === 'live' ? '实盘' : '模拟盘';
     if (!confirm(`确定清空所有已平仓的异动${envLabel}记录吗？（持仓中的记录不会被删除）`)) return;
     try {
-      const res = await fetch(`/api/anomaly-trades/clear?mode=${APP_ENV}`, { method: 'POST' });
+      const res = await fetch(`/api/anomaly-trades/clear?mode=${APP_ENV}&confirm=true`, { method: 'POST' });
       if (res.ok) loadAnomalyTrades();
     } catch (err) {
       console.error('[App] Clear anomaly trades error:', err);
