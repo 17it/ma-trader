@@ -60,7 +60,15 @@ const AppController = (() => {
     sysLogsPage: 1,
     sysLogsPageSize: 20,
     sysLogsTotal: 0,
-    sysLogsTotalPages: 1
+    sysLogsTotalPages: 1,
+    anomalyLogs: [],
+    anomalyLogsDirFilter: '',
+    anomalyLogsDaysFilter: 30,
+    anomalyLogsKeyword: '',
+    anomalyLogsPage: 1,
+    anomalyLogsPageSize: 20,
+    anomalyLogsTotal: 0,
+    anomalyLogsTotalPages: 1
   };
 
   // ─── Initialization ────────────────────────────────────────────────
@@ -298,6 +306,76 @@ const AppController = (() => {
     if (btnRefreshLogs) btnRefreshLogs.addEventListener('click', loadOperationLogs);
     const btnClearLogs = document.getElementById('btnClearLogs');
     if (btnClearLogs) btnClearLogs.addEventListener('click', clearOperationLogs);
+
+    // Anomaly Logs tab & filters
+    const tabAnomalyLogsLink = document.querySelector('a[href="#tabAnomalyLogs"]');
+    if (tabAnomalyLogsLink) {
+      tabAnomalyLogsLink.addEventListener('shown.bs.tab', loadAnomalyLogs);
+    }
+    const anomalyDirWrap = document.getElementById('anomalyLogsDirFilter');
+    if (anomalyDirWrap) {
+      anomalyDirWrap.querySelectorAll('button[data-anomaly-dir]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.anomalyLogsDirFilter = btn.getAttribute('data-anomaly-dir') || '';
+          state.anomalyLogsPage = 1;
+          anomalyDirWrap.querySelectorAll('button[data-anomaly-dir]').forEach(b => {
+            b.className = (b === btn) ? 'btn btn-primary active' : 'btn btn-outline-secondary';
+          });
+          loadAnomalyLogs();
+        });
+      });
+    }
+    const anomalyDaysSel = document.getElementById('anomalyLogsDaysFilter');
+    if (anomalyDaysSel) {
+      anomalyDaysSel.addEventListener('change', () => {
+        state.anomalyLogsDaysFilter = parseInt(anomalyDaysSel.value, 10) || 0;
+        state.anomalyLogsPage = 1;
+        loadAnomalyLogs();
+      });
+    }
+    const anomalyKwInput = document.getElementById('anomalyLogKeyword');
+    let anomalyKwTimer = null;
+    if (anomalyKwInput) {
+      anomalyKwInput.addEventListener('input', () => {
+        clearTimeout(anomalyKwTimer);
+        anomalyKwTimer = setTimeout(() => {
+          state.anomalyLogsKeyword = anomalyKwInput.value.trim();
+          state.anomalyLogsPage = 1;
+          loadAnomalyLogs();
+        }, 300);
+      });
+      anomalyKwInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          clearTimeout(anomalyKwTimer);
+          state.anomalyLogsKeyword = anomalyKwInput.value.trim();
+          state.anomalyLogsPage = 1;
+          loadAnomalyLogs();
+        }
+      });
+    }
+    const btnSearchAnomalyLogs = document.getElementById('btnSearchAnomalyLogs');
+    if (btnSearchAnomalyLogs) {
+      btnSearchAnomalyLogs.addEventListener('click', () => {
+        state.anomalyLogsKeyword = (document.getElementById('anomalyLogKeyword')?.value || '').trim();
+        state.anomalyLogsPage = 1;
+        loadAnomalyLogs();
+      });
+    }
+    const btnResetAnomalyLogKw = document.getElementById('btnResetAnomalyLogKw');
+    if (btnResetAnomalyLogKw) {
+      btnResetAnomalyLogKw.addEventListener('click', () => {
+        const input = document.getElementById('anomalyLogKeyword');
+        if (input) input.value = '';
+        state.anomalyLogsKeyword = '';
+        state.anomalyLogsPage = 1;
+        loadAnomalyLogs();
+      });
+    }
+    const btnRefreshAnomalyLogs = document.getElementById('btnRefreshAnomalyLogs');
+    if (btnRefreshAnomalyLogs) btnRefreshAnomalyLogs.addEventListener('click', loadAnomalyLogs);
+    const btnClearAnomalyLogs = document.getElementById('btnClearAnomalyLogs');
+    if (btnClearAnomalyLogs) btnClearAnomalyLogs.addEventListener('click', clearAnomalyLogs);
 
     // System Logs tab & filters
     const tabSysLogsLink = document.querySelector('a[href="#tabSystemLogs"]');
@@ -1975,6 +2053,151 @@ const AppController = (() => {
       }
     } catch (err) {
       console.error('[App] Clear logs error:', err);
+    }
+  }
+
+  // ─── Anomaly Logs (persistent market anomaly history with fuzzy search) ─
+  function _fmtAnomalyPrice(p) {
+    const num = Number(p);
+    if (!isFinite(num)) return '—';
+    if (num >= 100) return num.toFixed(2);
+    if (num >= 1) return num.toFixed(4);
+    return num.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') || '0';
+  }
+
+  function _fmtAnomalyUsdt(val) {
+    const num = Number(val);
+    if (!isFinite(num) || num <= 0) return '—';
+    if (num >= 1e8) return (num / 1e8).toFixed(2) + '亿';
+    if (num >= 1e4) return Math.round(num / 1e4) + '万';
+    return Math.round(num).toLocaleString();
+  }
+
+  async function loadAnomalyLogs() {
+    try {
+      let url = `/api/market-anomalies/history?page=${state.anomalyLogsPage}&page_size=${state.anomalyLogsPageSize}&days=${state.anomalyLogsDaysFilter}`;
+      if (state.anomalyLogsDirFilter) {
+        url += `&direction=${encodeURIComponent(state.anomalyLogsDirFilter)}`;
+      }
+      if (state.anomalyLogsKeyword) {
+        url += `&keyword=${encodeURIComponent(state.anomalyLogsKeyword)}`;
+      }
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const data = await res.json();
+      const items = Array.isArray(data?.items) ? data.items : [];
+      state.anomalyLogs = items;
+      state.anomalyLogsTotal = data?.total ?? items.length;
+      state.anomalyLogsPage = data?.page ?? state.anomalyLogsPage;
+      state.anomalyLogsTotalPages = data?.total_pages ?? 1;
+      renderAnomalyLogs(state.anomalyLogs);
+      renderAnomalyLogsPagination();
+    } catch (err) {
+      console.warn('[App] Load anomaly logs error:', err);
+    }
+  }
+
+  function goToAnomalyLogsPage(page) {
+    const target = Math.max(1, Math.min(page, state.anomalyLogsTotalPages || 1));
+    if (target === state.anomalyLogsPage) return;
+    state.anomalyLogsPage = target;
+    loadAnomalyLogs();
+  }
+
+  function renderAnomalyLogsPagination() {
+    if (typeof window.renderTablePagination === 'function') {
+      window.renderTablePagination({
+        infoEl: document.getElementById('anomalyLogsPageInfo'),
+        ulEl: document.getElementById('anomalyLogsPagination'),
+        page: state.anomalyLogsPage || 1,
+        totalPages: state.anomalyLogsTotalPages || 1,
+        pageSize: state.anomalyLogsPageSize,
+        total: state.anomalyLogsTotal ?? 0,
+        onPageChange: goToAnomalyLogsPage
+      });
+    }
+  }
+
+  function renderAnomalyLogs(logs) {
+    const tbody = document.getElementById('anomalyLogsTableBody');
+    const countEl = document.getElementById('anomalyLogCount');
+    if (countEl) countEl.textContent = `共 ${state.anomalyLogsTotal ?? (logs || []).length} 条`;
+    if (!tbody) return;
+
+    if (!logs || logs.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-4">暂无异动记录</td></tr>';
+      return;
+    }
+
+    const kw = state.anomalyLogsKeyword || '';
+    tbody.innerHTML = logs.map(item => {
+      const isUp = item.direction === 'up';
+      const dirBadge = isUp
+        ? '<span class="badge bg-success-subtle text-success border border-success-subtle">急涨</span>'
+        : '<span class="badge bg-danger-subtle text-danger border border-danger-subtle">急跌</span>';
+      const netVal = Number(item.net_change_pct || 0);
+      const netSign = netVal >= 0 ? '+' : '';
+      const netCls = netVal >= 0 ? 'text-success' : 'text-danger';
+      const ampVal = Number(item.amp_pct || 0).toFixed(2);
+      const winMin = item.window_minutes || 5;
+
+      const microParts = [];
+      if (item.basis_pct != null) {
+        const b = Number(item.basis_pct);
+        microParts.push(`基差 ${b >= 0 ? '+' : ''}${b.toFixed(2)}%`);
+      }
+      if (item.funding_pct != null) {
+        const f = Number(item.funding_pct);
+        microParts.push(`费率 ${f >= 0 ? '+' : ''}${f.toFixed(4)}%`);
+      }
+      if (item.oi_usdt != null) {
+        microParts.push(`持仓 ${_fmtAnomalyUsdt(item.oi_usdt)}`);
+      }
+      const microHtml = microParts.length
+        ? `<div class="text-secondary" style="font-size:11px;">${_escapeHtml(microParts.join(' | '))}</div>`
+        : '';
+
+      const actionHtml = item.action
+        ? `<div class="fw-medium">${_highlightKeyword(item.action, kw)}</div>`
+        : '<div class="text-secondary">—</div>';
+      const reasonHtml = item.reason
+        ? `<div class="text-secondary small mt-1">${_highlightKeyword(item.reason, kw)}</div>`
+        : '';
+
+      return `
+        <tr>
+          <td class="ps-3 py-3 text-secondary">#${Number(item.id) || 0}</td>
+          <td class="py-3 text-secondary font-monospace small">${_fmtLogTime(item.created_at)}</td>
+          <td class="py-3 fw-semibold">${_highlightKeyword(item.symbol || '', kw)}</td>
+          <td class="py-3">${dirBadge}</td>
+          <td class="py-3 font-monospace small">
+            <div class="fw-semibold">${_fmtAnomalyPrice(item.price)}</div>
+            <div class="text-secondary" style="font-size:11px;">${_fmtAnomalyPrice(item.win_low)} ~ ${_fmtAnomalyPrice(item.win_high)}</div>
+          </td>
+          <td class="py-3 font-monospace small">
+            <div class="fw-semibold">${winMin}m ${ampVal}%</div>
+            <div class="${netCls}">${netSign}${netVal.toFixed(2)}%</div>
+          </td>
+          <td class="py-3 small">
+            <div>${_fmtAnomalyUsdt(item.quote_vol_24h)} USDT</div>
+            ${microHtml}
+          </td>
+          <td class="pe-3 py-3">${actionHtml}${reasonHtml}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  async function clearAnomalyLogs() {
+    if (!confirm('确定清空所有异动查询记录吗？此操作不可撤销。')) return;
+    try {
+      const res = await fetch('/api/market-anomalies/history/clear', { method: 'POST' });
+      if (res.ok) {
+        state.anomalyLogsPage = 1;
+        loadAnomalyLogs();
+      }
+    } catch (err) {
+      console.error('[App] Clear anomaly logs error:', err);
     }
   }
 

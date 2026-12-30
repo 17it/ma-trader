@@ -25,6 +25,7 @@ from database import (
     SymbolConfig,
     OperationLog,
     SystemLog,
+    MarketAnomalyLog,
     record_operation_log,
     record_system_log,
 )
@@ -1719,3 +1720,84 @@ def get_market_anomalies(request: Request):
         "top_movers": list(getattr(mon, "top_movers", []) or []),
         "recent_alerts": list(getattr(mon, "recent_alerts", []) or []),
     }
+
+
+@router.get("/market-anomalies/history")
+def get_market_anomaly_history(
+    keyword: Optional[str] = Query(None, max_length=100, description="模糊搜索币种、建议方向或逻辑说明"),
+    symbol: Optional[str] = Query(None, description="按币种筛选，如 MAGMAUSDT"),
+    direction: Optional[str] = Query(None, pattern="^(up|down)$"),
+    days: int = Query(30, ge=0, le=365, description="查询最近天数，0 表示不限"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """Query paginated persisted all-market anomaly alert history with fuzzy keyword search."""
+    q = db.query(MarketAnomalyLog)
+    if days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        q = q.filter(MarketAnomalyLog.created_at >= cutoff)
+    if symbol and symbol.strip():
+        q = q.filter(MarketAnomalyLog.symbol.ilike(f"%{symbol.strip()}%"))
+    if direction:
+        q = q.filter(MarketAnomalyLog.direction == direction)
+    if keyword and keyword.strip():
+        kw = f"%{keyword.strip()}%"
+        q = q.filter(
+            or_(
+                MarketAnomalyLog.symbol.ilike(kw),
+                MarketAnomalyLog.trend_label.ilike(kw),
+                MarketAnomalyLog.action.ilike(kw),
+                MarketAnomalyLog.reason.ilike(kw),
+            )
+        )
+    total = q.count()
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    current_page = min(page, total_pages)
+    rows = (
+        q.order_by(MarketAnomalyLog.created_at.desc(), MarketAnomalyLog.id.desc())
+        .offset((current_page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = []
+    for r in rows:
+        dt = r.created_at
+        if dt is not None and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        items.append({
+            "id": r.id,
+            "symbol": r.symbol,
+            "direction": r.direction,
+            "trend_label": r.trend_label,
+            "window_minutes": r.window_minutes,
+            "price": r.price,
+            "win_low": r.win_low,
+            "win_high": r.win_high,
+            "amp_pct": r.amp_pct,
+            "net_change_pct": r.net_change_pct,
+            "quote_vol_24h": r.quote_vol_24h,
+            "basis_pct": r.basis_pct,
+            "funding_pct": r.funding_pct,
+            "oi_usdt": r.oi_usdt,
+            "action": r.action,
+            "reason": r.reason,
+            "created_at": dt.isoformat() if dt else None,
+            "ts": dt.timestamp() if dt else 0.0,
+        })
+    return {
+        "items": items,
+        "total": total,
+        "page": current_page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+@router.delete("/market-anomalies/history")
+@router.post("/market-anomalies/history/clear")
+def clear_market_anomaly_history(db: Session = Depends(get_db)):
+    """Clear persisted market anomaly alert history."""
+    deleted = db.query(MarketAnomalyLog).delete()
+    db.commit()
+    return {"status": "cleared", "deleted": deleted}

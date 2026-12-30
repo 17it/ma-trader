@@ -271,6 +271,129 @@ def record_system_log(
             session.close()
 
 
+class MarketAnomalyLog(Base):
+    """Persistent all-market volatility anomaly alert logs for history review & backtesting."""
+    __tablename__ = "market_anomaly_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    symbol = Column(String(32), nullable=False, index=True)
+    direction = Column(String(16), nullable=False, index=True)  # "up" | "down"
+    trend_label = Column(String(32), nullable=True)
+    window_minutes = Column(Integer, default=5, nullable=False)
+    price = Column(Float, nullable=False)
+    win_low = Column(Float, nullable=False)
+    win_high = Column(Float, nullable=False)
+    amp_pct = Column(Float, nullable=False)
+    net_change_pct = Column(Float, nullable=False)
+    quote_vol_24h = Column(Float, nullable=True)
+    basis_pct = Column(Float, nullable=True)
+    funding_pct = Column(Float, nullable=True)
+    oi_usdt = Column(Float, nullable=True)
+    action = Column(String(160), nullable=True)
+    reason = Column(String, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+
+
+def record_market_anomaly_log(
+    item: dict,
+    *,
+    window_minutes: int = 5,
+    suggestion: dict | None = None,
+    db=None,
+) -> None:
+    """Persist a MarketAnomalyLog entry safely without disrupting alert dispatch."""
+    if not isinstance(item, dict) or not item.get("symbol"):
+        return
+    sug = suggestion if isinstance(suggestion, dict) else (item.get("suggestion") or {})
+    ts_val = item.get("ts")
+    if isinstance(ts_val, (int, float)) and ts_val > 0:
+        created_at = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+    else:
+        created_at = datetime.now(timezone.utc)
+
+    direction = str(item.get("direction") or ("up" if float(item.get("net_change_pct") or 0.0) >= 0 else "down"))
+    own_session = db is None
+    session = SessionLocal() if own_session else db
+    try:
+        entry = MarketAnomalyLog(
+            symbol=str(item["symbol"]).upper(),
+            direction=direction,
+            trend_label=item.get("trend_label"),
+            window_minutes=int(window_minutes or 5),
+            price=float(item.get("price") or 0.0),
+            win_low=float(item.get("win_low") or 0.0),
+            win_high=float(item.get("win_high") or 0.0),
+            amp_pct=float(item.get("amp_pct") or 0.0),
+            net_change_pct=float(item.get("net_change_pct") or 0.0),
+            quote_vol_24h=float(item["quote_vol_24h"]) if item.get("quote_vol_24h") is not None else None,
+            basis_pct=float(sug["basis_pct"]) if sug.get("basis_pct") is not None else None,
+            funding_pct=float(sug["funding_pct"]) if sug.get("funding_pct") is not None else None,
+            oi_usdt=float(sug["oi_usdt"]) if sug.get("oi_usdt") is not None else None,
+            action=str(sug["action"])[:160] if sug.get("action") else None,
+            reason=str(sug["reason"]) if sug.get("reason") else None,
+            created_at=created_at,
+        )
+        session.add(entry)
+        session.commit()
+        if entry.id and entry.id % 200 == 0:
+            session.execute(
+                text("DELETE FROM market_anomaly_logs WHERE id <= :cutoff"),
+                {"cutoff": entry.id - 50_000},
+            )
+            session.commit()
+    except Exception:
+        if own_session:
+            session.rollback()
+    finally:
+        if own_session:
+            session.close()
+
+
+def load_recent_market_anomalies(limit: int = 50, db=None) -> list[dict]:
+    """Load recent persisted anomaly alerts (newest first) to hydrate memory on startup."""
+    own_session = db is None
+    session = SessionLocal() if own_session else db
+    try:
+        rows = (
+            session.query(MarketAnomalyLog)
+            .order_by(MarketAnomalyLog.created_at.desc(), MarketAnomalyLog.id.desc())
+            .limit(max(1, min(int(limit or 50), 500)))
+            .all()
+        )
+        out: list[dict] = []
+        for r in rows:
+            dt = r.created_at
+            if dt is not None and dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            out.append({
+                "id": r.id,
+                "symbol": r.symbol,
+                "price": r.price,
+                "win_low": r.win_low,
+                "win_high": r.win_high,
+                "amp_pct": r.amp_pct,
+                "net_change_pct": r.net_change_pct,
+                "direction": r.direction,
+                "trend_label": r.trend_label,
+                "window_minutes": r.window_minutes,
+                "quote_vol_24h": r.quote_vol_24h,
+                "ts": dt.timestamp() if dt is not None else 0.0,
+                "suggestion": {
+                    "action": r.action,
+                    "reason": r.reason,
+                    "basis_pct": r.basis_pct,
+                    "funding_pct": r.funding_pct,
+                    "oi_usdt": r.oi_usdt,
+                },
+            })
+        return out
+    except Exception:
+        return []
+    finally:
+        if own_session:
+            session.close()
+
+
 class BacktestRun(Base):
     __tablename__ = "backtest_runs"
 

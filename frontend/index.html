@@ -172,6 +172,11 @@
         </a>
       </li>
       <li class="nav-item">
+        <a class="nav-link" data-bs-toggle="tab" href="#tabAnomalyLogs">
+          <i class="fa-solid fa-bolt me-1"></i>异动查询
+        </a>
+      </li>
+      <li class="nav-item">
         <a class="nav-link" data-bs-toggle="tab" href="#tabSystemLogs">
           <i class="fa-solid fa-file-lines me-1"></i>系统日志
         </a>
@@ -1015,6 +1020,74 @@
               <span class="table-pagination-info" id="logsPageInfo">第 1 / 1 页 · 共 0 条 · 每页 20 条</span>
               <nav aria-label="操作日志分页">
                 <ul class="el-pagination" id="logsPagination"></ul>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ══════════ TAB 6.5: ANOMALY LOGS ══════════ -->
+      <div class="tab-pane fade h-100 overflow-auto" id="tabAnomalyLogs">
+        <div class="p-3">
+          <div class="card card-dark">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <span><i class="fa-solid fa-bolt text-warning me-2"></i>异动查询</span>
+                <span class="text-secondary small" id="anomalyLogCount">共 0 条</span>
+                <div class="btn-group btn-group-sm ms-sm-2" role="group" id="anomalyLogsDirFilter">
+                  <button type="button" class="btn btn-primary active" data-anomaly-dir="">全部</button>
+                  <button type="button" class="btn btn-outline-secondary" data-anomaly-dir="up">急涨</button>
+                  <button type="button" class="btn btn-outline-secondary" data-anomaly-dir="down">急跌</button>
+                </div>
+                <select class="form-select form-select-sm" id="anomalyLogsDaysFilter" style="width:auto;">
+                  <option value="7">近 7 天</option>
+                  <option value="30" selected>近 30 天</option>
+                  <option value="90">近 90 天</option>
+                  <option value="0">全部时间</option>
+                </select>
+              </div>
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <div class="input-group input-group-sm" style="width: 280px;">
+                  <span class="input-group-text"><i class="fa-solid fa-magnifying-glass fa-xs"></i></span>
+                  <input type="text" class="form-control" id="anomalyLogKeyword" placeholder="模糊搜索（币种/建议方向/逻辑）" />
+                  <button class="btn btn-outline-secondary" type="button" id="btnResetAnomalyLogKw" title="清除关键字">
+                    <i class="fa-solid fa-xmark"></i>
+                  </button>
+                </div>
+                <button class="btn btn-outline-primary btn-sm" id="btnSearchAnomalyLogs" title="搜索异动记录">
+                  <i class="fa-solid fa-search me-1"></i>筛选
+                </button>
+                <button class="btn btn-outline-secondary btn-sm" id="btnRefreshAnomalyLogs" title="刷新异动记录">
+                  <i class="fa-solid fa-rotate-right me-1"></i>刷新
+                </button>
+                <button class="btn btn-outline-danger btn-sm" id="btnClearAnomalyLogs" title="清空所有异动记录">
+                  <i class="fa-solid fa-trash-can me-1"></i>清空记录
+                </button>
+              </div>
+            </div>
+            <div class="card-body p-0">
+              <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0" id="anomalyLogsTable">
+                  <thead>
+                    <tr>
+                      <th class="ps-3" style="width:68px;">ID</th>
+                      <th style="width:155px;">触发时间</th>
+                      <th style="width:125px;">币种</th>
+                      <th style="width:86px;">方向</th>
+                      <th style="width:165px;">现价 / 窗口区间</th>
+                      <th style="width:135px;">振幅 / 净变动</th>
+                      <th style="width:190px;">24h成交额 / 盘口</th>
+                      <th class="pe-3">建议方向与逻辑</th>
+                    </tr>
+                  </thead>
+                  <tbody id="anomalyLogsTableBody"><!-- filled by app.js --></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="table-pagination-bar">
+              <span class="table-pagination-info" id="anomalyLogsPageInfo">第 1 / 1 页 · 共 0 条 · 每页 20 条</span>
+              <nav aria-label="异动查询分页">
+                <ul class="el-pagination" id="anomalyLogsPagination"></ul>
               </nav>
             </div>
           </div>

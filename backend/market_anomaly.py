@@ -20,6 +20,7 @@ import websockets
 from binance_ws import _WS_SUPPORTS_PROXY, _normalize_ws_proxy
 from config import ConfigManager
 from data_feed import _normalize_httpx_proxy
+from database import load_recent_market_anomalies, record_market_anomaly_log
 from notifier import TelegramNotifier, _format_neutral_symbol
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,12 @@ class MarketAnomalyMonitor:
     def start(self) -> None:
         if self._running:
             return
+        if not self.recent_alerts:
+            try:
+                for row in load_recent_market_anomalies(limit=self.recent_alerts.maxlen or 50):
+                    self.recent_alerts.append(row)
+            except Exception as exc:
+                logger.debug("Failed to hydrate recent_alerts from DB: %s", exc)
         self._running = True
         self._ws_task = asyncio.create_task(self._ws_loop(), name="market-anomaly-ws")
         self._scan_task = asyncio.create_task(self._scan_loop(), name="market-anomaly-scan")
@@ -620,6 +627,39 @@ class MarketAnomalyMonitor:
             trend = "🟢 *急涨*" if is_up else "🔴 *急跌*"
             sign = "+" if item["net_change_pct"] >= 0 else ""
             tg_action_md = _format_tg_action_md(sug["action"])
+
+            # Structured log (captured by systemd journal / stdout) + persistent SQLite storage
+            basis_s = f"{sug['basis_pct']:+.2f}%" if sug.get("basis_pct") is not None else "N/A"
+            fund_s = f"{sug['funding_pct']:+.4f}%" if sug.get("funding_pct") is not None else "N/A"
+            oi_s = _format_usdt_compact(sug["oi_usdt"]) if sug.get("oi_usdt") is not None else "N/A"
+            logger.info(
+                "[ANOMALY_ALERT] %s dir=%s price=%s range=[%s,%s] %dm_amp=%.2f%% net=%s%.2f%% "
+                "vol24h=%s basis=%s funding=%s oi=%s action=%s | reason=%s",
+                item["symbol"],
+                item.get("direction") or ("up" if is_up else "down"),
+                _format_price(item["price"]),
+                _format_price(item["win_low"]),
+                _format_price(item["win_high"]),
+                cfg["window_minutes"],
+                item["amp_pct"],
+                sign,
+                item["net_change_pct"],
+                _format_usdt_compact(item["quote_vol_24h"]),
+                basis_s,
+                fund_s,
+                oi_s,
+                sug.get("action") or "",
+                sug.get("reason") or "",
+            )
+            try:
+                await asyncio.to_thread(
+                    record_market_anomaly_log,
+                    item,
+                    window_minutes=cfg["window_minutes"],
+                    suggestion=sug,
+                )
+            except Exception as exc:
+                logger.warning("Failed to persist anomaly log for %s: %s", item["symbol"], exc)
 
             micro_parts = []
             if sug["basis_pct"] is not None:
