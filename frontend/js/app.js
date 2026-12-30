@@ -2289,14 +2289,16 @@ const AppController = (() => {
     }
 
     const rawSlPct = Number(data.sl_pct);
-    const slPctDisplay = Number.isFinite(rawSlPct) && rawSlPct > 0 ? Number(rawSlPct.toFixed(2)) : 50;
+    const slPctDisplay = Number.isFinite(rawSlPct) && rawSlPct > 0 ? Number(rawSlPct.toFixed(2)) : 45;
     const reasonLabel = {
       stop_loss: `止损(-${slPctDisplay}%)`,
+      liquidation: '交易所强平',
       breakeven_stop: '保本止损',
       trailing_stop: '回撤追踪止盈',
       funding_exhaustion_trailing: '高费率+衰减止盈',
       exchange_closed: '交易所已平仓',
       tp_half_sl_fail_close: '保本挂单失败平仓',
+      sl_repair_failed_close: '止损重挂失败平仓',
       manual: '手动平仓'
     };
 

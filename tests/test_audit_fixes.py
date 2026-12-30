@@ -3569,8 +3569,8 @@ class TestZSixthAuditAnomalyFixes(unittest.TestCase):
             "anomaly_auto_enabled": "1",
             "anomaly_auto_mode": "paper",
             "anomaly_auto_notional_usdt": "100",
-            "anomaly_auto_leverage": "10",
-            "anomaly_auto_sl_pct": "50",
+            "anomaly_auto_leverage": "2",
+            "anomaly_auto_sl_pct": "45",
             "anomaly_auto_tp_half_pct": "100",
             "anomaly_auto_max_concurrent": "2",
             "anomaly_auto_sl_cooldown_hours": "2",
@@ -4013,7 +4013,8 @@ class TestZSixthAuditAnomalyFixes(unittest.TestCase):
         ex.amount_to_precision.side_effect = lambda sym, q: f"{float(q):.4f}"
         ex.price_to_precision.side_effect = lambda sym, p: f"{float(p):.4f}"
         ex.fetch_position_mode.return_value = {"hedged": False}
-        ex.set_leverage.return_value = {"leverage": 10}
+        ex.set_margin_mode.return_value = {"code": 200}
+        ex.set_leverage.return_value = {"leverage": 2}
 
         pos_qty = {"LIVESYM1USDT": 0.0, "LIVESYM2USDT": 0.0}
         entry_px = {"LIVESYM1USDT": 100.0, "LIVESYM2USDT": 50.0}
@@ -4131,6 +4132,7 @@ class TestZSixthAuditAnomalyFixes(unittest.TestCase):
                 self.assertIsNotNone(orig_sl_oid)
                 self.assertEqual(sl_orders[orig_sl_oid]["status"], "open")
                 self.assertAlmostEqual(pos_qty["LIVESYM1USDT"], 1.0, places=4)
+                ex.set_margin_mode.assert_any_call("isolated", "LIVESYM1USDT")
             finally:
                 s.close()
 
@@ -4212,6 +4214,388 @@ class TestZSixthAuditAnomalyFixes(unittest.TestCase):
                 self.assertAlmostEqual(live2.exit_price, 24.80, places=4)
                 # Gross = -50.40, open_fee = 0.05, exit_fee = 0.0248 -> Net = -50.4748
                 self.assertAlmostEqual(live2.realized_pnl, -50.4748, places=3)
+            finally:
+                s.close()
+
+        asyncio.run(_run())
+
+    def test_v2_h1_m1_m2_m3_isolated_sl_cap_key_lock_orphan_adopt_and_sl_repair(self):
+        from anomaly_trader import AnomalyAutoTrader
+
+        # --- H1 & M1 Settings API guards ---
+        with TestClient(main_mod.app) as client:
+            headers = self._auth_headers(client)
+            client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={
+                    "binance_key": "mainAccKey001",
+                    "anomaly_sub_binance_key": "subAccKey001",
+                    "anomaly_sub_binance_secret": "subAccSec001",
+                    "anomaly_auto_leverage": "2",
+                    "anomaly_auto_sl_pct": "45",
+                    "anomaly_auto_enabled": "0",
+                },
+            )
+
+            # H1: 2x isolated max SL is 45%; 50% must be rejected (400), 44% and 45% accepted (200)
+            r_bad_2x = client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={"anomaly_auto_leverage": "2", "anomaly_auto_sl_pct": "50"},
+            )
+            self.assertEqual(r_bad_2x.status_code, 400)
+
+            r_bad_10x = client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={"anomaly_auto_leverage": "10", "anomaly_auto_sl_pct": "12"},
+            )
+            self.assertEqual(r_bad_10x.status_code, 400)
+
+            r_ok_44 = client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={"anomaly_auto_leverage": "2", "anomaly_auto_sl_pct": "44"},
+            )
+            self.assertEqual(r_ok_44.status_code, 200)
+            self.assertEqual(float(r_ok_44.json()["anomaly_auto_sl_pct"]), 44.0)
+
+            # M1-a: Seed an open live AnomalyTrade -> changing sub-account key/secret must be blocked (400)
+            s = db_mod.SessionLocal()
+            try:
+                live_open_row = db_mod.AnomalyTrade(
+                    symbol="LOCKKEYUSDT",
+                    direction="long",
+                    mode="live",
+                    status="open",
+                    notional_usdt=100.0,
+                    leverage=2,
+                    entry_price=10.0,
+                    initial_qty=10.0,
+                    remaining_qty=10.0,
+                    stop_loss_price=5.5,
+                    tp_half_price=20.0,
+                    peak_price=10.0,
+                    last_price=10.0,
+                )
+                s.add(live_open_row)
+                s.commit()
+                lock_row_id = live_open_row.id
+            finally:
+                s.close()
+
+            r_chg_key = client.post(
+                "/api/settings?env=live",
+                headers=headers,
+                json={"anomaly_sub_binance_key": "anotherSubKey999"},
+            )
+            self.assertEqual(r_chg_key.status_code, 400)
+
+            s = db_mod.SessionLocal()
+            try:
+                s.query(db_mod.AnomalyTrade).filter_by(id=lock_row_id).delete()
+                s.commit()
+            finally:
+                s.close()
+
+        # --- Shared mock sub-account exchange for M1-b, H1-liquidation, M2, M3 ---
+        cm = self._make_cfg_manager(
+            {
+                "anomaly_auto_mode": "live",
+                "anomaly_auto_leverage": "2",
+                "anomaly_auto_sl_pct": "45",
+                "anomaly_auto_max_concurrent": "6",
+                "anomaly_auto_vol_spike_ratio": "0",
+                "anomaly_auto_max_pre_24h_amp_pct": "0",
+                "anomaly_sub_binance_key": "subAccKey001",
+                "anomaly_sub_binance_secret": "subAccSec001",
+                "binance_key": "mainAccKey001",
+            }
+        )
+
+        ex = MagicMock()
+        ex.markets = {"M1USDT": {}, "LIQUSDT": {}, "ORPH1USDT": {}, "ORPH2USDT": {}, "M3AUSDT": {}, "M3BUSDT": {}}
+        ex.amount_to_precision.side_effect = lambda sym, q: f"{float(q):.4f}"
+        ex.price_to_precision.side_effect = lambda sym, p: f"{float(p):.4f}"
+        ex.fetch_position_mode.return_value = {"hedged": False}
+        ex.set_margin_mode.return_value = {"code": 200}
+        ex.set_leverage.return_value = {"leverage": 2}
+
+        pos_qty = {k: 0.0 for k in ex.markets}
+        entry_px = {k: 100.0 for k in ex.markets}
+        sell_px = {k: 200.0 for k in ex.markets}
+        sl_orders = {}
+        my_trades = {k: [] for k in ex.markets}
+        seq = [500]
+        fail_sl_create_for = set()
+        pos_fetch_Down_for = set()
+
+        def _oid(p):
+            seq[0] += 1
+            return f"{p}_{seq[0]}"
+
+        def fake_fetch_positions(symbols=None):
+            syms = symbols or list(pos_qty.keys())
+            for s in syms:
+                if s in pos_fetch_Down_for:
+                    raise RuntimeError("network unreachable")
+            return [
+                {
+                    "symbol": s,
+                    "contracts": pos_qty.get(s, 0.0),
+                    "side": "long" if pos_qty.get(s, 0.0) > 0 else None,
+                    "entryPrice": entry_px.get(s, 0.0),
+                    "info": {"symbol": s, "positionAmt": str(pos_qty.get(s, 0.0)), "entryPrice": str(entry_px.get(s, 0.0))},
+                }
+                for s in syms
+            ]
+
+        timeout_after_fill_syms = set()
+
+        def fake_market_buy(symbol, qty, params=None):
+            pos_qty[symbol] = round(pos_qty.get(symbol, 0.0) + float(qty), 6)
+            if symbol in timeout_after_fill_syms:
+                raise TimeoutError("request timed out after matching engine fill")
+            oid = _oid("buy")
+            px = entry_px[symbol]
+            return {
+                "id": oid,
+                "filled": float(qty),
+                "average": px,
+                "price": px,
+                "fee": {"cost": round(float(qty) * px * 0.0005, 6), "currency": "USDT"},
+                "info": {"orderId": oid},
+            }
+
+        def fake_market_sell(symbol, qty, params=None):
+            oid = _oid("sell")
+            px = sell_px[symbol]
+            pos_qty[symbol] = round(max(0.0, pos_qty.get(symbol, 0.0) - float(qty)), 6)
+            return {
+                "id": oid,
+                "filled": float(qty),
+                "average": px,
+                "price": px,
+                "fee": {"cost": round(float(qty) * px * 0.0005, 6), "currency": "USDT"},
+                "info": {"orderId": oid},
+            }
+
+        def fake_create_order(symbol, order_type, side, qty, price=None, params=None):
+            if symbol in fail_sl_create_for:
+                raise RuntimeError("-2021 Order would immediately trigger")
+            oid = _oid("sl")
+            sl_orders[oid] = {
+                "id": oid,
+                "symbol": symbol,
+                "qty": float(qty),
+                "stopPrice": float((params or {}).get("stopPrice") or 0.0),
+                "status": "open",
+            }
+            return {"id": oid, "status": "open"}
+
+        def fake_cancel_order(order_id, symbol=None, params=None):
+            if order_id in sl_orders:
+                sl_orders[order_id]["status"] = "canceled"
+            return {"id": order_id, "status": "canceled"}
+
+        def fake_fetch_order(order_id, symbol=None, params=None):
+            if order_id is None:
+                raise TimeoutError("origClientOrderId lookup timed out")
+            return sl_orders.get(order_id, {"id": order_id, "status": "open"})
+
+        def fake_fetch_my_trades(symbol, since=None, limit=500, params=None):
+            rows = my_trades.get(symbol, [])
+            if since is not None:
+                return [r for r in rows if r["timestamp"] >= since][:limit]
+            return rows[-limit:]
+
+        ex.fetch_positions.side_effect = fake_fetch_positions
+        ex.create_market_buy_order.side_effect = fake_market_buy
+        ex.create_market_sell_order.side_effect = fake_market_sell
+        ex.create_order.side_effect = fake_create_order
+        ex.cancel_order.side_effect = fake_cancel_order
+        ex.fetch_order.side_effect = fake_fetch_order
+        ex.fetch_open_orders.return_value = []
+        ex.fetch_my_trades.side_effect = fake_fetch_my_trades
+
+        sub_exec = Executor(exchange=ex, config={"trading_mode": "live"}, is_paper=False)
+        mon = MagicMock()
+        mon._latest_ticks = {}
+        trader = AnomalyAutoTrader(cm, anomaly_monitor=mon, sub_executor=sub_exec)
+
+        async def _run():
+            # --- M1-b: Unverified position=0 (no SL fill & no closing trade) MUST NOT close DB trade ---
+            m1_tr = await trader.on_anomaly_alert({"symbol": "M1USDT", "price": 100.0}, {"action": "顺势轻仓偏多"})
+            self.assertIsNotNone(m1_tr)
+            m1_id = m1_tr["id"]
+            pos_qty["M1USDT"] = 0.0  # vanishes without SL trigger or closing fill
+            mon._latest_ticks["M1USDT"] = (98.0, 1_000_000.0, time.time())
+            trader._last_live_pos_sync = 0.0
+            await trader.evaluate_open_positions()
+
+            s = db_mod.SessionLocal()
+            try:
+                m1_row = s.query(db_mod.AnomalyTrade).filter_by(id=m1_id).first()
+                self.assertEqual(m1_row.status, "open")  # refused unverified close!
+                unv_log = (
+                    s.query(db_mod.OperationLog)
+                    .filter_by(log_type="anomaly_live_reconcile_unverified", symbol="M1USDT")
+                    .first()
+                )
+                self.assertIsNotNone(unv_log)
+                # Clean up M1USDT for remaining sub-tests
+                s.delete(m1_row)
+                s.commit()
+            finally:
+                s.close()
+
+            # --- H1-3: Liquidation fill ("autoclose-...") reconciles as 'liquidation' and enforces cooldown ---
+            liq_tr = await trader.on_anomaly_alert({"symbol": "LIQUSDT", "price": 100.0}, {"action": "顺势轻仓偏多"})
+            self.assertIsNotNone(liq_tr)
+            liq_id = liq_tr["id"]
+            s = db_mod.SessionLocal()
+            try:
+                liq_row = s.query(db_mod.AnomalyTrade).filter_by(id=liq_id).first()
+                liq_open_ms = int(liq_row.open_time.replace(tzinfo=timezone.utc).timestamp() * 1000)
+                sl_orders[liq_row.sl_order_id]["status"] = "expired"
+            finally:
+                s.close()
+
+            pos_qty["LIQUSDT"] = 0.0
+            my_trades["LIQUSDT"].append(
+                {
+                    "id": "9901",
+                    "timestamp": liq_open_ms + 4000,
+                    "side": "sell",
+                    "price": 51.5,
+                    "amount": 1.0,
+                    "clientOrderId": "autoclose-1700000000",
+                    "fee": {"cost": 0.65, "currency": "USDT"},
+                    "info": {"id": "9901", "realizedPnl": "-48.5", "clientOrderId": "autoclose-1700000000"},
+                }
+            )
+            mon._latest_ticks["LIQUSDT"] = (52.0, 1_000_000.0, time.time())
+            trader._last_live_pos_sync = 0.0
+            await trader.evaluate_open_positions()
+
+            s = db_mod.SessionLocal()
+            try:
+                liq_row = s.query(db_mod.AnomalyTrade).filter_by(id=liq_id).first()
+                self.assertEqual(liq_row.status, "closed")
+                self.assertEqual(liq_row.close_reason, "liquidation")
+            finally:
+                s.close()
+
+            # Immediate re-entry on LIQUSDT must be blocked by stop-loss/liquidation cooldown
+            re_liq = await trader.on_anomaly_alert({"symbol": "LIQUSDT", "price": 52.0}, {"action": "顺势轻仓偏多"})
+            self.assertIsNone(re_liq)
+
+            # --- M2-a: Entry timeout where order actually filled -> adopted with protective SL ---
+            timeout_after_fill_syms.add("ORPH1USDT")
+            adopted = await trader.on_anomaly_alert({"symbol": "ORPH1USDT", "price": 100.0}, {"action": "顺势轻仓偏多"})
+            timeout_after_fill_syms.discard("ORPH1USDT")
+            self.assertIsNotNone(adopted)
+            self.assertEqual(adopted["status"], "open")
+            self.assertIsNotNone(adopted["sl_order_id"])
+            self.assertAlmostEqual(adopted["stop_loss_price"], 55.0, places=4)
+
+            # --- M2-b: Entry timeout + complete network outage -> queued & emergency-closed on recovery ---
+            def buy_and_blackout(symbol, qty, params=None):
+                res = fake_market_buy(symbol, qty, params)
+                return res
+
+            timeout_after_fill_syms.add("ORPH2USDT")
+
+            orig_get_pos = sub_exec.get_position
+            call_cnt = [0]
+
+            def blackout_after_first_get_pos(sym, direction=None):
+                if sym == "ORPH2USDT":
+                    call_cnt[0] += 1
+                    # First call (pre-open check) succeeds (size=0); post-timeout checks fail (None)
+                    if call_cnt[0] >= 2:
+                        return None
+                return orig_get_pos(sym, direction=direction)
+
+            with patch.object(sub_exec, "get_position", side_effect=blackout_after_first_get_pos):
+                res_blackout = await trader.on_anomaly_alert(
+                    {"symbol": "ORPH2USDT", "price": 100.0}, {"action": "顺势轻仓偏多"}
+                )
+            timeout_after_fill_syms.discard("ORPH2USDT")
+            self.assertIsNone(res_blackout)
+            self.assertIn("ORPH2USDT", trader._pending_orphan_symbols)
+            self.assertAlmostEqual(pos_qty["ORPH2USDT"], 1.0, places=4)
+
+            # Next monitor tick when network is back -> pending orphan is automatically emergency-closed!
+            mon._latest_ticks["ORPH1USDT"] = (102.0, 1_000_000.0, time.time())
+            await trader.evaluate_open_positions()
+            self.assertNotIn("ORPH2USDT", trader._pending_orphan_symbols)
+            self.assertAlmostEqual(pos_qty["ORPH2USDT"], 0.0, places=4)
+
+            # --- M3-a: Breakeven SL fails during tp_half -> DB still arms 100.5 & next tick auto-repairs SL ---
+            m3a = await trader.on_anomaly_alert({"symbol": "M3AUSDT", "price": 100.0}, {"action": "顺势轻仓偏多"})
+            self.assertIsNotNone(m3a)
+            m3a_id = m3a["id"]
+            old_m3a_sl = m3a["sl_order_id"]
+
+            fail_sl_create_for.add("M3AUSDT")
+            sell_px["M3AUSDT"] = 200.0
+            mon._latest_ticks["M3AUSDT"] = (200.0, 3_000_000.0, time.time())
+            await trader.evaluate_open_positions()
+
+            s = db_mod.SessionLocal()
+            try:
+                r3a = s.query(db_mod.AnomalyTrade).filter_by(id=m3a_id).first()
+                self.assertEqual(r3a.status, "half_closed")
+                # Local breakeven SL is immediately armed at 100.5 despite exchange SL placement failure!
+                self.assertAlmostEqual(r3a.stop_loss_price, 100.5, places=4)
+                self.assertIn(m3a_id, trader._sl_repair_failures)
+            finally:
+                s.close()
+
+            # Allow SL placement again -> next tick repairs exchange SL to qty=0.5 @ 100.5 and cancels old 1.0 SL
+            fail_sl_create_for.discard("M3AUSDT")
+            mon._latest_ticks["M3AUSDT"] = (195.0, 3_000_000.0, time.time())
+            await trader.evaluate_open_positions()
+
+            s = db_mod.SessionLocal()
+            try:
+                r3a = s.query(db_mod.AnomalyTrade).filter_by(id=m3a_id).first()
+                self.assertNotIn(m3a_id, trader._sl_repair_failures)
+                self.assertNotEqual(r3a.sl_order_id, old_m3a_sl)
+                self.assertEqual(sl_orders[old_m3a_sl]["status"], "canceled")
+                self.assertEqual(sl_orders[r3a.sl_order_id]["status"], "open")
+                self.assertAlmostEqual(sl_orders[r3a.sl_order_id]["qty"], 0.5, places=4)
+                self.assertAlmostEqual(sl_orders[r3a.sl_order_id]["stopPrice"], 100.5, places=4)
+            finally:
+                s.close()
+
+            # --- M3-b: 3 consecutive SL repair failures -> auto-closes remaining position safely ---
+            m3b = await trader.on_anomaly_alert({"symbol": "M3BUSDT", "price": 100.0}, {"action": "顺势轻仓偏多"})
+            self.assertIsNotNone(m3b)
+            m3b_id = m3b["id"]
+            fail_sl_create_for.add("M3BUSDT")
+            sell_px["M3BUSDT"] = 200.0
+            mon._latest_ticks["M3BUSDT"] = (200.0, 3_000_000.0, time.time())
+            # Tick 1: tp_half succeeds, breakeven SL fails (failure count = 1)
+            await trader.evaluate_open_positions()
+            self.assertEqual(trader._sl_repair_failures.get(m3b_id), 1)
+            # Tick 2: repair fails again (failure count = 2)
+            sell_px["M3BUSDT"] = 192.0
+            mon._latest_ticks["M3BUSDT"] = (192.0, 3_000_000.0, time.time())
+            await trader.evaluate_open_positions()
+            self.assertEqual(trader._sl_repair_failures.get(m3b_id), 2)
+            # Tick 3: 3rd failure triggers emergency market close of remaining 0.5 qty!
+            await trader.evaluate_open_positions()
+            self.assertNotIn(m3b_id, trader._sl_repair_failures)
+            self.assertAlmostEqual(pos_qty["M3BUSDT"], 0.0, places=4)
+
+            s = db_mod.SessionLocal()
+            try:
+                r3b = s.query(db_mod.AnomalyTrade).filter_by(id=m3b_id).first()
+                self.assertEqual(r3b.status, "closed")
+                self.assertEqual(r3b.close_reason, "sl_repair_failed_close")
             finally:
                 s.close()
 

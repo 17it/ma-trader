@@ -492,8 +492,8 @@ DEFAULT_SETTINGS = {
     "anomaly_auto_enabled": "0",
     "anomaly_auto_mode": "paper",
     "anomaly_auto_notional_usdt": "100",
-    "anomaly_auto_leverage": "10",
-    "anomaly_auto_sl_pct": "50",
+    "anomaly_auto_leverage": "2",
+    "anomaly_auto_sl_pct": "45",
     "anomaly_auto_tp_half_pct": "100",
     "anomaly_auto_max_concurrent": "8",
     "anomaly_auto_sl_cooldown_hours": "2",
@@ -715,6 +715,13 @@ def create_tables() -> None:
             elif not existing.value and env_val:
                 # If database setting is empty, populate from .env environment variable
                 existing.value = env_val
+
+        # Migrate legacy invalid default pair (10x + 50% SL) to isolated-safe 2x + 45% SL
+        lev_row = db.query(SettingModel).filter(SettingModel.key == "anomaly_auto_leverage").first()
+        sl_row = db.query(SettingModel).filter(SettingModel.key == "anomaly_auto_sl_pct").first()
+        if lev_row and sl_row and (lev_row.value or "").strip() == "10" and (sl_row.value or "").strip() in {"50", "50.0"}:
+            lev_row.value = "2"
+            sl_row.value = "45"
 
         # Seed independent paper settings once from existing live/global settings
         for pkey in ("strategy_mode", "cooldown_bars", "max_daily_loss", "telegram_token", "telegram_chat_id"):

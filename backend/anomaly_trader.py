@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import ccxt
 import httpx
+from sqlalchemy import and_, or_
 
 from config import ConfigManager
 from data_feed import _normalize_httpx_proxy
@@ -46,6 +47,13 @@ _KLINE_CONCURRENCY = 4
 _FUNDING_CONCURRENCY = 4
 _PRICE_FALLBACK_CONCURRENCY = 8
 _LIVE_EXCHANGE_SYNC_INTERVAL_SEC = 15.0
+_MAX_SL_REPAIR_FAILURES = 3
+
+
+def max_anomaly_sl_pct_for_leverage(leverage: int) -> float:
+    """Upper bound on SL % so STOP_MARKET triggers safely ahead of isolated-margin liquidation."""
+    lev = max(1, int(leverage))
+    return min(95.0, round((100.0 / lev) * 0.90, 2))
 
 
 def _fmt_price(price: float) -> str:
@@ -81,6 +89,9 @@ class AnomalyAutoTrader:
         self._entry_lock = asyncio.Lock()
         self._trade_locks: Dict[int, asyncio.Lock] = {}
         self._last_funding_check: Dict[int, float] = {}
+        self._sl_repair_failures: Dict[int, int] = {}
+        self._unverified_zero_alerted: set[int] = set()
+        self._pending_orphan_symbols: Dict[str, float] = {}
         self._last_live_pos_sync: float = 0.0
         self._kline_sem = asyncio.Semaphore(_KLINE_CONCURRENCY)
         self._funding_sem = asyncio.Semaphore(_FUNDING_CONCURRENCY)
@@ -170,8 +181,8 @@ class AnomalyAutoTrader:
             "enabled": enabled,
             "mode": mode,
             "notional_usdt": _num("anomaly_auto_notional_usdt", 100.0, 10.0, 100000.0),
-            "leverage": int(_num("anomaly_auto_leverage", 10, 1, 50)),
-            "sl_pct": _num("anomaly_auto_sl_pct", 50.0, 1.0, 95.0),
+            "leverage": int(_num("anomaly_auto_leverage", 2, 1, 50)),
+            "sl_pct": _num("anomaly_auto_sl_pct", 45.0, 1.0, 95.0),
             "tp_half_pct": _num("anomaly_auto_tp_half_pct", 100.0, 5.0, 2000.0),
             "max_concurrent": int(_num("anomaly_auto_max_concurrent", 8, 1, 50)),
             "sl_cooldown_hours": _num("anomaly_auto_sl_cooldown_hours", 2.0, 0.0, 168.0),
@@ -434,7 +445,7 @@ class AnomalyAutoTrader:
             logger.info("[ANOMALY_AUTO] Skip %s: already holding open anomaly position #%d", symbol, existing.id)
             return False
 
-        # 2. Per-symbol stop-loss cooldown (default 2h)
+        # 2. Per-symbol stop-loss / liquidation / losing external-close cooldown (default 2h)
         if cfg["sl_cooldown_hours"] > 0:
             last_sl = (
                 session.query(AnomalyTrade)
@@ -442,7 +453,13 @@ class AnomalyAutoTrader:
                     AnomalyTrade.mode == mode,
                     AnomalyTrade.symbol == symbol,
                     AnomalyTrade.status == "closed",
-                    AnomalyTrade.close_reason == "stop_loss",
+                    or_(
+                        AnomalyTrade.close_reason.in_(["stop_loss", "liquidation"]),
+                        and_(
+                            AnomalyTrade.close_reason == "exchange_closed",
+                            AnomalyTrade.realized_pnl < 0,
+                        ),
+                    ),
                 )
                 .order_by(AnomalyTrade.close_time.desc(), AnomalyTrade.id.desc())
                 .first()
@@ -480,7 +497,8 @@ class AnomalyAutoTrader:
             return self._is_eligible_to_open(session, symbol, cfg)
         except Exception as exc:
             logger.debug("[ANOMALY_AUTO] Pre-check open eligibility failed for %s: %s", symbol, exc)
-            return True
+            # Fail-closed for live mode, fail-open to locked check for paper
+            return cfg.get("mode") != "live"
         finally:
             session.close()
 
@@ -568,20 +586,38 @@ class AnomalyAutoTrader:
         finally:
             check_session.close()
 
-        # Verify sub-account does not already hold an active long position for this symbol on Binance
+        # Verify sub-account does not already hold an active long position for this symbol on Binance (fail-closed)
         pos = sub_exec.get_position(symbol, direction="long")
-        if pos is not None and pos.get("size", 0.0) > 0:
+        if pos is None:
+            logger.warning(
+                "[ANOMALY_AUTO] Skip LIVE %s: unable to verify sub-account exchange position (fail-closed)",
+                symbol,
+            )
+            return None
+        if pos.get("size", 0.0) > 0:
             logger.warning(
                 "[ANOMALY_AUTO] Skip LIVE %s: sub-account already holds exchange long position (size=%s)",
                 symbol, pos["size"],
             )
             return None
 
+        lev = max(1, int(cfg["leverage"]))
+        max_sl = max_anomaly_sl_pct_for_leverage(lev)
+        live_sl_pct = float(cfg["sl_pct"])
+        if live_sl_pct > max_sl:
+            logger.warning(
+                "[ANOMALY_AUTO] Clamping LIVE SL %% for %s at %dx isolated margin from %.2f%% -> %.2f%%",
+                symbol, lev, live_sl_pct, max_sl,
+            )
+            live_sl_pct = max_sl
+
         notional = cfg["notional_usdt"]
         raw_qty = notional / price
-        target_sl = price * (1.0 - cfg["sl_pct"] / 100.0)
+        target_sl = price * (1.0 - live_sl_pct / 100.0)
         target_tp_half = price * (1.0 + cfg["tp_half_pct"] / 100.0)
 
+        live_res: Optional[dict] = None
+        adopted_orphan = False
         try:
             live_res = sub_exec.open_trade(
                 symbol=symbol,
@@ -590,20 +626,79 @@ class AnomalyAutoTrader:
                 stop_loss=target_sl,
                 take_profit=target_tp_half,
                 quantity=raw_qty,
-                leverage=cfg["leverage"],
+                leverage=lev,
                 is_paper=False,
+                margin_mode="isolated",
             )
         except Exception as exc:
             logger.error("[ANOMALY_AUTO] Sub-account LIVE open failed for %s: %s", symbol, exc)
-            record_operation_log(
-                log_type="anomaly_live_open_error",
-                title=f"{symbol} 异动子账户开仓失败",
-                message=f"子账户实盘开多失败: {exc}",
-                level="warning",
-                symbol=symbol,
-                mode="live",
-            )
-            return None
+            # M2: Check whether the timed-out/failed order actually created an orphan position on Binance
+            post_pos = sub_exec.get_position(symbol, direction="long")
+            if post_pos is None:
+                time.sleep(0.3)
+                post_pos = sub_exec.get_position(symbol, direction="long")
+
+            if post_pos is None:
+                self._pending_orphan_symbols[symbol] = time.time()
+                record_operation_log(
+                    log_type="anomaly_live_orphan_pending",
+                    title=f"{symbol} 异动子账户开仓超时待核查",
+                    message=f"开仓异常且无法立即查询持仓 ({exc})，已加入后续孤儿仓位自动核查清理队列",
+                    level="error",
+                    symbol=symbol,
+                    mode="live",
+                )
+                return None
+
+            orphan_qty = float(post_pos.get("size") or 0.0)
+            if orphan_qty <= 0:
+                record_operation_log(
+                    log_type="anomaly_live_open_error",
+                    title=f"{symbol} 异动子账户开仓失败",
+                    message=f"子账户实盘开多失败（已确认无残留持仓）: {exc}",
+                    level="warning",
+                    symbol=symbol,
+                    mode="live",
+                )
+                return None
+
+            # Orphan position confirmed (>0): attach protective STOP_MARKET and adopt, or emergency close!
+            orphan_entry = float(post_pos.get("entry_price") or price)
+            if orphan_entry <= 0:
+                orphan_entry = price
+            orphan_sl = sub_exec._fmt_price(symbol, orphan_entry * (1.0 - live_sl_pct / 100.0))
+            try:
+                sl_ord = sub_exec._place_sl_order(symbol, "long", orphan_qty, orphan_sl)
+                sl_id_adopted = sl_ord.get("id") if isinstance(sl_ord, dict) else None
+                live_res = {
+                    "entry_price": orphan_entry,
+                    "quantity": orphan_qty,
+                    "stop_loss": orphan_sl,
+                    "entry_fee": 0.0,
+                    "exchange_order_id": None,
+                    "sl_order_id": sl_id_adopted,
+                    "open_time": datetime.now(timezone.utc),
+                }
+                adopted_orphan = True
+                logger.warning(
+                    "[ANOMALY_AUTO] Adopted orphan LIVE position %s qty=%s @ %s with protective SL=%s (sl_oid=%s)",
+                    symbol, orphan_qty, orphan_entry, orphan_sl, sl_id_adopted,
+                )
+            except Exception as sl_exc:
+                logger.error(
+                    "[ANOMALY_AUTO] Failed to attach SL to orphan LIVE position %s (%s); emergency closing!",
+                    symbol, sl_exc,
+                )
+                sub_exec._emergency_close(symbol, "long", orphan_qty)
+                record_operation_log(
+                    log_type="anomaly_live_orphan_closed",
+                    title=f"{symbol} 孤儿仓位补挂止损失败已紧急平仓",
+                    message=f"开仓超时后发现残留多单 qty={orphan_qty}，补挂止损失败 ({sl_exc})，已自动市价平仓",
+                    level="error",
+                    symbol=symbol,
+                    mode="live",
+                )
+                return None
 
         actual_entry = float(live_res.get("entry_price") or price)
         actual_qty = float(live_res.get("quantity") or raw_qty)
@@ -668,13 +763,17 @@ class AnomalyAutoTrader:
             session.close()
 
         record_operation_log(
-            log_type="anomaly_live_open",
-            title=f"{symbol} 异动子账户实盘开多",
+            log_type="anomaly_live_orphan_adopted" if adopted_orphan else "anomaly_live_open",
+            title=(
+                f"{symbol} 开仓超时孤儿仓位已自动补损接管"
+                if adopted_orphan
+                else f"{symbol} 异动子账户实盘开多 (逐仓 {lev}x)"
+            ),
             message=(
-                f"成交均价: {actual_entry} | 数量: {actual_qty} ({actual_notional:.1f}U, {cfg['leverage']}x) | "
+                f"成交均价: {actual_entry} | 数量: {actual_qty} ({actual_notional:.1f}U, 逐仓 {lev}x) | "
                 f"交易所止损: {actual_sl} | 翻倍出半: {_fmt_price(actual_tp_half)}"
             ),
-            level="info",
+            level="warning" if adopted_orphan else "info",
             symbol=symbol,
             mode="live",
         )
@@ -834,12 +933,125 @@ class AnomalyAutoTrader:
             logger.debug("[ANOMALY_AUTO] Batch fetch_positions failed: %s", exc)
             return None
 
+    def _reconcile_pending_orphans_sync(self, sub_exec: Executor) -> List[Tuple[str, float]]:
+        """M2 fallback: once network recovers, emergency-close any unrecorded orphan positions from timed-out opens."""
+        closed_orphans: List[Tuple[str, float]] = []
+        for sym in list(self._pending_orphan_symbols.keys()):
+            pos = sub_exec.get_position(sym, direction="long")
+            if pos is None:
+                continue
+            self._pending_orphan_symbols.pop(sym, None)
+            orphan_qty = float(pos.get("size") or 0.0)
+            if orphan_qty <= 0:
+                continue
+            s = SessionLocal()
+            try:
+                has_active = (
+                    s.query(AnomalyTrade)
+                    .filter(
+                        AnomalyTrade.mode == "live",
+                        AnomalyTrade.symbol == sym,
+                        AnomalyTrade.status.in_(["open", "half_closed"]),
+                    )
+                    .first()
+                    is not None
+                )
+            finally:
+                s.close()
+            if not has_active:
+                sub_exec._cancel_all_open_sl_orders(sym, direction="long")
+                sub_exec._emergency_close(sym, "long", orphan_qty)
+                record_operation_log(
+                    log_type="anomaly_live_orphan_closed",
+                    title=f"{sym} 延迟核查发现孤儿仓位已自动平仓",
+                    message=f"网络恢复后检测到未入库残留多单 qty={orphan_qty}，已自动市价平仓避免裸露风险",
+                    level="error",
+                    symbol=sym,
+                    mode="live",
+                )
+                closed_orphans.append((sym, orphan_qty))
+        return closed_orphans
+
+    def _verify_and_repair_live_sl_sync(
+        self, trade_id: int, eff_price: float, sub_exec: Executor
+    ) -> Optional[dict]:
+        """M3: Ensure exchange STOP_MARKET exists and matches remaining_qty & stop_loss_price; close after 3 failures."""
+        s = SessionLocal()
+        try:
+            t = s.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+            if not t or t.status == "closed" or t.mode != "live":
+                self._sl_repair_failures.pop(trade_id, None)
+                return None
+            sym = t.symbol
+            rem_qty = float(t.remaining_qty or 0.0)
+            sl_price = float(t.stop_loss_price or 0.0)
+            sl_oid = t.sl_order_id
+        finally:
+            s.close()
+
+        if rem_qty <= 0 or sl_price <= 0:
+            return None
+
+        rep = sub_exec.verify_or_repair_sl_order(sym, "long", rem_qty, sl_price, sl_oid)
+        if rep.get("healthy"):
+            self._sl_repair_failures.pop(trade_id, None)
+            if rep.get("repaired"):
+                s_upd = SessionLocal()
+                try:
+                    tr = s_upd.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                    if tr and tr.status != "closed":
+                        tr.sl_order_id = rep.get("sl_order_id")
+                        tr.stop_loss_price = float(rep.get("stop_loss") or tr.stop_loss_price)
+                        s_upd.commit()
+                except Exception:
+                    s_upd.rollback()
+                finally:
+                    s_upd.close()
+                record_operation_log(
+                    log_type="anomaly_live_sl_repaired",
+                    title=f"{sym} 异动实盘止损单已自动重挂同步",
+                    message=f"异动单 #{trade_id} 止损单已同步为 qty={rem_qty} @ {rep.get('stop_loss')} (oid={rep.get('sl_order_id')})",
+                    level="info",
+                    symbol=sym,
+                    mode="live",
+                )
+            return None
+
+        fails = self._sl_repair_failures.get(trade_id, 0) + 1
+        self._sl_repair_failures[trade_id] = fails
+        logger.warning(
+            "[ANOMALY_AUTO] Live SL repair failed (%d/%d) for #%d (%s): %s",
+            fails, _MAX_SL_REPAIR_FAILURES, trade_id, sym, rep.get("error"),
+        )
+        if fails >= _MAX_SL_REPAIR_FAILURES:
+            self._sl_repair_failures.pop(trade_id, None)
+            closed = self._execute_live_close_and_persist(
+                trade_id, eff_price, "sl_repair_failed_close", sub_exec
+            )
+            if closed and not closed.get("_unverified_zero_pos"):
+                return {"type": "closed", "trade": closed}
+        return None
+
     async def evaluate_open_positions(self) -> None:
         """Evaluate all active anomaly positions for SL, TP-half, funding-exhaustion, and trailing stop."""
         cfg = self._read_settings()
+        if self._pending_orphan_symbols:
+            orphan_exec = self._get_sub_executor(cfg)
+            if orphan_exec is not None:
+                closed_orphans = await asyncio.to_thread(self._reconcile_pending_orphans_sync, orphan_exec)
+                for sym, o_qty in closed_orphans:
+                    await self._send_notice(
+                        cfg,
+                        f"⚠️ *异动子账户孤儿仓位已自动平仓*\n币种: `{sym}` | 数量: `{o_qty}`\n原因: 开仓请求超时后网络恢复，检测到未入库多单已自动市价清理",
+                        f"异动孤儿仓位清理: {_format_neutral_symbol(sym)}",
+                        f"币种: {_format_neutral_symbol(sym)} 数量 {o_qty} 已自动市价平仓",
+                    )
+
         active_rows = await asyncio.to_thread(self._load_active_trades_sync)
         if not active_rows:
             self._last_funding_check.clear()
+            self._sl_repair_failures.clear()
+            self._unverified_zero_alerted.clear()
             self._trade_locks.clear()
             return
 
@@ -847,6 +1059,10 @@ class AnomalyAutoTrader:
         for cached_id in list(self._last_funding_check.keys()):
             if cached_id not in active_ids:
                 self._last_funding_check.pop(cached_id, None)
+        for rep_id in list(self._sl_repair_failures.keys()):
+            if rep_id not in active_ids:
+                self._sl_repair_failures.pop(rep_id, None)
+        self._unverified_zero_alerted.intersection_update(active_ids)
         for lock_id in list(self._trade_locks.keys()):
             if lock_id not in active_ids and not self._trade_locks[lock_id].locked():
                 self._trade_locks.pop(lock_id, None)
@@ -859,6 +1075,7 @@ class AnomalyAutoTrader:
         live_rows = [r for r in active_rows if r.get("mode") == "live"]
         sub_exec = self._get_sub_executor(cfg) if live_rows else None
         exchange_closed_tids: set[int] = set()
+        did_periodic_live_sync = False
         if live_rows and sub_exec is not None:
             near_sl = any(
                 (prices.get(r["symbol"]) or 0.0) > 0
@@ -866,6 +1083,7 @@ class AnomalyAutoTrader:
                 for r in live_rows
             )
             if near_sl or (now_ts - self._last_live_pos_sync) >= _LIVE_EXCHANGE_SYNC_INTERVAL_SEC:
+                did_periodic_live_sync = True
                 self._last_live_pos_sync = now_ts
                 live_sizes = await asyncio.to_thread(
                     self._fetch_sub_exchange_long_sizes,
@@ -875,8 +1093,11 @@ class AnomalyAutoTrader:
                 if isinstance(live_sizes, dict):
                     for r in live_rows:
                         clean_s = _clean_symbol(r["symbol"])
-                        if clean_s in live_sizes and live_sizes[clean_s] == 0.0:
-                            exchange_closed_tids.add(r["id"])
+                        if clean_s in live_sizes:
+                            if live_sizes[clean_s] == 0.0:
+                                exchange_closed_tids.add(r["id"])
+                            else:
+                                self._unverified_zero_alerted.discard(r["id"])
 
         funding_by_tid: Dict[int, List[dict]] = {}
         due_rows: List[dict] = []
@@ -951,6 +1172,17 @@ class AnomalyAutoTrader:
                         sub_exec,
                         is_ex_closed,
                     )
+                    if (
+                        event is None
+                        and not is_ex_closed
+                        and (did_periodic_live_sync or tid in self._sl_repair_failures)
+                    ):
+                        event = await asyncio.to_thread(
+                            self._verify_and_repair_live_sl_sync,
+                            tid,
+                            eff_price,
+                            sub_exec,
+                        )
                 else:
                     event = await asyncio.to_thread(
                         self._update_single_trade_sync,
@@ -962,6 +1194,8 @@ class AnomalyAutoTrader:
             if event:
                 if event.get("type") == "closed":
                     self._last_funding_check.pop(tid, None)
+                    self._sl_repair_failures.pop(tid, None)
+                    self._unverified_zero_alerted.discard(tid)
                     self._trade_locks.pop(tid, None)
                 events.append(event)
 
@@ -1162,6 +1396,7 @@ class AnomalyAutoTrader:
         reason: str,
         sub_exec: Executor,
         *,
+        is_passive_reconcile: bool = False,
         raise_on_exchange_error: bool = False,
     ) -> Optional[dict]:
         """Close (or reconcile already-closed) live sub-account position and update SQLite."""
@@ -1213,6 +1448,36 @@ class AnomalyAutoTrader:
                 raise
             return None
 
+        # M1: Never fabricate a passive close when exchange position=0 has zero order/fill evidence
+        if (
+            is_passive_reconcile
+            and close_res.get("already_closed_on_exchange")
+            and not close_res.get("has_close_evidence")
+        ):
+            logger.error(
+                "[ANOMALY_AUTO] Refusing unverified passive close for #%d (%s): position=0 but no SL trigger or closing fill found!",
+                trade_id, trade_dict["symbol"],
+            )
+            if trade_id not in self._unverified_zero_alerted:
+                self._unverified_zero_alerted.add(trade_id)
+                record_operation_log(
+                    log_type="anomaly_live_reconcile_unverified",
+                    title=f"{trade_dict['symbol']} 异动实盘持仓待人工核对",
+                    message=(
+                        f"异动单 #{trade_id} 子账户查询持仓为 0，但未查到止损单成交或平仓成交记录，"
+                        f"已拒绝自动结单以防误判，请核对子账户实际持仓（若确已手动平掉可点击手动平仓同步）"
+                    ),
+                    level="error",
+                    symbol=trade_dict["symbol"],
+                    mode="live",
+                )
+                return {
+                    "_unverified_zero_pos": True,
+                    "trade_id": trade_id,
+                    "symbol": trade_dict["symbol"],
+                }
+            return None
+
         s_write = SessionLocal()
         try:
             t = s_write.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
@@ -1234,7 +1499,9 @@ class AnomalyAutoTrader:
 
             if close_res.get("already_closed_on_exchange"):
                 ex_reason = str(close_res.get("close_reason") or "")
-                if ex_reason == "exchange_closed":
+                if ex_reason == "liquidation":
+                    final_reason = "liquidation"
+                elif ex_reason == "exchange_closed":
                     final_reason = "exchange_closed"
                 else:
                     final_reason = "breakeven_stop" if tp_half_done else "stop_loss"
@@ -1349,9 +1616,14 @@ class AnomalyAutoTrader:
                 return None
 
             if part_res.get("already_closed_on_exchange"):
-                closed = self._execute_live_close_and_persist(trade_id, price, "stop_loss", sub_exec)
+                closed = self._execute_live_close_and_persist(
+                    trade_id, price, "stop_loss", sub_exec, is_passive_reconcile=True
+                )
+                if closed and closed.get("_unverified_zero_pos"):
+                    return {"type": "unverified_zero_pos", "info": closed}
                 return {"type": "closed", "trade": closed} if closed else None
 
+            sl_updated = bool(part_res.get("sl_updated", True))
             s_tp = SessionLocal()
             try:
                 t = s_tp.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
@@ -1371,7 +1643,9 @@ class AnomalyAutoTrader:
                 t.tp_half_pnl = half_net
                 t.realized_pnl = float(t.realized_pnl or 0.0) + half_net
                 t.remaining_qty = rem_qty
-                t.stop_loss_price = float(part_res.get("stop_loss") or be_sl)
+                # M3: Always persist breakeven SL in DB so local breakeven_stop monitor protects immediately,
+                # and schedule exchange SL repair on subsequent ticks if exchange SL update failed.
+                t.stop_loss_price = float(part_res.get("stop_loss") or be_sl) if sl_updated else float(be_sl)
                 t.sl_order_id = part_res.get("sl_order_id")
                 t.last_price = fill_p
                 if fill_p > t.peak_price:
@@ -1384,10 +1658,20 @@ class AnomalyAutoTrader:
                     t.close_reason = "tp_half_sl_fail_close"
                     t.close_time = now_utc
                     ev_type = "closed"
+                    self._sl_repair_failures.pop(trade_id, None)
                 else:
                     t.unrealized_pnl = rem_qty * (fill_p - t.entry_price)
                     t.status = "half_closed"
                     ev_type = "tp_half"
+                    if not sl_updated:
+                        self._sl_repair_failures[trade_id] = 1
+                        logger.warning(
+                            "[ANOMALY_AUTO] Breakeven SL placement failed after tp_half for #%d (%s); "
+                            "armed local breakeven SL=%s and queued exchange SL repair.",
+                            trade_id, t.symbol, be_sl,
+                        )
+                    else:
+                        self._sl_repair_failures.pop(trade_id, None)
 
                 s_tp.commit()
                 serialized = self.serialize_trade(t)
@@ -1413,7 +1697,15 @@ class AnomalyAutoTrader:
             return {"type": ev_type, "trade": serialized}
 
         if action_type == "close" and close_reason:
-            closed = self._execute_live_close_and_persist(trade_id, price, close_reason, sub_exec)
+            closed = self._execute_live_close_and_persist(
+                trade_id,
+                price,
+                close_reason,
+                sub_exec,
+                is_passive_reconcile=force_exchange_reconcile,
+            )
+            if closed and closed.get("_unverified_zero_pos"):
+                return {"type": "unverified_zero_pos", "info": closed}
             return {"type": "closed", "trade": closed} if closed else None
 
         return None
@@ -1471,6 +1763,8 @@ class AnomalyAutoTrader:
                 result = await asyncio.to_thread(_do_live_manual_close)
                 if result is not None:
                     self._last_funding_check.pop(trade_id, None)
+                    self._sl_repair_failures.pop(trade_id, None)
+                    self._unverified_zero_alerted.discard(trade_id)
                 return result
 
             def _do_paper_close() -> Optional[dict]:
@@ -1504,6 +1798,19 @@ class AnomalyAutoTrader:
             return result
 
     async def _notify_trade_event(self, event: dict, cfg: dict) -> None:
+        if event.get("type") == "unverified_zero_pos":
+            info = event.get("info") or {}
+            sym = info.get("symbol") or "UNKNOWN"
+            wx_sym = _format_neutral_symbol(sym)
+            tid = info.get("trade_id")
+            tg_msg = (
+                f"⚠️ *异动子账户持仓异常待核对*\n"
+                f"币种: `{sym}` (单号 `#{tid}`)\n"
+                f"子账户查询持仓为 0，但未查到止损成交或平仓成交记录，系统已暂停自动结单以防误判，请检查子账户实际仓位。"
+            )
+            await self._send_notice(cfg, tg_msg, f"异动持仓待核对: {wx_sym}", tg_msg.replace("*", "").replace("`", ""))
+            return
+
         t = event["trade"]
         sym = t["symbol"]
         wx_sym = _format_neutral_symbol(sym)

@@ -75,6 +75,7 @@ class Executor:
         self.exchange = exchange
         self.config = config
         self._applied_leverage: Dict[str, int] = {}
+        self._applied_margin_mode: Dict[str, str] = {}
         self._hedge_mode: Optional[bool] = None
         self._hedge_detect_fail_until: float = 0.0
         if is_paper is not None:
@@ -522,6 +523,7 @@ class Executor:
             return (ts_x, id_x)
 
         close_fills.sort(key=_fill_sort_key, reverse=True)
+        is_liquidation = False
         for t in close_fills:
             qty = float(t.get("amount") or (t.get("info") or {}).get("qty") or 0.0)
             px = float(t.get("price") or (t.get("info") or {}).get("price") or 0.0)
@@ -529,6 +531,10 @@ class Executor:
             rpnl = float(info.get("realizedPnl") or 0.0)
             if qty <= 0 or px <= 0:
                 continue
+            coid = str(t.get("clientOrderId") or info.get("clientOrderId") or "").lower()
+            otype = str(t.get("type") or info.get("type") or "").lower()
+            if coid.startswith("autoclose-") or "liquidation" in otype or bool(info.get("isLiquidation")):
+                is_liquidation = True
             close_qty_sum += qty
             close_notional_sum += qty * px
             close_realized_sum += rpnl
@@ -546,6 +552,7 @@ class Executor:
             "exit_fee": round(close_fee_sum, 6),
             "entry_fee": round(entry_fee_sum, 6),
             "filled_qty": round(close_qty_sum, 6),
+            "is_liquidation": is_liquidation,
         }
 
     def _reconcile_order_by_client_id(self, symbol: str, client_order_id: str) -> Optional[dict]:
@@ -853,6 +860,8 @@ class Executor:
         exact_realized_pnl: Optional[float] = None
         already_closed_on_exchange = False
         sl_triggered = False
+        has_close_evidence = True
+        is_liquidation = False
 
         open_time_raw = trade.get("open_time")
         open_time_ms = 0
@@ -877,12 +886,14 @@ class Executor:
             pos_info = self.get_position(symbol, direction=direction)
             if pos_info is not None and pos_info["size"] == 0.0:
                 already_closed_on_exchange = True
+                has_close_evidence = False
                 logger.info("[LIVE] Position %s already closed on exchange; syncing locally.", symbol)
                 sl_order = self.fetch_order_fill(symbol, sl_order_id, is_stop=True)
                 if isinstance(sl_order, dict):
                     status_s = str(sl_order.get("status") or "").lower()
                     if status_s in {"closed", "filled", "triggered"}:
                         sl_triggered = True
+                        has_close_evidence = True
                     avg = float(sl_order.get("average") or sl_order.get("price") or 0.0)
                     if avg > 0:
                         actual_exit_price = avg
@@ -892,6 +903,10 @@ class Executor:
                         symbol, direction, open_time_ms, expected_qty=qty
                     )
                     if fill_summary:
+                        if float(fill_summary.get("filled_qty") or 0.0) > 0:
+                            has_close_evidence = True
+                        if fill_summary.get("is_liquidation"):
+                            is_liquidation = True
                         if fill_summary.get("exit_price", 0.0) > 0:
                             actual_exit_price = float(fill_summary["exit_price"])
                         if fill_summary.get("exit_fee", 0.0) > 0:
@@ -973,10 +988,12 @@ class Executor:
         pnl_pct = (pnl / notional * 100.0) if notional > 0 else 0.0
 
         if already_closed_on_exchange:
-            if sl_triggered and reason in {"stop_loss", "trailing_stop", "profit_lock_stop"}:
+            if sl_triggered and reason in {"stop_loss", "trailing_stop", "profit_lock_stop", "breakeven_stop"}:
                 final_close_reason = reason
             elif sl_triggered:
                 final_close_reason = "trailing_stop" if trade.get("trailing_active") else "stop_loss"
+            elif is_liquidation:
+                final_close_reason = "liquidation"
             else:
                 final_close_reason = "exchange_closed"
         else:
@@ -992,6 +1009,8 @@ class Executor:
         trade["close_reason"] = final_close_reason
         trade["status"] = "closed"
         trade["already_closed_on_exchange"] = already_closed_on_exchange
+        trade["has_close_evidence"] = has_close_evidence
+        trade["is_liquidation"] = is_liquidation
 
         logger.info(
             "[%s] Closed %s %s @ %s PNL=%.4f (%.2f%%) reason=%s",
@@ -1031,6 +1050,7 @@ class Executor:
                 "fee": fee,
                 "sl_order_id": sl_order_id,
                 "stop_loss": target_sl,
+                "sl_updated": True,
             }
 
         pos_info = self.get_position(symbol, direction=direction)
@@ -1054,6 +1074,7 @@ class Executor:
                 "fee": 0.0,
                 "sl_order_id": sl_res.get("sl_order_id", sl_order_id),
                 "stop_loss": float(sl_res.get("stop_loss") or (target_sl if sl_res.get("updated") else orig_sl)),
+                "sl_updated": bool(sl_res.get("updated")),
             }
 
         part_order = None
@@ -1098,6 +1119,7 @@ class Executor:
         active_old_sl_id = None if sl_cancelled_for_retry else sl_order_id
         final_sl = orig_sl
         final_sl_id = active_old_sl_id
+        sl_updated = False
 
         if rem_qty > 0:
             sl_res = self.update_stop_loss(
@@ -1106,6 +1128,7 @@ class Executor:
             if sl_res.get("updated"):
                 final_sl = float(sl_res.get("stop_loss") or target_sl)
                 final_sl_id = sl_res.get("sl_order_id")
+                sl_updated = True
             elif sl_cancelled_for_retry:
                 # Old SL was cancelled during retry and breakeven SL failed -> restore original SL or emergency close
                 try:
@@ -1125,10 +1148,11 @@ class Executor:
                 self._cancel_sl_order(symbol, active_old_sl_id)
             self._cancel_all_open_sl_orders(symbol, direction=direction)
             final_sl_id = None
+            sl_updated = True
 
         logger.info(
-            "[LIVE] Partial closed %s %s closed_qty=%s @ %s rem_qty=%s new_SL=%s (sl_oid=%s)",
-            direction, symbol, filled_part, fill_price, rem_qty, final_sl, final_sl_id,
+            "[LIVE] Partial closed %s %s closed_qty=%s @ %s rem_qty=%s new_SL=%s (sl_oid=%s sl_updated=%s)",
+            direction, symbol, filled_part, fill_price, rem_qty, final_sl, final_sl_id, sl_updated,
         )
         return {
             "already_closed_on_exchange": False,
@@ -1138,11 +1162,90 @@ class Executor:
             "fee": round(part_fee, 6),
             "sl_order_id": final_sl_id,
             "stop_loss": final_sl,
+            "sl_updated": sl_updated,
+        }
+
+    def verify_or_repair_sl_order(
+        self,
+        symbol: str,
+        direction: str,
+        expected_qty: float,
+        expected_sl: float,
+        sl_order_id: Optional[str],
+    ) -> dict:
+        """
+        Inspect the exchange STOP_MARKET order and re-place it if missing, not open,
+        or mismatched in quantity / trigger price (e.g. after a partial close where SL update failed).
+        """
+        if self.is_paper or self.exchange is None:
+            return {"healthy": True, "repaired": False, "sl_order_id": sl_order_id, "stop_loss": expected_sl}
+
+        fmt_qty = self._fmt_qty(symbol, expected_qty)
+        fmt_sl = self._fmt_price(symbol, expected_sl)
+        if fmt_qty <= 0 or fmt_sl <= 0:
+            return {"healthy": True, "repaired": False, "sl_order_id": sl_order_id, "stop_loss": expected_sl}
+
+        if sl_order_id:
+            od = self.fetch_order_fill(symbol, sl_order_id, is_stop=True)
+            if isinstance(od, dict):
+                info = od.get("info") if isinstance(od.get("info"), dict) else {}
+                status_s = str(od.get("status") or info.get("algoStatus") or info.get("status") or "").lower()
+                raw_q = od.get("amount") or od.get("qty") or info.get("origQty") or info.get("quantity") or 0.0
+                raw_p = od.get("stopPrice") or info.get("triggerPrice") or info.get("stopPrice") or 0.0
+                try:
+                    od_qty = float(raw_q)
+                    od_sl = float(raw_p)
+                except (TypeError, ValueError):
+                    od_qty, od_sl = 0.0, 0.0
+
+                status_ok = status_s in {"open", "new", "untouched", "working"}
+                qty_ok = od_qty > 0 and abs(od_qty - fmt_qty) <= max(1e-8, fmt_qty * 0.02)
+                sl_ok = od_sl > 0 and abs(od_sl - fmt_sl) <= max(1e-8, fmt_sl * 0.003)
+                if status_ok and qty_ok and sl_ok:
+                    return {"healthy": True, "repaired": False, "sl_order_id": sl_order_id, "stop_loss": fmt_sl}
+
+        upd = self.update_stop_loss(symbol, direction, fmt_sl, fmt_qty, old_sl_order_id=sl_order_id)
+        if upd.get("updated"):
+            return {
+                "healthy": True,
+                "repaired": True,
+                "sl_order_id": upd.get("sl_order_id"),
+                "stop_loss": float(upd.get("stop_loss") or fmt_sl),
+            }
+        return {
+            "healthy": False,
+            "repaired": False,
+            "sl_order_id": sl_order_id,
+            "stop_loss": fmt_sl,
+            "error": upd.get("error"),
         }
 
     # ------------------------------------------------------------------
     # Leverage & Account helpers
     # ------------------------------------------------------------------
+
+    def set_margin_mode(self, symbol: str, margin_mode: str = "isolated") -> bool:
+        if self.exchange is None:
+            return False
+        sym_key = _clean_symbol(symbol)
+        mode_norm = str(margin_mode or "isolated").strip().lower()
+        if self._applied_margin_mode.get(sym_key) == mode_norm:
+            return True
+        fn = getattr(self.exchange, "set_margin_mode", None)
+        if not callable(fn):
+            return False
+        try:
+            fn(mode_norm, symbol)
+            self._applied_margin_mode[sym_key] = mode_norm
+            logger.info("Margin mode set to %s for %s", mode_norm.upper(), symbol)
+            return True
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "no need to change" in err_l or "-4046" in err_l:
+                self._applied_margin_mode[sym_key] = mode_norm
+                return True
+            logger.warning("set_margin_mode(%s) failed for %s: %s", mode_norm, symbol, exc)
+            return False
 
     def set_leverage(self, symbol: str, leverage: int) -> bool:
         if self.exchange is None:
@@ -1187,10 +1290,14 @@ class Executor:
         quantity: float,
         leverage: int = 5,
         is_paper: Optional[bool] = None,
+        margin_mode: Optional[str] = None,
     ) -> dict:
         if is_paper is None:
             is_paper = self.is_paper
         if not is_paper and self.exchange is not None:
+            if margin_mode:
+                if not self.set_margin_mode(symbol, margin_mode):
+                    raise RuntimeError(f"设置交易所保证金模式 ({margin_mode}) 失败，已安全中止 {symbol} 实盘开仓")
             if not self.set_leverage(symbol, leverage):
                 raise RuntimeError(f"设置交易所杠杆 ({leverage}x) 失败，已安全中止 {symbol} 实盘开仓")
 

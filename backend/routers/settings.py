@@ -504,18 +504,43 @@ def write_settings(
                 paper_updates[k] = v
         updates = paper_updates
     else:
-        touching_anomaly_live = any(
+        existing_settings = get_all_settings(db)
+
+        # M1: Block modifying or clearing sub-account API credentials while live anomaly positions are open
+        sub_cred_changed = any(
+            k in updates and updates[k] != (existing_settings.get(k) or "").strip()
+            for k in ("anomaly_sub_binance_key", "anomaly_sub_binance_secret")
+        )
+        if sub_cred_changed:
+            from database import AnomalyTrade
+            open_live_anom = (
+                db.query(AnomalyTrade)
+                .filter(
+                    AnomalyTrade.mode == "live",
+                    AnomalyTrade.status.in_(["open", "half_closed"]),
+                )
+                .count()
+            )
+            if open_live_anom > 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"当前仍有 {open_live_anom} 笔持仓中的异动子账户实盘订单，请先平仓后再修改或清空子账户 API Key/Secret",
+                )
+
+        touching_anomaly_cfg = any(
             k in updates
             for k in (
                 "anomaly_auto_enabled",
                 "anomaly_auto_mode",
+                "anomaly_auto_leverage",
+                "anomaly_auto_sl_pct",
                 "anomaly_sub_binance_key",
                 "anomaly_sub_binance_secret",
                 "binance_key",
             )
         )
-        if touching_anomaly_live:
-            merged = {**get_all_settings(db), **updates}
+        if touching_anomaly_cfg:
+            merged = {**existing_settings, **updates}
             sub_k = (merged.get("anomaly_sub_binance_key") or "").strip()
             sub_s = (merged.get("anomaly_sub_binance_secret") or "").strip()
             main_k = (merged.get("binance_key") or "").strip()
@@ -531,6 +556,31 @@ def write_settings(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="开启异动子账户实盘交易前，请先填写独立的子账户 API Key 和 Secret",
                 )
+
+            # H1: Isolated margin SL upper-bound check — SL must trigger safely BEFORE isolated liquidation (~90% of 1/leverage)
+            if (
+                "anomaly_auto_leverage" in updates
+                or "anomaly_auto_sl_pct" in updates
+                or (aa_en and aa_mode in {"live", "both"})
+            ):
+                try:
+                    eff_lev = max(1, min(50, int(float(merged.get("anomaly_auto_leverage") or 2))))
+                except (TypeError, ValueError):
+                    eff_lev = 2
+                try:
+                    eff_sl = float(merged.get("anomaly_auto_sl_pct") or 45.0)
+                except (TypeError, ValueError):
+                    eff_sl = 45.0
+                max_sl_pct = min(95.0, round((100.0 / eff_lev) * 0.90, 2))
+                if eff_sl > max_sl_pct + 1e-6:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"逐仓 {eff_lev}x 杠杆下强平线约 -{100.0 / eff_lev:.1f}%，"
+                            f"止损跌幅不能超过 {max_sl_pct:g}%（当前 {eff_sl:g}%），"
+                            f"请调小止损跌幅（如 2x 配 44%~45%）或降低杠杆倍数"
+                        ),
+                    )
 
     updated = update_settings(db, updates) if updates else get_all_settings(db)
 

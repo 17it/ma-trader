@@ -419,8 +419,8 @@ const SettingsManager = (() => {
     };
     aaSetVal('anomalyAutoMaxConcurrent', 'anomaly_auto_max_concurrent', '8');
     aaSetVal('anomalyAutoNotionalUsdt', 'anomaly_auto_notional_usdt', '100');
-    aaSetVal('anomalyAutoLeverage', 'anomaly_auto_leverage', '10');
-    aaSetVal('anomalyAutoSlPct', 'anomaly_auto_sl_pct', '50');
+    aaSetVal('anomalyAutoLeverage', 'anomaly_auto_leverage', '2');
+    aaSetVal('anomalyAutoSlPct', 'anomaly_auto_sl_pct', '45');
     aaSetVal('anomalyAutoTpHalfPct', 'anomaly_auto_tp_half_pct', '100');
     aaSetVal('anomalyAutoSlCooldownHours', 'anomaly_auto_sl_cooldown_hours', '2');
     aaSetVal('anomalyAutoVolSpikeRatio', 'anomaly_auto_vol_spike_ratio', '5');
@@ -527,8 +527,8 @@ const SettingsManager = (() => {
       }
       payload.anomaly_auto_max_concurrent = (document.getElementById('anomalyAutoMaxConcurrent')?.value ?? '8').toString().trim() || '8';
       payload.anomaly_auto_notional_usdt = (document.getElementById('anomalyAutoNotionalUsdt')?.value ?? '100').toString().trim() || '100';
-      payload.anomaly_auto_leverage = (document.getElementById('anomalyAutoLeverage')?.value ?? '10').toString().trim() || '10';
-      payload.anomaly_auto_sl_pct = (document.getElementById('anomalyAutoSlPct')?.value ?? '50').toString().trim() || '50';
+      payload.anomaly_auto_leverage = (document.getElementById('anomalyAutoLeverage')?.value ?? '2').toString().trim() || '2';
+      payload.anomaly_auto_sl_pct = (document.getElementById('anomalyAutoSlPct')?.value ?? '45').toString().trim() || '45';
       payload.anomaly_auto_tp_half_pct = (document.getElementById('anomalyAutoTpHalfPct')?.value ?? '100').toString().trim() || '100';
       payload.anomaly_auto_sl_cooldown_hours = (document.getElementById('anomalyAutoSlCooldownHours')?.value ?? '2').toString().trim() || '2';
       payload.anomaly_auto_vol_spike_ratio = (document.getElementById('anomalyAutoVolSpikeRatio')?.value ?? '5').toString().trim() || '5';
