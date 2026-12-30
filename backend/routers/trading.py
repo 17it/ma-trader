@@ -26,6 +26,7 @@ from database import (
     OperationLog,
     SystemLog,
     MarketAnomalyLog,
+    AnomalyTrade,
     record_operation_log,
     record_system_log,
 )
@@ -1727,6 +1728,7 @@ def get_market_anomaly_history(
     keyword: Optional[str] = Query(None, max_length=100, description="模糊搜索币种、建议方向或逻辑说明"),
     symbol: Optional[str] = Query(None, description="按币种筛选，如 MAGMAUSDT"),
     direction: Optional[str] = Query(None, pattern="^(up|down)$"),
+    mode: Optional[str] = Query(None, pattern="^(paper|live)$", description="页面环境（全市场异动数据全局共享）"),
     days: int = Query(30, ge=0, le=365, description="查询最近天数，0 表示不限"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
@@ -1799,5 +1801,93 @@ def get_market_anomaly_history(
 def clear_market_anomaly_history(db: Session = Depends(get_db)):
     """Clear persisted market anomaly alert history."""
     deleted = db.query(MarketAnomalyLog).delete()
+    db.commit()
+    return {"status": "cleared", "deleted": deleted}
+
+
+# ---------------------------------------------------------------------------
+# Independent Anomaly Auto-Trader (Paper / Sub-account Live)
+# ---------------------------------------------------------------------------
+
+@router.get("/anomaly-trades")
+def list_anomaly_trades(
+    request: Request,
+    status: str = Query("all", pattern="^(all|active|closed)$"),
+    mode: Optional[str] = Query(None, pattern="^(all|paper|live)$"),
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    """Return summary stats and position list for the independent AnomalyAutoTrader."""
+    from anomaly_trader import AnomalyAutoTrader
+
+    trader: Optional[AnomalyAutoTrader] = getattr(request.app.state, "anomaly_trader", None)
+    cfg = trader._read_settings() if trader is not None else {}
+    configured_mode = cfg.get("mode") or "paper"
+    filter_mode = mode if mode else ("all" if configured_mode == "both" else configured_mode)
+
+    base_q = db.query(AnomalyTrade)
+    if filter_mode in ("paper", "live"):
+        base_q = base_q.filter(AnomalyTrade.mode == filter_mode)
+    all_rows = base_q.order_by(AnomalyTrade.id.desc()).all()
+
+    active_rows = [r for r in all_rows if r.status in ("open", "half_closed")]
+    closed_rows = [r for r in all_rows if r.status == "closed"]
+    win_closed = [r for r in closed_rows if float(r.realized_pnl or 0.0) > 0]
+
+    total_realized = sum(float(r.realized_pnl or 0.0) for r in all_rows)
+    total_unrealized = sum(float(r.unrealized_pnl or 0.0) for r in active_rows)
+    total_funding = sum(float(r.funding_paid or 0.0) for r in all_rows)
+    win_rate = round(len(win_closed) / len(closed_rows) * 100.0, 1) if closed_rows else 0.0
+
+    if status == "active":
+        chosen = active_rows[:limit]
+    elif status == "closed":
+        chosen = closed_rows[:limit]
+    else:
+        chosen = all_rows[:limit]
+
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "mode": configured_mode,
+        "filter_mode": filter_mode,
+        "max_concurrent": int(cfg.get("max_concurrent", 8)),
+        "notional_usdt": float(cfg.get("notional_usdt", 100.0)),
+        "sl_pct": float(cfg.get("sl_pct", 50.0)),
+        "tp_half_pct": float(cfg.get("tp_half_pct", 100.0)),
+        "active_count": len(active_rows),
+        "closed_count": len(closed_rows),
+        "win_count": len(win_closed),
+        "win_rate": win_rate,
+        "realized_pnl": round(total_realized, 2),
+        "unrealized_pnl": round(total_unrealized, 2),
+        "total_pnl": round(total_realized + total_unrealized, 2),
+        "total_funding_paid": round(total_funding, 2),
+        "items": [AnomalyAutoTrader.serialize_trade(r) for r in chosen],
+    }
+
+
+@router.post("/anomaly-trades/{trade_id}/close")
+async def manual_close_anomaly_trade(trade_id: int, request: Request):
+    """Manually close an active anomaly auto-trade position."""
+    trader = getattr(request.app.state, "anomaly_trader", None)
+    if trader is None:
+        raise HTTPException(status_code=503, detail="异动自动交易执行器未初始化")
+    closed = await trader.close_trade_manually(trade_id)
+    if closed is None:
+        raise HTTPException(status_code=404, detail="未找到该持仓或已平仓")
+    return {"status": "closed", "trade": closed}
+
+
+@router.post("/anomaly-trades/clear")
+def clear_closed_anomaly_trades(
+    mode: str = Query("paper", pattern="^(paper|live)$"),
+    db: Session = Depends(get_db),
+):
+    """Clear closed anomaly trade records (never deletes active positions)."""
+    deleted = (
+        db.query(AnomalyTrade)
+        .filter(AnomalyTrade.mode == mode, AnomalyTrade.status == "closed")
+        .delete()
+    )
     db.commit()
     return {"status": "cleared", "deleted": deleted}

@@ -35,9 +35,34 @@ const SettingsManager = (() => {
     }
   }
 
+  // ─── Collapsible Global Settings Sections (default collapsed) ────────
+  function initCollapsibleSettingsSections() {
+    const form = document.getElementById('globalSettingsForm');
+    if (!form) return;
+    form.querySelectorAll('.settings-section-box').forEach((box) => {
+      if (box.dataset.collapsibleInit === '1') return;
+      box.dataset.collapsibleInit = '1';
+      box.classList.add('is-collapsible', 'is-collapsed');
+      const header = box.querySelector('.settings-section-header');
+      if (!header) return;
+      const titleSpan = header.querySelector('span');
+      if (titleSpan && !titleSpan.querySelector('.settings-section-chevron')) {
+        const chev = document.createElement('i');
+        chev.className = 'fa-solid fa-chevron-right settings-section-chevron';
+        titleSpan.prepend(chev);
+      }
+      header.addEventListener('click', (e) => {
+        // Don't toggle collapse when clicking switches, inputs, labels, or buttons inside header
+        if (e.target.closest('input, button, select, a, .form-check')) return;
+        box.classList.toggle('is-collapsed');
+      });
+    });
+  }
+
   // ─── Init ────────────────────────────────────────────────────────────
   function init() {
     modalInstance = new bootstrap.Modal(document.getElementById('symbolModal'));
+    initCollapsibleSettingsSections();
 
     // slider label
     document.getElementById('symConfirm').addEventListener('input', (e) => {
@@ -374,6 +399,33 @@ const SettingsManager = (() => {
     const anomCdEl = document.getElementById('anomalyCooldownMinutes');
     if (anomCdEl) anomCdEl.value = settings.anomaly_cooldown_minutes || '15';
 
+    // Independent Anomaly Auto-Trader settings
+    const aaEnEl = document.getElementById('anomalyAutoEnabled');
+    if (aaEnEl) aaEnEl.checked = String(settings.anomaly_auto_enabled ?? '0') === '1';
+    const aaModeVal = String(settings.anomaly_auto_mode || 'paper').toLowerCase();
+    const aaPaperEl = document.getElementById('anomalyAutoModePaper');
+    const aaLiveEl = document.getElementById('anomalyAutoModeLive');
+    if (aaPaperEl) aaPaperEl.checked = (aaModeVal === 'paper' || aaModeVal === 'both');
+    if (aaLiveEl) aaLiveEl.checked = (aaModeVal === 'live' || aaModeVal === 'both');
+    const aaSetVal = (id, key, def) => {
+      const el = document.getElementById(id);
+      if (el) el.value = (settings[key] !== undefined && settings[key] !== '') ? settings[key] : def;
+    };
+    aaSetVal('anomalyAutoMaxConcurrent', 'anomaly_auto_max_concurrent', '8');
+    aaSetVal('anomalyAutoNotionalUsdt', 'anomaly_auto_notional_usdt', '100');
+    aaSetVal('anomalyAutoLeverage', 'anomaly_auto_leverage', '10');
+    aaSetVal('anomalyAutoSlPct', 'anomaly_auto_sl_pct', '50');
+    aaSetVal('anomalyAutoTpHalfPct', 'anomaly_auto_tp_half_pct', '100');
+    aaSetVal('anomalyAutoSlCooldownHours', 'anomaly_auto_sl_cooldown_hours', '2');
+    aaSetVal('anomalyAutoVolSpikeRatio', 'anomaly_auto_vol_spike_ratio', '5');
+    aaSetVal('anomalyAutoMaxPre24hAmpPct', 'anomaly_auto_max_pre_24h_amp_pct', '35');
+    aaSetVal('anomalyAutoTrailDrawdownPct', 'anomaly_auto_trail_drawdown_pct', '25');
+    aaSetVal('anomalyAutoHighFundingPct', 'anomaly_auto_high_funding_pct', '0.15');
+    aaSetVal('anomalyAutoHighFundingStreak', 'anomaly_auto_high_funding_streak', '3');
+    aaSetVal('anomalyAutoFundingProfitRatioPct', 'anomaly_auto_funding_profit_ratio_pct', '15');
+    aaSetVal('anomalySubBinanceKey', 'anomaly_sub_binance_key', '');
+    aaSetVal('anomalySubBinanceSecret', 'anomaly_sub_binance_secret', '');
+
     // AI Advisor settings
     const aiEnEl = document.getElementById('aiEnabled');
     if (aiEnEl) aiEnEl.checked = String(settings.ai_enabled ?? '0') === '1';
@@ -457,6 +509,32 @@ const SettingsManager = (() => {
       payload.anomaly_amp_threshold_pct = (document.getElementById('anomalyAmpThresholdPct')?.value ?? '8').toString().trim() || '8';
       payload.anomaly_min_quote_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('anomalyMinQuoteVolWan')?.value ?? '1000') || 0) * 10000)));
       payload.anomaly_cooldown_minutes = (document.getElementById('anomalyCooldownMinutes')?.value ?? '15').toString().trim() || '15';
+      payload.anomaly_auto_enabled = document.getElementById('anomalyAutoEnabled')?.checked ? '1' : '0';
+      const aaPaperChecked = !!document.getElementById('anomalyAutoModePaper')?.checked;
+      const aaLiveChecked = !!document.getElementById('anomalyAutoModeLive')?.checked;
+      if (aaPaperChecked && aaLiveChecked) {
+        payload.anomaly_auto_mode = 'both';
+      } else if (aaLiveChecked) {
+        payload.anomaly_auto_mode = 'live';
+      } else {
+        payload.anomaly_auto_mode = 'paper';
+      }
+      payload.anomaly_auto_max_concurrent = (document.getElementById('anomalyAutoMaxConcurrent')?.value ?? '8').toString().trim() || '8';
+      payload.anomaly_auto_notional_usdt = (document.getElementById('anomalyAutoNotionalUsdt')?.value ?? '100').toString().trim() || '100';
+      payload.anomaly_auto_leverage = (document.getElementById('anomalyAutoLeverage')?.value ?? '10').toString().trim() || '10';
+      payload.anomaly_auto_sl_pct = (document.getElementById('anomalyAutoSlPct')?.value ?? '50').toString().trim() || '50';
+      payload.anomaly_auto_tp_half_pct = (document.getElementById('anomalyAutoTpHalfPct')?.value ?? '100').toString().trim() || '100';
+      payload.anomaly_auto_sl_cooldown_hours = (document.getElementById('anomalyAutoSlCooldownHours')?.value ?? '2').toString().trim() || '2';
+      payload.anomaly_auto_vol_spike_ratio = (document.getElementById('anomalyAutoVolSpikeRatio')?.value ?? '5').toString().trim() || '5';
+      payload.anomaly_auto_max_pre_24h_amp_pct = (document.getElementById('anomalyAutoMaxPre24hAmpPct')?.value ?? '35').toString().trim() || '35';
+      payload.anomaly_auto_trail_drawdown_pct = (document.getElementById('anomalyAutoTrailDrawdownPct')?.value ?? '25').toString().trim() || '25';
+      payload.anomaly_auto_high_funding_pct = (document.getElementById('anomalyAutoHighFundingPct')?.value ?? '0.15').toString().trim() || '0.15';
+      payload.anomaly_auto_high_funding_streak = (document.getElementById('anomalyAutoHighFundingStreak')?.value ?? '3').toString().trim() || '3';
+      payload.anomaly_auto_funding_profit_ratio_pct = (document.getElementById('anomalyAutoFundingProfitRatioPct')?.value ?? '15').toString().trim() || '15';
+      const subKey = (document.getElementById('anomalySubBinanceKey')?.value || '').trim();
+      const subSec = (document.getElementById('anomalySubBinanceSecret')?.value || '').trim();
+      if (subKey) payload.anomaly_sub_binance_key = subKey;
+      if (subSec) payload.anomaly_sub_binance_secret = subSec;
       payload.ai_enabled = document.getElementById('aiEnabled')?.checked ? '1' : '0';
       payload.ai_mode = document.getElementById('aiMode')?.value || 'shadow';
       payload.ai_api_base = (document.getElementById('aiApiBase')?.value || '').trim();

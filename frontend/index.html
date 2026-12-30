@@ -414,6 +414,90 @@
                     </div>
                   </div>
 
+                  <!-- 5.5 Independent Anomaly Auto-Trader -->
+                  <div class="settings-section-box" id="anomalyAutoSettingsGroup">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-rocket me-1 text-success"></i>异动自动交易（独立执行器 · 只做多）</span>
+                      <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" role="switch" id="anomalyAutoEnabled" />
+                      </div>
+                    </div>
+                    <div class="row g-2">
+                      <div class="col-12">
+                        <label class="form-label" style="font-size:11px">运行模式（可同时勾选并行运行）</label>
+                        <div class="d-flex flex-wrap align-items-center gap-3 px-2 py-1 rounded border border-secondary-subtle">
+                          <div class="form-check form-check-inline mb-0">
+                            <input class="form-check-input" type="checkbox" id="anomalyAutoModePaper" checked />
+                            <label class="form-check-label small" for="anomalyAutoModePaper">模拟盘 (Paper)</label>
+                          </div>
+                          <div class="form-check form-check-inline mb-0">
+                            <input class="form-check-input" type="checkbox" id="anomalyAutoModeLive" />
+                            <label class="form-check-label small" for="anomalyAutoModeLive">子账户实盘 (Live)</label>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">最大同时持仓数</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoMaxConcurrent" min="1" max="50" step="1" value="8" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">单笔名义仓位 (U)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoNotionalUsdt" min="10" max="100000" step="10" value="100" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">杠杆倍数 (x)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoLeverage" min="1" max="50" step="1" value="10" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">止损跌幅 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoSlPct" min="1" max="95" step="1" value="50" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">翻倍出半涨幅 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoTpHalfPct" min="5" max="2000" step="5" value="100" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">止损冷却期 (小时)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoSlCooldownHours" min="0" max="168" step="0.5" value="2" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">5m 放量倍数 (0不限)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoVolSpikeRatio" min="0" max="500" step="0.5" value="5" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">前24h最大振幅% (0不限)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoMaxPre24hAmpPct" min="0" max="500" step="5" value="35" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">长拿追踪回撤 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoTrailDrawdownPct" min="3" max="80" step="1" value="25" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">高费率阈值%</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoHighFundingPct" min="0.01" max="10" step="0.01" value="0.15" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">连续高费率次</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoHighFundingStreak" min="1" max="20" step="1" value="3" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">费率占浮盈%</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoFundingProfitRatioPct" min="1" max="90" step="1" value="15" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">子账户 API Key (实盘隔离)</label>
+                        <input type="password" class="form-control form-control-sm" id="anomalySubBinanceKey" placeholder="仅实盘需填子账户 Key" autocomplete="off" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">子账户 API Secret</label>
+                        <input type="password" class="form-control form-control-sm" id="anomalySubBinanceSecret" placeholder="仅实盘需填子账户 Secret" autocomplete="off" />
+                      </div>
+                    </div>
+                    <div class="form-text text-secondary mt-1" style="font-size:11px">
+                      匹配「顺势轻仓偏多」+ 缩量横盘放量突破；翻倍出半后自动保本并监控资金费率与动能衰竭追踪止盈
+                    </div>
+                  </div>
+
                   <!-- 6. AI Decision Advisor (SenseNova / OpenAI-compatible) -->
                   <div class="settings-section-box" id="aiSettingsGroup">
                     <div class="settings-section-header">
@@ -1029,6 +1113,56 @@
       <!-- ══════════ TAB 6.5: ANOMALY LOGS ══════════ -->
       <div class="tab-pane fade h-100 overflow-auto" id="tabAnomalyLogs">
         <div class="p-3">
+          <!-- Independent Anomaly Auto-Trader Panel -->
+          <div class="card card-dark mb-3">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <span><i class="fa-solid fa-rocket text-success me-2"></i>异动自动交易</span>
+                <span class="badge bg-secondary-subtle text-secondary" id="anomalyAutoStatusBadge">已关闭</span>
+                <span class="text-secondary small" id="anomalyAutoSlotBadge">持仓 0 / 8</span>
+                <span class="small fw-semibold" id="anomalyAutoTotalPnl">净盈亏 +0.00 U</span>
+                <span class="text-secondary small" id="anomalyAutoWinRate">胜率 0.0%</span>
+                <div class="btn-group btn-group-sm ms-sm-2" role="group" id="anomalyTradesStatusFilter">
+                  <button type="button" class="btn btn-primary active" data-at-status="all">全部</button>
+                  <button type="button" class="btn btn-outline-secondary" data-at-status="active">持仓中</button>
+                  <button type="button" class="btn btn-outline-secondary" data-at-status="closed">已平仓</button>
+                </div>
+              </div>
+              <div class="d-flex align-items-center gap-2">
+                <button class="btn btn-outline-info btn-sm" id="btnJumpAnomalyDocs" title="查看异动自动交易完整开平仓规则">
+                  <i class="fa-solid fa-book-open me-1"></i>规则说明
+                </button>
+                <button class="btn btn-outline-secondary btn-sm" id="btnRefreshAnomalyTrades" title="刷新异动自动交易">
+                  <i class="fa-solid fa-rotate-right me-1"></i>刷新
+                </button>
+                <button class="btn btn-outline-danger btn-sm" id="btnClearAnomalyTrades" title="清空已平仓记录">
+                  <i class="fa-solid fa-trash-can me-1"></i>清空已平仓
+                </button>
+              </div>
+            </div>
+            <div class="card-body p-0">
+              <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0" id="anomalyTradesTable">
+                  <thead>
+                    <tr>
+                      <th class="ps-3" style="width:60px;">ID</th>
+                      <th style="width:155px;">开仓 / 平仓时间</th>
+                      <th style="width:115px;">币种</th>
+                      <th style="width:105px;">状态</th>
+                      <th style="width:155px;">开仓价 / 现价(峰值)</th>
+                      <th style="width:145px;">止损 / 翻倍出半</th>
+                      <th style="width:125px;">量比 / 前24h振幅</th>
+                      <th style="width:170px;">落袋 / 浮盈 / 费率</th>
+                      <th style="width:110px;">总净盈亏</th>
+                      <th class="pe-3" style="width:86px;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="anomalyTradesTableBody"><!-- filled by app.js --></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
           <div class="card card-dark">
             <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
               <div class="d-flex flex-wrap align-items-center gap-2">
@@ -1464,6 +1598,102 @@
                     </table>
                   </div>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Independent Anomaly Breakout Auto-Trader Strategy Docs -->
+          <div class="card card-dark mt-3" id="anomalyStrategyDocsCard">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <span><i class="fa-solid fa-rocket text-success me-2"></i>异动放量突破自动交易策略（独立执行器 · 只做多）</span>
+              <span class="badge bg-success-subtle text-success border border-success-subtle">与 MA 主策略完全隔离 · 模拟盘/子账户实盘可并行</span>
+            </div>
+            <div class="card-body">
+              <p class="mb-3 text-secondary" style="line-height:1.7;">
+                基于全市场合约 5 分钟振幅监控，专抓 <strong class="text-body">「长期缩量横盘 + 第一根放巨量突破 + 顺势轻仓偏多」</strong> 的早期主升浪起爆点（高赔率右尾动量打法）。
+                执行器完全独立于 MA 均线策略，持仓期间直接复用全市场实时行情缓存，<strong>不额外拉取 K 线、不增开 WebSocket</strong>；所有参数均可在 <strong class="text-body">设置 → 异动自动交易</strong> 中热修改。
+              </p>
+
+              <div class="row g-2 mb-3">
+                <div class="col-6 col-lg-3">
+                  <div class="bt-metric-card h-100">
+                    <div class="bt-metric-label">方向与触发信号</div>
+                    <div class="bt-metric-value text-green" style="font-size:15px;">只做多 · 顺势偏多</div>
+                    <div class="small text-secondary mt-1">仅匹配「顺势轻仓偏多」，忽略空单与观望</div>
+                  </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                  <div class="bt-metric-card h-100">
+                    <div class="bt-metric-label">缩量横盘 + 放量起爆</div>
+                    <div class="bt-metric-value text-blue" style="font-size:15px;">量比 ≥ 5x · 前24h ≤ 35%</div>
+                    <div class="small text-secondary mt-1">识别底部第一根起爆柱，过滤高位画门噪音</div>
+                  </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                  <div class="bt-metric-card h-100">
+                    <div class="bt-metric-label">仓位与止盈止损</div>
+                    <div class="bt-metric-value text-warning" style="font-size:15px;">100U · -50%损 / +100%出半</div>
+                    <div class="small text-secondary mt-1">翻倍平半仓落袋 +50U，剩余半仓保本长拿</div>
+                  </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                  <div class="bt-metric-card h-100">
+                    <div class="bt-metric-label">风控与并发隔离</div>
+                    <div class="bt-metric-value text-info" style="font-size:15px;">上限 8 笔 · 2h 冷却</div>
+                    <div class="small text-secondary mt-1">单币持仓互斥 + 止损冷却 + 实盘子账户隔离</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="table-responsive">
+                <table class="table table-sm table-bordered align-middle mb-0 small">
+                  <thead>
+                    <tr>
+                      <th style="width:140px;">阶段</th>
+                      <th>具体规则与默认参数（均可在设置页调整）</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><span class="badge bg-primary-subtle text-primary border border-primary-subtle">1. 入场筛选</span></td>
+                      <td class="text-secondary">
+                        • <strong>信号匹配</strong>：全市场振幅异动触发且盘口建议为 <code>顺势轻仓偏多</code>（只做多，不做空）；<br/>
+                        • <strong>放量起爆校验</strong>：开仓前拉取近 24 根 1h + 2 根 5m K 线，要求当前 5m 成交额 ÷ 前 23h 每 5m 均量 <strong>≥ 5 倍</strong>（设 0 不限）；<br/>
+                        • <strong>低位横盘校验</strong>：排除当前拉升 K 线后，前 23h 价格振幅 <strong>≤ 35%</strong>（设 0 不限），专吃第一波起爆、避开已暴涨高位接盘。
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><span class="badge bg-info-subtle text-info border border-info-subtle">2. 并发与冷却</span></td>
+                      <td class="text-secondary">
+                        • <strong>单币种持仓互斥</strong>：同一币种已有未平仓异动单时禁止重复开仓；<br/>
+                        • <strong>止损冷却期</strong>：某币种触发 <code>stop_loss</code> 后默认冷却 <strong>2 小时</strong>，期间不再重开该币种；<br/>
+                        • <strong>并发上限</strong>：默认同时最多持有 <strong>8 笔</strong>（不限单日开仓次数），可在设置页随时调大或调小。
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><span class="badge bg-danger-subtle text-danger border border-danger-subtle">3. 初始止损</span></td>
+                      <td class="text-secondary">
+                        • 默认单笔名义仓位 <strong>100 U</strong>（10x 杠杆，实盘需预留 ≥50U 保证金或使用 2x 逐仓，并强制使用<strong>独立币安子账户</strong>）；<br/>
+                        • 价格跌破 <code>开仓价 × (1 - 50%)</code>（亏损 50U）时全仓止损离场，记入 2h 冷却。
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><span class="badge bg-success-subtle text-success border border-success-subtle">4. 翻倍出一半</span></td>
+                      <td class="text-secondary">
+                        • 价格涨至 <code>开仓价 × (1 + 100%)</code>（币价翻倍、浮盈 +100U）时自动平掉 <strong>50% 仓位</strong>，落袋净利润约 <strong>+50 U</strong>；<br/>
+                        • 状态切换为 <code>已出半长拿</code>，剩余半仓止损自动上移至<strong>保本位（开仓价 × 1.005）</strong>，锁死不亏本金。
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><span class="badge bg-warning-subtle text-warning border border-warning-subtle">5. 长拿追踪与费率止盈</span></td>
+                      <td class="text-secondary">
+                        • <strong>高费率 + 动能衰竭止盈</strong>：每 10 分钟同步币安资金费率；若连续 <strong>3 次</strong>高正费率（≥ <code>0.15%</code>）<strong>或</strong>累计资金费率吃掉剩余浮盈 <strong>≥ 15%</strong>，且价格自持仓峰值回撤 <strong>≥ 10%</strong>（动能衰竭），立即追踪止盈平仓；<br/>
+                        • <strong>宽幅回撤追踪止盈</strong>：若未触发费率条件，当价格自持仓峰值回撤 <strong>≥ 25%</strong> 时自动止盈锁住大波段利润；<br/>
+                        • <strong>保本兜底</strong>：若跌回保本止损位则保本离场，保留前半仓已落袋利润。
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>

@@ -37,7 +37,15 @@ from models import (
 
 router = APIRouter()
 
-SECRET_KEYS = {"binance_key", "binance_secret", "telegram_token", "pushplus_token", "ai_api_key"}
+SECRET_KEYS = {
+    "binance_key",
+    "binance_secret",
+    "telegram_token",
+    "pushplus_token",
+    "ai_api_key",
+    "anomaly_sub_binance_key",
+    "anomaly_sub_binance_secret",
+}
 ALLOWED_SETTING_KEYS = {
     "binance_key",
     "binance_secret",
@@ -54,6 +62,22 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_amp_threshold_pct",
     "anomaly_min_quote_vol_usdt",
     "anomaly_cooldown_minutes",
+    "anomaly_auto_enabled",
+    "anomaly_auto_mode",
+    "anomaly_auto_notional_usdt",
+    "anomaly_auto_leverage",
+    "anomaly_auto_sl_pct",
+    "anomaly_auto_tp_half_pct",
+    "anomaly_auto_max_concurrent",
+    "anomaly_auto_sl_cooldown_hours",
+    "anomaly_auto_vol_spike_ratio",
+    "anomaly_auto_max_pre_24h_amp_pct",
+    "anomaly_auto_trail_drawdown_pct",
+    "anomaly_auto_high_funding_pct",
+    "anomaly_auto_high_funding_streak",
+    "anomaly_auto_funding_profit_ratio_pct",
+    "anomaly_sub_binance_key",
+    "anomaly_sub_binance_secret",
     "ai_enabled",
     "ai_mode",
     "ai_api_base",
@@ -148,6 +172,111 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                 )
         if k == "anomaly_alert_enabled":
             val = "0" if val.lower() in {"0", "false", "no", "off"} else "1"
+        if k == "anomaly_auto_enabled":
+            val = "1" if val.lower() in {"1", "true", "yes", "on"} else "0"
+        if k == "anomaly_auto_mode" and val != "":
+            val = val.lower()
+            if val not in {"paper", "live", "both"}:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="anomaly_auto_mode 仅支持 paper、live 或 both",
+                )
+        if k == "anomaly_auto_notional_usdt" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 10 or v_num > 100000:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="异动单笔名义仓位必须在 10 到 100000 USDT 之间")
+        if k == "anomaly_auto_leverage" and val != "":
+            try:
+                v_num = int(float(val))
+                if v_num < 1 or v_num > 50:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="异动杠杆倍数必须在 1 到 50 之间")
+        if k == "anomaly_auto_sl_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 1 or v_num > 95:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="异动止损跌幅必须在 1% 到 95% 之间")
+        if k == "anomaly_auto_tp_half_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 5 or v_num > 2000:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="异动翻倍出半涨幅必须在 5% 到 2000% 之间")
+        if k == "anomaly_auto_max_concurrent" and val != "":
+            try:
+                v_num = int(float(val))
+                if v_num < 1 or v_num > 50:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="同时最大持仓异动单数必须在 1 到 50 之间")
+        if k == "anomaly_auto_sl_cooldown_hours" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0 or v_num > 168:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="单币种止损冷却期必须在 0 到 168 小时之间")
+        if k == "anomaly_auto_vol_spike_ratio" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0 or v_num > 500:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="放量倍数门槛必须在 0 到 500 之间")
+        if k == "anomaly_auto_max_pre_24h_amp_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0 or v_num > 500:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="横盘前24h最大振幅必须在 0 到 500% 之间")
+        if k == "anomaly_auto_trail_drawdown_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 3 or v_num > 80:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="长拿追踪回撤必须在 3% 到 80% 之间")
+        if k == "anomaly_auto_high_funding_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0.01 or v_num > 10:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="高资金费率阈值必须在 0.01% 到 10% 之间")
+        if k == "anomaly_auto_high_funding_streak" and val != "":
+            try:
+                v_num = int(float(val))
+                if v_num < 1 or v_num > 20:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="连续高费率次数必须在 1 到 20 之间")
+        if k == "anomaly_auto_funding_profit_ratio_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 1 or v_num > 90:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="费率吞噬利润阈值必须在 1% 到 90% 之间")
         if k == "anomaly_window_minutes" and val != "":
             try:
                 w_num = int(float(val))

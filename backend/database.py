@@ -294,6 +294,42 @@ class MarketAnomalyLog(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
 
 
+class AnomalyTrade(Base):
+    """Independent anomaly auto-trader positions (Paper / Sub-account Live), isolated from MA trades."""
+    __tablename__ = "anomaly_trades"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    symbol = Column(String(32), nullable=False, index=True)
+    direction = Column(String(16), default="long", nullable=False)       # "long" only
+    mode = Column(String(16), default="paper", nullable=False, index=True)  # "paper" | "live"
+    status = Column(String(20), default="open", nullable=False, index=True) # "open" | "half_closed" | "closed"
+    notional_usdt = Column(Float, default=100.0, nullable=False)
+    leverage = Column(Integer, default=10, nullable=False)
+    entry_price = Column(Float, nullable=False)
+    initial_qty = Column(Float, nullable=False)
+    remaining_qty = Column(Float, nullable=False)
+    stop_loss_price = Column(Float, nullable=False)
+    tp_half_price = Column(Float, nullable=False)
+    tp_half_done = Column(Boolean, default=False, nullable=False)
+    tp_half_time = Column(DateTime, nullable=True)
+    tp_half_pnl = Column(Float, default=0.0, nullable=False)
+    peak_price = Column(Float, nullable=False)
+    last_price = Column(Float, nullable=False)
+    exit_price = Column(Float, nullable=True)
+    close_reason = Column(String(64), nullable=True)
+    funding_paid = Column(Float, default=0.0, nullable=False)            # positive = paid by long
+    high_funding_streak = Column(Integer, default=0, nullable=False)
+    last_funding_ts = Column(Float, default=0.0, nullable=False)
+    fee_paid = Column(Float, default=0.0, nullable=False)
+    realized_pnl = Column(Float, default=0.0, nullable=False)
+    unrealized_pnl = Column(Float, default=0.0, nullable=False)
+    vol_ratio = Column(Float, nullable=True)
+    pre_24h_amp_pct = Column(Float, nullable=True)
+    entry_note = Column(String, nullable=True)
+    open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+    close_time = Column(DateTime, nullable=True)
+
+
 def record_market_anomaly_log(
     item: dict,
     *,
@@ -451,6 +487,22 @@ DEFAULT_SETTINGS = {
     "anomaly_amp_threshold_pct": "8",
     "anomaly_min_quote_vol_usdt": "10000000",
     "anomaly_cooldown_minutes": "15",
+    "anomaly_auto_enabled": "0",
+    "anomaly_auto_mode": "paper",
+    "anomaly_auto_notional_usdt": "100",
+    "anomaly_auto_leverage": "10",
+    "anomaly_auto_sl_pct": "50",
+    "anomaly_auto_tp_half_pct": "100",
+    "anomaly_auto_max_concurrent": "8",
+    "anomaly_auto_sl_cooldown_hours": "2",
+    "anomaly_auto_vol_spike_ratio": "5",
+    "anomaly_auto_max_pre_24h_amp_pct": "35",
+    "anomaly_auto_trail_drawdown_pct": "25",
+    "anomaly_auto_high_funding_pct": "0.15",
+    "anomaly_auto_high_funding_streak": "3",
+    "anomaly_auto_funding_profit_ratio_pct": "15",
+    "anomaly_sub_binance_key": "",
+    "anomaly_sub_binance_secret": "",
     "ai_enabled": "0",
     "ai_mode": "shadow",
     "ai_api_base": "https://api.sensenova.cn/compatible-mode/v1",

@@ -68,7 +68,8 @@ const AppController = (() => {
     anomalyLogsPage: 1,
     anomalyLogsPageSize: 20,
     anomalyLogsTotal: 0,
-    anomalyLogsTotalPages: 1
+    anomalyLogsTotalPages: 1,
+    anomalyTradesStatusFilter: 'all'
   };
 
   // ─── Initialization ────────────────────────────────────────────────
@@ -310,8 +311,40 @@ const AppController = (() => {
     // Anomaly Logs tab & filters
     const tabAnomalyLogsLink = document.querySelector('a[href="#tabAnomalyLogs"]');
     if (tabAnomalyLogsLink) {
-      tabAnomalyLogsLink.addEventListener('shown.bs.tab', loadAnomalyLogs);
+      tabAnomalyLogsLink.addEventListener('shown.bs.tab', () => {
+        loadAnomalyTrades();
+        loadAnomalyLogs();
+      });
     }
+    const atStatusWrap = document.getElementById('anomalyTradesStatusFilter');
+    if (atStatusWrap) {
+      atStatusWrap.querySelectorAll('button[data-at-status]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.anomalyTradesStatusFilter = btn.getAttribute('data-at-status') || 'all';
+          atStatusWrap.querySelectorAll('button[data-at-status]').forEach(b => {
+            b.className = (b === btn) ? 'btn btn-primary active' : 'btn btn-outline-secondary';
+          });
+          loadAnomalyTrades();
+        });
+      });
+    }
+    const btnJumpAnomalyDocs = document.getElementById('btnJumpAnomalyDocs');
+    if (btnJumpAnomalyDocs) {
+      btnJumpAnomalyDocs.addEventListener('click', () => {
+        const stratTab = document.querySelector('a[href="#tabStrategy"]');
+        if (stratTab) {
+          bootstrap.Tab.getOrCreateInstance(stratTab).show();
+          setTimeout(() => {
+            const card = document.getElementById('anomalyStrategyDocsCard');
+            if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 180);
+        }
+      });
+    }
+    const btnRefreshAnomalyTrades = document.getElementById('btnRefreshAnomalyTrades');
+    if (btnRefreshAnomalyTrades) btnRefreshAnomalyTrades.addEventListener('click', loadAnomalyTrades);
+    const btnClearAnomalyTrades = document.getElementById('btnClearAnomalyTrades');
+    if (btnClearAnomalyTrades) btnClearAnomalyTrades.addEventListener('click', clearClosedAnomalyTrades);
     const anomalyDirWrap = document.getElementById('anomalyLogsDirFilter');
     if (anomalyDirWrap) {
       anomalyDirWrap.querySelectorAll('button[data-anomaly-dir]').forEach(btn => {
@@ -2075,7 +2108,7 @@ const AppController = (() => {
 
   async function loadAnomalyLogs() {
     try {
-      let url = `/api/market-anomalies/history?page=${state.anomalyLogsPage}&page_size=${state.anomalyLogsPageSize}&days=${state.anomalyLogsDaysFilter}`;
+      let url = `/api/market-anomalies/history?mode=${APP_ENV}&page=${state.anomalyLogsPage}&page_size=${state.anomalyLogsPageSize}&days=${state.anomalyLogsDaysFilter}`;
       if (state.anomalyLogsDirFilter) {
         url += `&direction=${encodeURIComponent(state.anomalyLogsDirFilter)}`;
       }
@@ -2198,6 +2231,142 @@ const AppController = (() => {
       }
     } catch (err) {
       console.error('[App] Clear anomaly logs error:', err);
+    }
+  }
+
+  // ─── Independent Anomaly Auto-Trader Panel ──────────────────────────────
+  async function loadAnomalyTrades() {
+    try {
+      const st = state.anomalyTradesStatusFilter || 'all';
+      const res = await fetch(`/api/anomaly-trades?status=${encodeURIComponent(st)}&mode=${APP_ENV}&limit=100`);
+      if (!res.ok) return;
+      const data = await res.json();
+      renderAnomalyTrades(data);
+    } catch (err) {
+      console.warn('[App] Load anomaly trades error:', err);
+    }
+  }
+
+  function renderAnomalyTrades(data) {
+    const stBadge = document.getElementById('anomalyAutoStatusBadge');
+    const slotBadge = document.getElementById('anomalyAutoSlotBadge');
+    const pnlEl = document.getElementById('anomalyAutoTotalPnl');
+    const wrEl = document.getElementById('anomalyAutoWinRate');
+    const tbody = document.getElementById('anomalyTradesTableBody');
+
+    const activeForEnv = Boolean(
+      data.enabled && (data.mode === 'both' || data.mode === APP_ENV)
+    );
+    if (stBadge) {
+      stBadge.textContent = activeForEnv ? '运行中' : '未启用';
+      stBadge.className = activeForEnv
+        ? 'badge bg-success-subtle text-success border border-success-subtle'
+        : 'badge bg-secondary-subtle text-secondary';
+    }
+    if (slotBadge) {
+      slotBadge.textContent = `持仓 ${data.active_count ?? 0} / ${data.max_concurrent ?? 8}`;
+    }
+    if (pnlEl) {
+      const tp = Number(data.total_pnl || 0);
+      pnlEl.textContent = `净盈亏 ${tp >= 0 ? '+' : ''}${tp.toFixed(2)} U`;
+      pnlEl.className = `small fw-semibold ${tp >= 0 ? 'text-success' : 'text-danger'}`;
+    }
+    if (wrEl) {
+      wrEl.textContent = `胜率 ${Number(data.win_rate || 0).toFixed(1)}% (${data.win_count ?? 0}/${data.closed_count ?? 0})`;
+    }
+    if (!tbody) return;
+
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (items.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="10" class="text-center text-secondary py-4">暂无异动自动交易记录（可在「设置 → 异动自动交易」开启开关）</td></tr>';
+      return;
+    }
+
+    const reasonLabel = {
+      stop_loss: '止损(-50%)',
+      breakeven_stop: '保本止损',
+      trailing_stop: '回撤追踪止盈',
+      funding_exhaustion_trailing: '高费率+衰减止盈',
+      manual: '手动平仓'
+    };
+
+    tbody.innerHTML = items.map(t => {
+      let statusBadge = '<span class="badge bg-primary-subtle text-primary">持仓中</span>';
+      if (t.status === 'half_closed') {
+        statusBadge = '<span class="badge bg-warning-subtle text-warning border border-warning-subtle">已出半长拿</span>';
+      } else if (t.status === 'closed') {
+        const rl = reasonLabel[t.close_reason] || (t.close_reason || '已平仓');
+        statusBadge = `<span class="badge bg-secondary-subtle text-secondary">${_escapeHtml(rl)}</span>`;
+      }
+      const totalPnl = Number(t.total_pnl || 0);
+      const pnlCls = totalPnl >= 0 ? 'text-success' : 'text-danger';
+      const curOrExit = t.status === 'closed' ? t.exit_price : t.last_price;
+      const volStr = t.vol_ratio != null ? `${Number(t.vol_ratio).toFixed(1)}x` : '—';
+      const ampStr = t.pre_24h_amp_pct != null ? `${Number(t.pre_24h_amp_pct).toFixed(1)}%` : '—';
+      const actionBtn = t.status !== 'closed'
+        ? `<button class="btn btn-outline-danger btn-sm py-0 px-2 btn-close-anomaly-trade" data-trade-id="${Number(t.id)}">平仓</button>`
+        : '<span class="text-secondary small">—</span>';
+
+      const subTimeHtml = t.close_time
+        ? `<div class="text-secondary" style="font-size:11px;">平 ${_fmtLogTime(t.close_time)}</div>`
+        : (t.tp_half_time ? `<div class="text-success" style="font-size:11px;">出半 ${_fmtLogTime(t.tp_half_time)}</div>` : '');
+
+      return `
+        <tr>
+          <td class="ps-3 py-2 text-secondary">#${Number(t.id)}</td>
+          <td class="py-2 text-secondary font-monospace small">
+            <div>开 ${_fmtLogTime(t.open_time)}</div>
+            ${subTimeHtml}
+          </td>
+          <td class="py-2 fw-semibold">${_escapeHtml(t.symbol)}</td>
+          <td class="py-2">${statusBadge}</td>
+          <td class="py-2 font-monospace small">
+            <div>开 ${_fmtAnomalyPrice(t.entry_price)}</div>
+            <div class="text-secondary" style="font-size:11px;">${t.status === 'closed' ? '平' : '现'} ${_fmtAnomalyPrice(curOrExit)} (峰 ${_fmtAnomalyPrice(t.peak_price)})</div>
+          </td>
+          <td class="py-2 font-monospace small">
+            <div class="text-danger">SL ${_fmtAnomalyPrice(t.stop_loss_price)}</div>
+            <div class="text-success" style="font-size:11px;">TP半 ${_fmtAnomalyPrice(t.tp_half_price)}${t.tp_half_done ? ' ✓' : ''}</div>
+          </td>
+          <td class="py-2 font-monospace small">
+            <div>量比 ${volStr}</div>
+            <div class="text-secondary" style="font-size:11px;">前24h ${ampStr}</div>
+          </td>
+          <td class="py-2 font-monospace small">
+            <div>落袋 ${Number(t.tp_half_pnl || 0) >= 0 ? '+' : ''}${Number(t.tp_half_pnl || 0).toFixed(2)}U | 浮 ${Number(t.unrealized_pnl || 0) >= 0 ? '+' : ''}${Number(t.unrealized_pnl || 0).toFixed(2)}U</div>
+            <div class="text-secondary" style="font-size:11px;">费率 -${Number(t.funding_paid || 0).toFixed(2)}U (连高${Number(t.high_funding_streak || 0)}次)</div>
+          </td>
+          <td class="py-2 font-monospace fw-semibold ${pnlCls}">
+            <div>${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} U</div>
+            <div style="font-size:11px;">${Number(t.roi_notional_pct || 0) >= 0 ? '+' : ''}${Number(t.roi_notional_pct || 0).toFixed(1)}%</div>
+          </td>
+          <td class="pe-3 py-2">${actionBtn}</td>
+        </tr>
+      `;
+    }).join('');
+
+    tbody.querySelectorAll('.btn-close-anomaly-trade').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const tid = btn.getAttribute('data-trade-id');
+        if (!tid || !confirm(`确定按市价手动平仓异动单 #${tid} 吗？`)) return;
+        try {
+          const res = await fetch(`/api/anomaly-trades/${tid}/close`, { method: 'POST' });
+          if (res.ok) loadAnomalyTrades();
+        } catch (err) {
+          console.error('[App] Manual close anomaly trade error:', err);
+        }
+      });
+    });
+  }
+
+  async function clearClosedAnomalyTrades() {
+    const envLabel = APP_ENV === 'live' ? '实盘' : '模拟盘';
+    if (!confirm(`确定清空所有已平仓的异动${envLabel}记录吗？（持仓中的记录不会被删除）`)) return;
+    try {
+      const res = await fetch(`/api/anomaly-trades/clear?mode=${APP_ENV}`, { method: 'POST' });
+      if (res.ok) loadAnomalyTrades();
+    } catch (err) {
+      console.error('[App] Clear anomaly trades error:', err);
     }
   }
 

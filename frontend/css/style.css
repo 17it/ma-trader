@@ -1245,6 +1245,35 @@ hr {
   width: 16px;
   text-align: center;
 }
+.settings-section-box.is-collapsible .settings-section-header {
+  cursor: pointer;
+  user-select: none;
+}
+.settings-section-box.is-collapsible .settings-section-header:hover {
+  opacity: 0.9;
+}
+.settings-section-box.is-collapsed {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+.settings-section-box.is-collapsed .settings-section-header {
+  padding-bottom: 0;
+  margin-bottom: 0;
+  border-bottom: none;
+}
+.settings-section-box.is-collapsed > :not(.settings-section-header) {
+  display: none !important;
+}
+.settings-section-chevron {
+  display: inline-block;
+  margin-right: 4px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  transition: transform 0.18s ease;
+}
+.settings-section-box:not(.is-collapsed) .settings-section-chevron {
+  transform: rotate(90deg);
+}
 .settings-section-box .form-label {
   margin-bottom: 3px;
   color: var(--text-regular);

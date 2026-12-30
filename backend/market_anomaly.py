@@ -164,6 +164,7 @@ class MarketAnomalyMonitor:
         # symbol -> last alert epoch ts
         self._last_alert_ts: Dict[str, float] = {}
         self._alert_tasks: set[asyncio.Task] = set()
+        self._alert_callbacks: List[Any] = []
         self._send_sem = asyncio.Semaphore(4)
 
         self.recent_alerts: Deque[dict] = deque(maxlen=50)
@@ -216,6 +217,11 @@ class MarketAnomalyMonitor:
             if self._running and self._ws_task and not self._ws_task.done():
                 self._ws_task.cancel()
                 self._ws_task = asyncio.create_task(self._ws_loop(), name="market-anomaly-ws")
+
+    def register_alert_callback(self, callback: Any) -> None:
+        """Register an async/sync callback(item, suggestion) invoked on every anomaly alert."""
+        if callback not in self._alert_callbacks:
+            self._alert_callbacks.append(callback)
 
     def start(self) -> None:
         if self._running:
@@ -660,6 +666,17 @@ class MarketAnomalyMonitor:
                 )
             except Exception as exc:
                 logger.warning("Failed to persist anomaly log for %s: %s", item["symbol"], exc)
+
+            # Dispatch to registered independent consumers (e.g. AnomalyAutoTrader)
+            for cb in list(self._alert_callbacks):
+                try:
+                    res = cb(item, sug)
+                    if asyncio.iscoroutine(res):
+                        t_cb = asyncio.create_task(res, name=f"anomaly-cb-{item['symbol']}")
+                        self._alert_tasks.add(t_cb)
+                        t_cb.add_done_callback(self._alert_tasks.discard)
+                except Exception as exc:
+                    logger.warning("Anomaly alert callback failed for %s: %s", item["symbol"], exc)
 
             micro_parts = []
             if sug["basis_pct"] is not None:
