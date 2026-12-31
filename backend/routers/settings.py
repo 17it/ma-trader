@@ -91,7 +91,28 @@ ALLOWED_SETTING_KEYS = {
     "ai_min_confidence",
     "ai_timeout_sec",
 }
-PAPER_SHARED_WRITABLE_KEYS = {"http_proxy"}
+PAPER_SHARED_WRITABLE_KEYS = {
+    "http_proxy",
+    "anomaly_auto_enabled",
+    "anomaly_auto_mode",
+    "anomaly_auto_notional_usdt",
+    "anomaly_auto_leverage",
+    "anomaly_auto_sl_pct",
+    "anomaly_auto_tp_half_pct",
+    "anomaly_auto_max_concurrent",
+    "anomaly_auto_sl_cooldown_hours",
+    "anomaly_auto_vol_spike_ratio",
+    "anomaly_auto_max_pre_24h_amp_pct",
+    "anomaly_auto_require_breakout_24h",
+    "anomaly_auto_max_5m_wick_retrace_pct",
+    "anomaly_auto_trail_drawdown_pct",
+    "anomaly_auto_high_funding_pct",
+    "anomaly_auto_high_funding_streak",
+    "anomaly_auto_funding_profit_ratio_pct",
+    "anomaly_auto_stagnation_be_enabled",
+    "anomaly_auto_stagnation_peak_pct",
+    "anomaly_auto_stagnation_hours",
+}
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 _MASK_PREFIX = "****"
 

@@ -510,7 +510,34 @@ const SettingsManager = (() => {
       telegram_chat_id: document.getElementById('telegramChatId').value.trim(),
       max_daily_loss:   document.getElementById('maxDailyLoss').value.trim() || '5',
       cooldown_bars:    (document.getElementById('cooldownBars')?.value ?? '30').toString().trim() || '30',
+      anomaly_auto_enabled: document.getElementById('anomalyAutoEnabled')?.checked ? '1' : '0',
+      anomaly_auto_max_concurrent: (document.getElementById('anomalyAutoMaxConcurrent')?.value ?? '8').toString().trim() || '8',
+      anomaly_auto_notional_usdt: (document.getElementById('anomalyAutoNotionalUsdt')?.value ?? '100').toString().trim() || '100',
+      anomaly_auto_leverage: (document.getElementById('anomalyAutoLeverage')?.value ?? '2').toString().trim() || '2',
+      anomaly_auto_sl_pct: (document.getElementById('anomalyAutoSlPct')?.value ?? '45').toString().trim() || '45',
+      anomaly_auto_tp_half_pct: (document.getElementById('anomalyAutoTpHalfPct')?.value ?? '100').toString().trim() || '100',
+      anomaly_auto_sl_cooldown_hours: (document.getElementById('anomalyAutoSlCooldownHours')?.value ?? '2').toString().trim() || '2',
+      anomaly_auto_vol_spike_ratio: (document.getElementById('anomalyAutoVolSpikeRatio')?.value ?? '5').toString().trim() || '5',
+      anomaly_auto_max_pre_24h_amp_pct: (document.getElementById('anomalyAutoMaxPre24hAmpPct')?.value ?? '20').toString().trim() || '20',
+      anomaly_auto_require_breakout_24h: document.getElementById('anomalyAutoRequireBreakout24h')?.checked ? '1' : '0',
+      anomaly_auto_max_5m_wick_retrace_pct: (document.getElementById('anomalyAutoMax5mWickRetracePct')?.value ?? '30').toString().trim() || '30',
+      anomaly_auto_trail_drawdown_pct: (document.getElementById('anomalyAutoTrailDrawdownPct')?.value ?? '25').toString().trim() || '25',
+      anomaly_auto_high_funding_pct: (document.getElementById('anomalyAutoHighFundingPct')?.value ?? '0.15').toString().trim() || '0.15',
+      anomaly_auto_high_funding_streak: (document.getElementById('anomalyAutoHighFundingStreak')?.value ?? '3').toString().trim() || '3',
+      anomaly_auto_funding_profit_ratio_pct: (document.getElementById('anomalyAutoFundingProfitRatioPct')?.value ?? '15').toString().trim() || '15',
+      anomaly_auto_stagnation_be_enabled: document.getElementById('anomalyAutoStagnationBeEnabled')?.checked ? '1' : '0',
+      anomaly_auto_stagnation_peak_pct: (document.getElementById('anomalyAutoStagnationPeakPct')?.value ?? '20').toString().trim() || '20',
+      anomaly_auto_stagnation_hours: (document.getElementById('anomalyAutoStagnationHours')?.value ?? '2').toString().trim() || '2',
     };
+    const aaPaperChecked = !!document.getElementById('anomalyAutoModePaper')?.checked;
+    const aaLiveChecked = !!document.getElementById('anomalyAutoModeLive')?.checked;
+    if (aaPaperChecked && aaLiveChecked) {
+      payload.anomaly_auto_mode = 'both';
+    } else if (aaLiveChecked) {
+      payload.anomaly_auto_mode = 'live';
+    } else {
+      payload.anomaly_auto_mode = 'paper';
+    }
     if (!IS_DEMO) {
       payload.binance_key = document.getElementById('binanceKey').value.trim();
       payload.binance_secret = document.getElementById('binanceSecret').value.trim();
@@ -522,33 +549,6 @@ const SettingsManager = (() => {
       payload.anomaly_amp_threshold_pct = (document.getElementById('anomalyAmpThresholdPct')?.value ?? '8').toString().trim() || '8';
       payload.anomaly_min_quote_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('anomalyMinQuoteVolWan')?.value ?? '1000') || 0) * 10000)));
       payload.anomaly_cooldown_minutes = (document.getElementById('anomalyCooldownMinutes')?.value ?? '15').toString().trim() || '15';
-      payload.anomaly_auto_enabled = document.getElementById('anomalyAutoEnabled')?.checked ? '1' : '0';
-      const aaPaperChecked = !!document.getElementById('anomalyAutoModePaper')?.checked;
-      const aaLiveChecked = !!document.getElementById('anomalyAutoModeLive')?.checked;
-      if (aaPaperChecked && aaLiveChecked) {
-        payload.anomaly_auto_mode = 'both';
-      } else if (aaLiveChecked) {
-        payload.anomaly_auto_mode = 'live';
-      } else {
-        payload.anomaly_auto_mode = 'paper';
-      }
-      payload.anomaly_auto_max_concurrent = (document.getElementById('anomalyAutoMaxConcurrent')?.value ?? '8').toString().trim() || '8';
-      payload.anomaly_auto_notional_usdt = (document.getElementById('anomalyAutoNotionalUsdt')?.value ?? '100').toString().trim() || '100';
-      payload.anomaly_auto_leverage = (document.getElementById('anomalyAutoLeverage')?.value ?? '2').toString().trim() || '2';
-      payload.anomaly_auto_sl_pct = (document.getElementById('anomalyAutoSlPct')?.value ?? '45').toString().trim() || '45';
-      payload.anomaly_auto_tp_half_pct = (document.getElementById('anomalyAutoTpHalfPct')?.value ?? '100').toString().trim() || '100';
-      payload.anomaly_auto_sl_cooldown_hours = (document.getElementById('anomalyAutoSlCooldownHours')?.value ?? '2').toString().trim() || '2';
-      payload.anomaly_auto_vol_spike_ratio = (document.getElementById('anomalyAutoVolSpikeRatio')?.value ?? '5').toString().trim() || '5';
-      payload.anomaly_auto_max_pre_24h_amp_pct = (document.getElementById('anomalyAutoMaxPre24hAmpPct')?.value ?? '20').toString().trim() || '20';
-      payload.anomaly_auto_require_breakout_24h = document.getElementById('anomalyAutoRequireBreakout24h')?.checked ? '1' : '0';
-      payload.anomaly_auto_max_5m_wick_retrace_pct = (document.getElementById('anomalyAutoMax5mWickRetracePct')?.value ?? '30').toString().trim() || '30';
-      payload.anomaly_auto_trail_drawdown_pct = (document.getElementById('anomalyAutoTrailDrawdownPct')?.value ?? '25').toString().trim() || '25';
-      payload.anomaly_auto_high_funding_pct = (document.getElementById('anomalyAutoHighFundingPct')?.value ?? '0.15').toString().trim() || '0.15';
-      payload.anomaly_auto_high_funding_streak = (document.getElementById('anomalyAutoHighFundingStreak')?.value ?? '3').toString().trim() || '3';
-      payload.anomaly_auto_funding_profit_ratio_pct = (document.getElementById('anomalyAutoFundingProfitRatioPct')?.value ?? '15').toString().trim() || '15';
-      payload.anomaly_auto_stagnation_be_enabled = document.getElementById('anomalyAutoStagnationBeEnabled')?.checked ? '1' : '0';
-      payload.anomaly_auto_stagnation_peak_pct = (document.getElementById('anomalyAutoStagnationPeakPct')?.value ?? '20').toString().trim() || '20';
-      payload.anomaly_auto_stagnation_hours = (document.getElementById('anomalyAutoStagnationHours')?.value ?? '2').toString().trim() || '2';
       const subKey = (document.getElementById('anomalySubBinanceKey')?.value || '').trim();
       const subSec = (document.getElementById('anomalySubBinanceSecret')?.value || '').trim();
       if (subKey) payload.anomaly_sub_binance_key = subKey;
