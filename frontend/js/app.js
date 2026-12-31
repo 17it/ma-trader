@@ -286,7 +286,18 @@ const AppController = (() => {
 
     const tabLogsLink = document.querySelector('a[href="#tabLogs"]');
     if (tabLogsLink) {
-      tabLogsLink.addEventListener('shown.bs.tab', loadOperationLogs);
+      tabLogsLink.addEventListener('shown.bs.tab', () => {
+        const sysPane = document.getElementById('tabSystemLogs');
+        if (sysPane && sysPane.classList.contains('active')) {
+          loadSystemLogs();
+        } else {
+          loadOperationLogs();
+        }
+      });
+    }
+    const subTabOpLogsLink = document.querySelector('a[href="#subTabOpLogs"]');
+    if (subTabOpLogsLink) {
+      subTabOpLogsLink.addEventListener('shown.bs.tab', loadOperationLogs);
     }
 
     const logsTypeWrap = document.getElementById('logsTypeFilter');
@@ -2510,7 +2521,9 @@ const AppController = (() => {
   // ─── System Logs (persistent homepage logs with pagination + keyword filter) ─
   let _sysLogsRefreshTimer = null;
   function _scheduleSystemLogsRefresh() {
+    const parentPane = document.getElementById('tabLogs');
     const pane = document.getElementById('tabSystemLogs');
+    if (!parentPane || !parentPane.classList.contains('active')) return;
     if (!pane || !pane.classList.contains('active')) return;
     clearTimeout(_sysLogsRefreshTimer);
     _sysLogsRefreshTimer = setTimeout(() => loadSystemLogs(), 250);
