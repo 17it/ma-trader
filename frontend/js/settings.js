@@ -427,6 +427,9 @@ const SettingsManager = (() => {
     if (aaStagEnEl) aaStagEnEl.checked = String(settings.anomaly_auto_stagnation_be_enabled ?? '1') !== '0';
     aaSetVal('anomalyAutoStagnationPeakPct', 'anomaly_auto_stagnation_peak_pct', '20');
     aaSetVal('anomalyAutoStagnationHours', 'anomaly_auto_stagnation_hours', '2');
+    aaSetVal('anomalyAutoInstantBePeakPct', 'anomaly_auto_instant_be_peak_pct', '30');
+    aaSetVal('anomalyAutoProfitLockPeakPct', 'anomaly_auto_profit_lock_peak_pct', '50');
+    aaSetVal('anomalyAutoProfitLockSlPct', 'anomaly_auto_profit_lock_sl_pct', '15');
     aaSetVal('anomalySubBinanceKey', 'anomaly_sub_binance_key', '');
     aaSetVal('anomalySubBinanceSecret', 'anomaly_sub_binance_secret', '');
 
@@ -554,6 +557,9 @@ const SettingsManager = (() => {
       anomaly_auto_stagnation_be_enabled: document.getElementById('anomalyAutoStagnationBeEnabled')?.checked ? '1' : '0',
       anomaly_auto_stagnation_peak_pct: (document.getElementById('anomalyAutoStagnationPeakPct')?.value ?? '20').toString().trim() || '20',
       anomaly_auto_stagnation_hours: (document.getElementById('anomalyAutoStagnationHours')?.value ?? '2').toString().trim() || '2',
+      anomaly_auto_instant_be_peak_pct: (document.getElementById('anomalyAutoInstantBePeakPct')?.value ?? '30').toString().trim() || '30',
+      anomaly_auto_profit_lock_peak_pct: (document.getElementById('anomalyAutoProfitLockPeakPct')?.value ?? '50').toString().trim() || '50',
+      anomaly_auto_profit_lock_sl_pct: (document.getElementById('anomalyAutoProfitLockSlPct')?.value ?? '15').toString().trim() || '15',
     };
     if (IS_DEMO) {
       payload.squeeze_paper_enabled = document.getElementById('squeezePaperEnabled')?.checked ? '1' : '0';

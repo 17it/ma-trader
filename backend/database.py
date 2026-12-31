@@ -570,6 +570,9 @@ DEFAULT_SETTINGS = {
     "anomaly_auto_stagnation_be_enabled": "1",
     "anomaly_auto_stagnation_peak_pct": "20",
     "anomaly_auto_stagnation_hours": "2",
+    "anomaly_auto_instant_be_peak_pct": "30",
+    "anomaly_auto_profit_lock_peak_pct": "50",
+    "anomaly_auto_profit_lock_sl_pct": "15",
     "anomaly_sub_binance_key": "",
     "anomaly_sub_binance_secret": "",
     # Strategy 1 (Paper-only): Short Squeeze
