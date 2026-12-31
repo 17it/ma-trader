@@ -2643,6 +2643,14 @@ const AppController = (() => {
   }
 
   // ─── Paper-Only Alpha Strategies (Strategy 1: Short Squeeze, Strategy 2: Blow-Off Short) ───
+  function _fmtAnomPrice(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n >= 100) return n.toFixed(2);
+    if (n >= 1) return n.toFixed(4);
+    return n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') || '0';
+  }
+
   const _PA_META = {
     short_squeeze: {
       prefix: 'sq',
@@ -2913,7 +2921,7 @@ const AppController = (() => {
       } else if (t.status === 'closed') {
         const lbl = reasonLabel[t.close_reason] || t.close_reason || '已平仓';
         const cls = Number(t.total_pnl || 0) >= 0 ? 'bg-success-subtle text-success' : 'bg-danger-subtle text-danger';
-        statusBadge = `<span class="badge ${cls}">${esc(lbl)}</span>`;
+        statusBadge = `<span class="badge ${cls}">${_escapeHtml(lbl)}</span>`;
       }
       const tp = Number(t.total_pnl || 0);
       const pnlPct = Number(t.pnl_pct || 0);
@@ -2941,7 +2949,7 @@ const AppController = (() => {
         ? `<button type="button" class="btn btn-outline-danger btn-xs btn-close-pa-trade" data-trade-id="${Number(t.id)}" title="按市价手动平仓">平仓</button>`
         : '<span class="text-secondary small">—</span>';
       const subTime = t.close_time ? `<div class="text-secondary">平 ${_fmtLogTime(t.close_time)}</div>` : '';
-      const symLink = `<button type="button" class="btn btn-link p-0 fw-semibold anomaly-symbol-link pa-symbol-link" data-symbol="${esc(t.symbol)}" data-trade-id="${Number(t.id)}" title="点击查看 15m K线及买卖点">${esc(t.symbol)}<i class="fa-solid fa-chart-line ms-1" style="font-size:11px;opacity:.75;"></i></button>`;
+      const symLink = `<button type="button" class="btn btn-link p-0 fw-semibold anomaly-symbol-link pa-symbol-link" data-symbol="${_escapeHtml(t.symbol)}" data-trade-id="${Number(t.id)}" title="点击查看 15m K线及买卖点">${_escapeHtml(t.symbol)}<i class="fa-solid fa-chart-line ms-1" style="font-size:11px;opacity:.75;"></i></button>`;
 
       rowsHtml.push(`
         <tr>
@@ -3071,7 +3079,7 @@ const AppController = (() => {
       const rows = [];
       const cards = [];
       items.forEach(s => {
-        const decBadge = decBadgeMap[s.decision] || `<span class="badge bg-secondary">${esc(s.decision)}</span>`;
+        const decBadge = decBadgeMap[s.decision] || `<span class="badge bg-secondary">${_escapeHtml(s.decision)}</span>`;
         const frStr = s.funding_pct !== null && s.funding_pct !== undefined
           ? `${Number(s.funding_pct) >= 0 ? '+' : ''}${Number(s.funding_pct).toFixed(3)}%` : '—';
         const chgStr = s.change_24h_pct !== null && s.change_24h_pct !== undefined
@@ -3089,22 +3097,22 @@ const AppController = (() => {
           <tr>
             <td class="ps-3 text-secondary small font-monospace">#${Number(s.id)}</td>
             <td class="small font-monospace">${_fmtLogTime(s.created_at)}</td>
-            <td class="fw-semibold">${esc(s.symbol)}</td>
+            <td class="fw-semibold">${_escapeHtml(s.symbol)}</td>
             <td>${decBadge}</td>
             <td class="small font-monospace">${_fmtAnomPrice(s.price)}</td>
             <td class="small font-monospace">${col6}</td>
             <td class="small font-monospace">${col7}</td>
-            <td class="pe-3 small">${esc(s.reason || '—')}</td>
+            <td class="pe-3 small">${_escapeHtml(s.reason || '—')}</td>
           </tr>
         `);
         cards.push(`
           <div class="anomaly-mobile-card">
             <div class="anomaly-mobile-head">
-              <div class="d-flex align-items-center gap-2"><span class="fw-semibold">${esc(s.symbol)}</span>${decBadge}</div>
+              <div class="d-flex align-items-center gap-2"><span class="fw-semibold">${_escapeHtml(s.symbol)}</span>${decBadge}</div>
               <span class="small font-monospace">${_fmtAnomPrice(s.price)}</span>
             </div>
             <div class="small text-secondary mb-1 font-monospace">费率 ${frStr} · 24h ${chgStr} · ${oiStr}</div>
-            <div class="small">${esc(s.reason || '—')}</div>
+            <div class="small">${_escapeHtml(s.reason || '—')}</div>
             <div class="anomaly-mobile-footer font-monospace"><span>#${Number(s.id)}</span><span>${_fmtLogTime(s.created_at)}</span></div>
           </div>
         `);
@@ -3114,10 +3122,18 @@ const AppController = (() => {
     }
 
     const pager = document.getElementById(`${p}SignalsPagination`);
-    if (pager && typeof renderElPagination === 'function') {
-      renderElPagination(pager, page, totalPages, (nextPage) => {
-        _paState[strat].page = nextPage;
-        loadPaperAlphaSignals(strat);
+    if (pager && typeof window.renderTablePagination === 'function') {
+      window.renderTablePagination({
+        infoEl,
+        ulEl: pager,
+        page,
+        totalPages,
+        pageSize,
+        total,
+        onPageChange: (nextPage) => {
+          _paState[strat].page = nextPage;
+          loadPaperAlphaSignals(strat);
+        },
       });
     }
   }
