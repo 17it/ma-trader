@@ -156,6 +156,11 @@
           <i class="fa-solid fa-chart-bar me-1"></i>统计
         </a>
       </li>
+      <li class="nav-item">
+        <a class="nav-link" data-bs-toggle="tab" href="#tabAnomalyLogs">
+          <i class="fa-solid fa-bolt me-1"></i>异动查询
+        </a>
+      </li>
       <li class="nav-item" id="navBacktestItem">
         <a class="nav-link" data-bs-toggle="tab" href="#tabBacktest">
           <i class="fa-solid fa-flask me-1"></i>回测
@@ -169,11 +174,6 @@
       <li class="nav-item">
         <a class="nav-link" data-bs-toggle="tab" href="#tabLogs">
           <i class="fa-solid fa-terminal me-1"></i>操作日志
-        </a>
-      </li>
-      <li class="nav-item">
-        <a class="nav-link" data-bs-toggle="tab" href="#tabAnomalyLogs">
-          <i class="fa-solid fa-bolt me-1"></i>异动查询
         </a>
       </li>
       <li class="nav-item">
@@ -291,7 +291,7 @@
                 <i class="fa-solid fa-sliders me-2"></i>全局设置
               </div>
               <div class="card-body">
-                <form id="globalSettingsForm">
+                <form id="globalSettingsForm" novalidate>
                   <!-- 1. Binance Exchange API -->
                   <div class="settings-section-box" id="binanceSettingsBlock">
                     <div class="settings-section-header">

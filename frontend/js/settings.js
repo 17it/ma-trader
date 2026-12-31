@@ -9,6 +9,7 @@ const SettingsManager = (() => {
   let modalInstance = null;
   let editingId = null;
   let monitorTimer = null;
+  let settingsLoaded = false;
 
   function _esc(str) {
     if (str === null || str === undefined) return '';
@@ -400,6 +401,7 @@ const SettingsManager = (() => {
     if (anomCdEl) anomCdEl.value = settings.anomaly_cooldown_minutes || '15';
 
     // Independent Anomaly Auto-Trader settings
+    settingsLoaded = true;
     const aaEnEl = document.getElementById('anomalyAutoEnabled');
     if (aaEnEl) aaEnEl.checked = String(settings.anomaly_auto_enabled ?? '0') === '1';
     const aaModeVal = String(settings.anomaly_auto_mode || 'paper').toLowerCase();
@@ -410,7 +412,7 @@ const SettingsManager = (() => {
       aaPaperEl.checked = (aaModeVal === 'paper' || aaModeVal === 'both');
     }
     if (aaLiveEl) {
-      aaLiveEl.disabled = false;
+      aaLiveEl.disabled = IS_DEMO;
       aaLiveEl.checked = (aaModeVal === 'live' || aaModeVal === 'both');
     }
     const aaSetVal = (id, key, def) => {
@@ -497,6 +499,10 @@ const SettingsManager = (() => {
   // ─── Save global settings ────────────────────────────────────────────
   async function saveGlobalSettings(e) {
     e.preventDefault();
+    if (!settingsLoaded) {
+      alert('⚠️ 设置尚未加载完成，请刷新页面后再保存，避免覆盖现有配置。');
+      return;
+    }
     const btn = document.querySelector('#globalSettingsForm button[type="submit"]');
     const originalText = btn ? btn.innerHTML : '';
     if (btn) {

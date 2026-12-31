@@ -144,7 +144,22 @@ def _mask_settings_response(raw: Dict[str, str]) -> Dict[str, str]:
     for k in SECRET_KEYS:
         if k in masked:
             masked[k] = _mask_secret(masked[k])
+    if masked.get("http_proxy"):
+        masked["http_proxy"] = _sanitize_proxy_for_display(masked["http_proxy"])
     return masked
+
+
+def _is_forbidden_ai_host(hostname: str) -> bool:
+    """Block loopback, private, link-local, and cloud metadata addresses to prevent SSRF."""
+    import ipaddress
+    h = (hostname or "").strip().lower().rstrip(".")
+    if not h or h in {"localhost", "localhost.localdomain", "metadata.google.internal"}:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+    except ValueError:
+        return False
 
 
 def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
@@ -157,6 +172,9 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
             # Client did not edit this secret field; keep the stored DB value.
             continue
         if k == "http_proxy" and val:
+            if "://***@" in val:
+                # Client echoed back sanitized proxy placeholder; preserve existing DB credentials
+                continue
             parsed = urlparse(val)
             if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES or not parsed.hostname:
                 raise HTTPException(
@@ -391,6 +409,11 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="AI API Base URL 必须为有效的 http(s):// 地址",
                 )
+            if _is_forbidden_ai_host(parsed_ai.hostname):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="AI API Base URL 禁止指向本地回环、内网或元数据地址",
+                )
             val = val.rstrip("/")
         if k == "ai_min_confidence" and val != "":
             try:
@@ -547,18 +570,35 @@ def write_settings(
         raw_updates = {str(k): str(v) for k, v in body.items() if k != "settings"}
 
     updates = _validate_settings_updates(raw_updates)
+    existing_settings = get_all_settings(db)
+
     if env == "paper":
         paper_updates: Dict[str, str] = {}
         for k, v in updates.items():
-            # R5: strict whitelist. The paper environment may only write its own scoped keys plus the shared
-            # http_proxy; live-only keys (Binance keys, pushplus_token, anomaly_*, trading_mode) are dropped.
             if k in PAPER_SCOPED_SETTING_KEYS:
                 paper_updates[f"paper:{k}"] = v
             elif k in PAPER_SHARED_WRITABLE_KEYS:
-                paper_updates[k] = v
+                # C-3: /demo (env=paper) may toggle the paper bit of anomaly_auto_mode but must never toggle live
+                if k == "anomaly_auto_mode":
+                    cur_mode = (existing_settings.get("anomaly_auto_mode") or "paper").strip().lower()
+                    cur_live_on = cur_mode in {"live", "both"}
+                    want_paper_on = v in {"paper", "both"}
+                    if cur_live_on and want_paper_on:
+                        paper_updates[k] = "both"
+                    elif cur_live_on and not want_paper_on:
+                        paper_updates[k] = "live"
+                    else:
+                        paper_updates[k] = "paper"
+                else:
+                    paper_updates[k] = v
         updates = paper_updates
     else:
-        existing_settings = get_all_settings(db)
+        # H-9: Prevent ai_api_key exfiltration by clearing stored key if ai_api_base host changed without a new key
+        if "ai_api_base" in updates and "ai_api_key" not in updates:
+            old_host = (urlparse(existing_settings.get("ai_api_base") or "").hostname or "").lower()
+            new_host = (urlparse(updates.get("ai_api_base") or "").hostname or "").lower()
+            if old_host and new_host and old_host != new_host:
+                updates["ai_api_key"] = ""
 
         # M1: Block modifying or clearing sub-account API credentials while live anomaly positions are open
         sub_cred_changed = any(
@@ -581,60 +621,60 @@ def write_settings(
                     detail=f"当前仍有 {open_live_anom} 笔持仓中的异动子账户实盘订单，请先平仓后再修改或清空子账户 API Key/Secret",
                 )
 
-        touching_anomaly_cfg = any(
-            k in updates
-            for k in (
-                "anomaly_auto_enabled",
-                "anomaly_auto_mode",
-                "anomaly_auto_leverage",
-                "anomaly_auto_sl_pct",
-                "anomaly_sub_binance_key",
-                "anomaly_sub_binance_secret",
-                "binance_key",
-            )
+    # C-3 + H-4: Enforce anomaly leverage/SL & sub-account safety guards uniformly across BOTH paper and live
+    touching_anomaly_cfg = any(
+        k in updates
+        for k in (
+            "anomaly_auto_enabled",
+            "anomaly_auto_mode",
+            "anomaly_auto_leverage",
+            "anomaly_auto_sl_pct",
+            "anomaly_sub_binance_key",
+            "anomaly_sub_binance_secret",
+            "binance_key",
         )
-        if touching_anomaly_cfg:
-            merged = {**existing_settings, **updates}
-            sub_k = (merged.get("anomaly_sub_binance_key") or "").strip()
-            sub_s = (merged.get("anomaly_sub_binance_secret") or "").strip()
-            main_k = (merged.get("binance_key") or "").strip()
-            if sub_k and main_k and sub_k == main_k:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="异动子账户 API Key 不能与主账户 API Key 相同，请使用独立子账户",
-                )
-            aa_en = str(merged.get("anomaly_auto_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"}
-            aa_mode = str(merged.get("anomaly_auto_mode", "paper")).strip().lower()
-            if aa_en and aa_mode in {"live", "both"} and (not sub_k or not sub_s):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="开启异动子账户实盘交易前，请先填写独立的子账户 API Key 和 Secret",
-                )
+    )
+    if touching_anomaly_cfg:
+        from anomaly_trader import max_anomaly_sl_pct_for_leverage
+        merged = {**existing_settings, **updates}
+        sub_k = (merged.get("anomaly_sub_binance_key") or "").strip()
+        sub_s = (merged.get("anomaly_sub_binance_secret") or "").strip()
+        main_k = (merged.get("binance_key") or "").strip()
+        if sub_k and main_k and sub_k == main_k:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="异动子账户 API Key 不能与主账户 API Key 相同，请使用独立子账户",
+            )
+        aa_en = str(merged.get("anomaly_auto_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"}
+        aa_mode = str(merged.get("anomaly_auto_mode", "paper")).strip().lower()
+        if aa_en and aa_mode in {"live", "both"} and (not sub_k or not sub_s):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="开启异动子账户实盘交易前，请先填写独立的子账户 API Key 和 Secret",
+            )
 
-            # H1: Isolated margin SL upper-bound check — SL must trigger safely BEFORE isolated liquidation (~90% of 1/leverage)
-            if (
-                "anomaly_auto_leverage" in updates
-                or "anomaly_auto_sl_pct" in updates
-                or (aa_en and aa_mode in {"live", "both"})
-            ):
-                try:
-                    eff_lev = max(1, min(50, int(float(merged.get("anomaly_auto_leverage") or 2))))
-                except (TypeError, ValueError):
-                    eff_lev = 2
-                try:
-                    eff_sl = float(merged.get("anomaly_auto_sl_pct") or 45.0)
-                except (TypeError, ValueError):
-                    eff_sl = 45.0
-                max_sl_pct = min(95.0, round((100.0 / eff_lev) * 0.90, 2))
-                if eff_sl > max_sl_pct + 1e-6:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=(
-                            f"逐仓 {eff_lev}x 杠杆下强平线约 -{100.0 / eff_lev:.1f}%，"
-                            f"止损跌幅不能超过 {max_sl_pct:g}%（当前 {eff_sl:g}%），"
-                            f"请调小止损跌幅（如 2x 配 44%~45%）或降低杠杆倍数"
-                        ),
-                    )
+        if (
+            "anomaly_auto_leverage" in updates
+            or "anomaly_auto_sl_pct" in updates
+            or (aa_en and aa_mode in {"live", "both"})
+        ):
+            try:
+                eff_lev = max(1, min(50, int(float(merged.get("anomaly_auto_leverage") or 2))))
+            except (TypeError, ValueError):
+                eff_lev = 2
+            try:
+                eff_sl = float(merged.get("anomaly_auto_sl_pct") or 40.0)
+            except (TypeError, ValueError):
+                eff_sl = 40.0
+            max_sl_pct = max_anomaly_sl_pct_for_leverage(eff_lev)
+            if eff_sl > max_sl_pct + 1e-6:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"逐仓 {eff_lev}x 杠杆计入维持保证金率后安全止损上限为 {max_sl_pct:g}%"
+                        f"（当前 {eff_sl:g}%），请调小止损跌幅或降低杠杆倍数"
+                    ),
+                )
 
     updated = update_settings(db, updates) if updates else get_all_settings(db)
 

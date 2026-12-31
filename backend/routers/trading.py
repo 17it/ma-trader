@@ -1801,21 +1801,26 @@ def get_market_anomaly_history(
 def clear_market_anomaly_history(
     request: Request,
     confirm: bool = Query(False, description="二次确认标记，必须传 true 才执行清空"),
-    mode: str = Query("paper", pattern="^(paper|live)$"),
+    mode: str = Query("live", pattern="^(paper|live)$"),
     db: Session = Depends(get_db),
 ):
-    """Clear persisted market anomaly alert history."""
+    """Clear persisted market anomaly alert history (live-only since history is global)."""
+    if mode != "live":
+        raise HTTPException(status_code=403, detail="全市场异动历史为全局共享数据，请在实盘页面执行清空")
     if not confirm:
         raise HTTPException(status_code=400, detail="清空异动历史需二次确认（confirm=true）")
     deleted = db.query(MarketAnomalyLog).delete()
     db.commit()
+    mon = getattr(request.app.state, "anomaly_monitor", None)
+    if mon is not None and hasattr(mon, "recent_alerts"):
+        mon.recent_alerts.clear()
     client_ip = request.client.host if request.client else "unknown"
     record_operation_log(
         log_type="clear_anomaly_history",
         title="清空全市场异动记录",
         message=f"已清空 {deleted} 条全市场异动历史记录 (来源 IP: {client_ip})",
         level="warning",
-        mode=mode,
+        mode="live",
     )
     return {"status": "cleared", "deleted": deleted}
 
@@ -1889,11 +1894,21 @@ def list_anomaly_trades(
 
 
 @router.post("/anomaly-trades/{trade_id}/close")
-async def manual_close_anomaly_trade(trade_id: int, request: Request):
-    """Manually close an active anomaly auto-trade position."""
+async def manual_close_anomaly_trade(
+    trade_id: int,
+    request: Request,
+    mode: Optional[str] = Query(None, pattern="^(paper|live)$"),
+    db: Session = Depends(get_db),
+):
+    """Manually close an active anomaly auto-trade position (with environment mode guard)."""
     trader = getattr(request.app.state, "anomaly_trader", None)
     if trader is None:
         raise HTTPException(status_code=503, detail="异动自动交易执行器未初始化")
+    target = db.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+    if target is None or target.status == "closed":
+        raise HTTPException(status_code=404, detail="未找到该持仓或已平仓")
+    if mode is not None and target.mode != mode:
+        raise HTTPException(status_code=403, detail="禁止跨环境平仓（模拟盘/实盘模式不匹配）")
     try:
         closed = await trader.close_trade_manually(trade_id)
     except RuntimeError as exc:
@@ -1920,21 +1935,32 @@ async def manual_close_anomaly_trade(trade_id: int, request: Request):
 
 
 @router.post("/anomaly-trades/clear")
-def clear_closed_anomaly_trades(
+async def clear_closed_anomaly_trades(
     request: Request,
     mode: str = Query("paper", pattern="^(paper|live)$"),
     confirm: bool = Query(False, description="二次确认标记，必须传 true 才执行清空"),
     db: Session = Depends(get_db),
 ):
-    """Clear closed anomaly trade records (never deletes active positions)."""
+    """Clear closed anomaly trade records (preserves active positions & recent SL cooldown records)."""
     if not confirm:
         raise HTTPException(status_code=400, detail="清空异动交易记录需二次确认（confirm=true）")
-    deleted = (
-        db.query(AnomalyTrade)
-        .filter(AnomalyTrade.mode == mode, AnomalyTrade.status == "closed")
-        .delete()
-    )
+    trader = getattr(request.app.state, "anomaly_trader", None)
+    sl_cd_hours = float(trader._read_settings().get("sl_cooldown_hours", 2.0)) if trader else 2.0
+    q = db.query(AnomalyTrade).filter(AnomalyTrade.mode == mode, AnomalyTrade.status == "closed")
+    if sl_cd_hours > 0:
+        cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=sl_cd_hours)
+        # Preserve closed SL/liquidation records still inside active cooldown window (H-9)
+        q = q.filter(
+            or_(
+                AnomalyTrade.close_time.is_(None),
+                AnomalyTrade.close_time < cd_cutoff,
+                ~AnomalyTrade.close_reason.in_(["stop_loss", "liquidation", "exchange_closed"]),
+            )
+        )
+    deleted = q.delete(synchronize_session=False)
     db.commit()
+    if trader is not None and hasattr(trader, "broadcast_snapshot"):
+        await trader.broadcast_snapshot(mode)
     client_ip = request.client.host if request.client else "unknown"
     record_operation_log(
         log_type="clear_anomaly_trades",

@@ -598,6 +598,7 @@ const AppController = (() => {
     const subKeyGrp = document.getElementById('anomalySubKeyGroup');
     const subSecGrp = document.getElementById('anomalySubSecretGroup');
     const notifyTitle = document.getElementById('notifySettingsTitle');
+    const btnClearAnomLogs = document.getElementById('btnClearAnomalyLogs');
     if (binanceBlk) binanceBlk.style.display = IS_DEMO ? 'none' : '';
     if (bkGrp) bkGrp.style.display = IS_DEMO ? 'none' : '';
     if (bsGrp) bsGrp.style.display = IS_DEMO ? 'none' : '';
@@ -607,6 +608,7 @@ const AppController = (() => {
     if (aiGrp) aiGrp.style.display = IS_DEMO ? 'none' : '';
     if (subKeyGrp) subKeyGrp.style.display = IS_DEMO ? 'none' : '';
     if (subSecGrp) subSecGrp.style.display = IS_DEMO ? 'none' : '';
+    if (btnClearAnomLogs) btnClearAnomLogs.style.display = IS_DEMO ? 'none' : '';
     if (notifyTitle && IS_DEMO) notifyTitle.textContent = '消息通知（TG）';
   }
 
@@ -2476,10 +2478,16 @@ const AppController = (() => {
           const tid = btn.getAttribute('data-trade-id');
           if (!tid || !confirm(`确定按市价手动平仓异动单 #${tid} 吗？`)) return;
           try {
-            const res = await fetch(`/api/anomaly-trades/${tid}/close`, { method: 'POST' });
-            if (res.ok) loadAnomalyTrades();
+            const res = await fetch(`/api/anomaly-trades/${tid}/close?mode=${APP_ENV}`, { method: 'POST' });
+            if (res.ok) {
+              loadAnomalyTrades();
+            } else {
+              const errData = await res.json().catch(() => ({}));
+              alert('❌ 异动单平仓失败：' + (errData.detail || `HTTP ${res.status}`));
+            }
           } catch (err) {
             console.error('[App] Manual close anomaly trade error:', err);
+            alert('❌ 异动单平仓请求异常：' + (err.message || err));
           }
         });
       });

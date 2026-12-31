@@ -11,11 +11,13 @@ Safety guarantees for live mode:
   4. Close orders verify live position existence first and fall back to reading the
      SL fill if the exchange already closed the position.
 """
+import functools
 import logging
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 try:
     from backend.strategy import DEFAULT_FEE_RATE, DEFAULT_SLIPPAGE_RATE
@@ -65,6 +67,18 @@ def _extract_usdt_fee(order: Optional[dict]) -> float:
     return max(0.0, total)
 
 
+def _exchange_locked(fn):
+    """Serialize synchronous ccxt exchange calls on a shared Executor instance via RLock."""
+    @functools.wraps(fn)
+    def _wrapper(self, *args, **kwargs):
+        lock = getattr(self, "_exchange_lock", None)
+        if lock is None:
+            return fn(self, *args, **kwargs)
+        with lock:
+            return fn(self, *args, **kwargs)
+    return _wrapper
+
+
 class Executor:
     """
     Handles order placement, stop-loss synchronization, and position reconciliation
@@ -74,6 +88,7 @@ class Executor:
     def __init__(self, exchange, config: dict, is_paper: Optional[bool] = None):
         self.exchange = exchange
         self.config = config
+        self._exchange_lock = threading.RLock()
         self._applied_leverage: Dict[str, int] = {}
         self._applied_margin_mode: Dict[str, str] = {}
         self._hedge_mode: Optional[bool] = None
@@ -175,13 +190,52 @@ class Executor:
             params["reduceOnly"] = True
         return params
 
-    def _fmt_qty(self, symbol: str, qty: float) -> float:
-        """Format order quantity according to exchange stepSize precision."""
+    def _get_market_limits(self, symbol: str) -> Tuple[float, float]:
+        """Return (min_qty, min_notional) from exchange market metadata if available."""
+        min_qty = 0.0
+        min_notional = 0.0
         if self.exchange is not None:
             try:
                 self._ensure_markets()
-                return float(self.exchange.amount_to_precision(symbol, qty))
+                markets = getattr(self.exchange, "markets", None) or {}
+                m = markets.get(symbol)
+                if not m:
+                    clean = _clean_symbol(symbol)
+                    for k, v in markets.items():
+                        if _clean_symbol(k) == clean:
+                            m = v
+                            break
+                if isinstance(m, dict):
+                    limits = m.get("limits") or {}
+                    amt_min = (limits.get("amount") or {}).get("min")
+                    cost_min = (limits.get("cost") or {}).get("min")
+                    if amt_min is not None:
+                        min_qty = float(amt_min)
+                    if cost_min is not None:
+                        min_notional = float(cost_min)
+            except Exception:
+                pass
+        return min_qty, min_notional
+
+    def _fmt_qty(self, symbol: str, qty: float) -> float:
+        """Format order quantity according to exchange stepSize & minQty precision (returns 0.0 if below min)."""
+        if qty is None or qty <= 0:
+            return 0.0
+        if self.exchange is not None:
+            try:
+                self._ensure_markets()
+                min_qty, _ = self._get_market_limits(symbol)
+                if min_qty > 0 and qty < min_qty:
+                    return 0.0
+                formatted = float(self.exchange.amount_to_precision(symbol, qty))
+                if min_qty > 0 and formatted < min_qty:
+                    return 0.0
+                return formatted
             except Exception as exc:
+                msg = str(exc).lower()
+                if "invalid" in msg or "amount" in msg or "precision" in msg or "greater than" in msg:
+                    logger.debug("amount_to_precision rejected sub-lot qty=%s for %s: %s", qty, symbol, exc)
+                    return 0.0
                 logger.warning("amount_to_precision failed for %s: %s", symbol, exc)
         return round(qty, 4)
 
@@ -217,6 +271,7 @@ class Executor:
     # Exchange position & order reconciliation helpers
     # ------------------------------------------------------------------
 
+    @_exchange_locked
     def get_position(self, symbol: str, direction: Optional[str] = None) -> Optional[dict]:
         """
         Query the current live Futures position on the exchange for *symbol*.
@@ -471,6 +526,9 @@ class Executor:
         direction: str,
         open_time_ms: int,
         expected_qty: float = 0.0,
+        *,
+        strict_since: bool = False,
+        skip_entry_fee: bool = False,
     ) -> Optional[dict]:
         """
         Query Binance userTrades since *open_time_ms* to obtain the exact closing fill(s):
@@ -478,14 +536,14 @@ class Executor:
           - exact sum of realizedPnl (gross PnL reported by Binance; None if all matched fills report 0)
           - exact exit_fee (USDT commission on closing fills)
           - recovered entry_fee (USDT commission on opening fills near open_time_ms, if missed at entry)
-        This is essential for Binance Futures Algo SL / trailing-stop orders where fetch_order(algoId)
-        often omits the child market order's average fill price and commission.
+        When *strict_since* is True (e.g. second-leg close after tp_half), only fills strictly
+        after *open_time_ms* are matched so the earlier partial-close fill is never double-counted.
         """
         if self.exchange is None or self.is_paper or not hasattr(self.exchange, "fetch_my_trades"):
             return None
         close_side = "sell" if str(direction or "").lower() == "long" else "buy"
         open_side = "buy" if close_side == "sell" else "sell"
-        since_ms = max(0, int(open_time_ms) - 10_000)
+        since_ms = max(0, int(open_time_ms) + 1) if strict_since else max(0, int(open_time_ms) - 10_000)
         fills = self._fetch_my_trades_paginated(symbol, since_ms)
         if not fills:
             return None
@@ -506,10 +564,14 @@ class Executor:
             side = str(t.get("side") or (t.get("info") or {}).get("side") or "").lower()
             info = t.get("info") if isinstance(t.get("info"), dict) else {}
             rpnl = float(info.get("realizedPnl") or 0.0)
-            if side == open_side and abs(ts - int(open_time_ms)) <= 45_000 and rpnl == 0.0:
+            if not skip_entry_fee and side == open_side and abs(ts - int(open_time_ms)) <= 45_000 and rpnl == 0.0:
                 entry_fee_sum += _extract_usdt_fee(t)
-            elif side == close_side and ts >= int(open_time_ms) - 5_000 and (rpnl != 0.0 or ts > int(open_time_ms) + 1_000):
-                close_fills.append(t)
+            elif side == close_side:
+                if strict_since:
+                    if ts > int(open_time_ms):
+                        close_fills.append(t)
+                elif ts >= int(open_time_ms) - 5_000 and (rpnl != 0.0 or ts > int(open_time_ms) + 1_000):
+                    close_fills.append(t)
 
         if not close_fills:
             return None
@@ -622,15 +684,18 @@ class Executor:
 
     def _emergency_close(self, symbol: str, direction: str, qty: float) -> None:
         """Immediately market-close a position when protective SL placement fails."""
-        close_qty = self._fmt_qty(symbol, qty)
-        try:
-            self._submit_close_order(symbol, direction, close_qty)
-            logger.warning("[LIVE] Emergency market-closed %s %s qty=%s after SL failure", direction, symbol, close_qty)
-        except Exception as exc:
-            logger.critical(
-                "[LIVE] CRITICAL: Emergency close FAILED for %s %s qty=%s! Manual intervention required! Error: %s",
-                direction, symbol, close_qty, exc,
-            )
+        with self._exchange_lock:
+            close_qty = self._fmt_qty(symbol, qty)
+            if close_qty <= 0:
+                close_qty = round(qty, 4)
+            try:
+                self._submit_close_order(symbol, direction, close_qty)
+                logger.warning("[LIVE] Emergency market-closed %s %s qty=%s after SL failure", direction, symbol, close_qty)
+            except Exception as exc:
+                logger.critical(
+                    "[LIVE] CRITICAL: Emergency close FAILED for %s %s qty=%s! Manual intervention required! Error: %s",
+                    direction, symbol, close_qty, exc,
+                )
 
     def update_stop_loss(
         self,
@@ -648,24 +713,25 @@ class Executor:
         if self.is_paper or self.exchange is None:
             return {"updated": True, "sl_order_id": old_sl_order_id, "stop_loss": new_sl}
 
-        formatted_sl = self._fmt_price(symbol, new_sl)
-        try:
-            new_order = self._place_sl_order(symbol, direction, qty, formatted_sl)
-            new_id = new_order.get("id") if isinstance(new_order, dict) else None
-        except Exception as exc:
-            logger.warning("update_stop_loss: failed to place new SL %s for %s (keeping old SL %s): %s",
-                           formatted_sl, symbol, old_sl_order_id, exc)
-            return {"updated": False, "sl_order_id": old_sl_order_id, "stop_loss": formatted_sl, "error": str(exc)}
+        with self._exchange_lock:
+            formatted_sl = self._fmt_price(symbol, new_sl)
+            try:
+                new_order = self._place_sl_order(symbol, direction, qty, formatted_sl)
+                new_id = new_order.get("id") if isinstance(new_order, dict) else None
+            except Exception as exc:
+                logger.warning("update_stop_loss: failed to place new SL %s for %s (keeping old SL %s): %s",
+                               formatted_sl, symbol, old_sl_order_id, exc)
+                return {"updated": False, "sl_order_id": old_sl_order_id, "stop_loss": formatted_sl, "error": str(exc)}
 
-        if old_sl_order_id and old_sl_order_id != new_id:
-            if not self._cancel_sl_order(symbol, old_sl_order_id):
-                logger.warning(
-                    "update_stop_loss: new SL %s placed, failed to cancel old SL %s",
-                    new_id, old_sl_order_id,
-                )
+            if old_sl_order_id and old_sl_order_id != new_id:
+                if not self._cancel_sl_order(symbol, old_sl_order_id):
+                    logger.warning(
+                        "update_stop_loss: new SL %s placed, failed to cancel old SL %s",
+                        new_id, old_sl_order_id,
+                    )
 
-        logger.info("[LIVE] Updated SL for %s (%s) -> %s (order_id=%s)", symbol, direction, formatted_sl, new_id)
-        return {"updated": True, "sl_order_id": new_id, "stop_loss": formatted_sl}
+            logger.info("[LIVE] Updated SL for %s (%s) -> %s (order_id=%s)", symbol, direction, formatted_sl, new_id)
+            return {"updated": True, "sl_order_id": new_id, "stop_loss": formatted_sl}
 
     # ------------------------------------------------------------------
     # Open positions
@@ -683,43 +749,56 @@ class Executor:
         if self.exchange is None:
             raise RuntimeError("Live exchange instance is not initialized")
 
-        formatted_qty = self._fmt_qty(symbol, qty)
-        formatted_sl = self._fmt_price(symbol, stop_loss)
-        if formatted_qty <= 0:
-            raise ValueError(f"Formatted quantity for {symbol} is <= 0 (raw={qty})")
+        with self._exchange_lock:
+            formatted_qty = self._fmt_qty(symbol, qty)
+            formatted_sl = self._fmt_price(symbol, stop_loss)
+            if formatted_qty <= 0:
+                raise ValueError(f"Formatted quantity for {symbol} is <= 0 (raw={qty})")
 
-        client_oid = _make_client_order_id("op", symbol)
-        mode_used = self._is_hedge_mode()
-        entry_params = self._entry_params(direction, client_oid)
-        order = None
-        try:
-            if direction == "long":
-                order = self.exchange.create_market_buy_order(symbol, formatted_qty, entry_params)
-            else:
-                order = self.exchange.create_market_sell_order(symbol, formatted_qty, entry_params)
-        except Exception as exc:
-            if self._is_position_mode_error(exc):
-                new_mode = self._is_hedge_mode(refresh=True)
-                if new_mode != mode_used:
-                    logger.warning(
-                        "[LIVE] Position mode mismatch (-4061) for %s; refreshed hedge_mode=%s, retrying entry...",
-                        symbol, new_mode,
-                    )
-                    client_oid = _make_client_order_id("op", symbol)
-                    entry_params = self._entry_params(direction, client_oid)
-                    try:
-                        if direction == "long":
-                            order = self.exchange.create_market_buy_order(symbol, formatted_qty, entry_params)
-                        else:
-                            order = self.exchange.create_market_sell_order(symbol, formatted_qty, entry_params)
-                    except Exception as retry_exc:
-                        exc = retry_exc
-            if order is None:
-                logger.warning("Entry order error for %s (cid=%s): %s. Reconciling...", symbol, client_oid, exc)
-                order = self._reconcile_order_by_client_id(symbol, client_oid)
+            _, min_notional = self._get_market_limits(symbol)
+            est_notional = formatted_qty * float(entry or 0.0)
+            if min_notional > 0 and est_notional > 0 and est_notional < min_notional:
+                raise ValueError(
+                    f"Order notional {est_notional:.2f} USDT for {symbol} is below exchange min_notional {min_notional:.2f} USDT"
+                )
+
+            client_oid = _make_client_order_id("op", symbol)
+            mode_used = self._is_hedge_mode()
+            entry_params = self._entry_params(direction, client_oid)
+            order = None
+            try:
+                if direction == "long":
+                    order = self.exchange.create_market_buy_order(symbol, formatted_qty, entry_params)
+                else:
+                    order = self.exchange.create_market_sell_order(symbol, formatted_qty, entry_params)
+            except Exception as exc:
+                if self._is_position_mode_error(exc):
+                    new_mode = self._is_hedge_mode(refresh=True)
+                    if new_mode != mode_used:
+                        logger.warning(
+                            "[LIVE] Position mode mismatch (-4061) for %s; refreshed hedge_mode=%s, retrying entry...",
+                            symbol, new_mode,
+                        )
+                        client_oid = _make_client_order_id("op", symbol)
+                        entry_params = self._entry_params(direction, client_oid)
+                        try:
+                            if direction == "long":
+                                order = self.exchange.create_market_buy_order(symbol, formatted_qty, entry_params)
+                            else:
+                                order = self.exchange.create_market_sell_order(symbol, formatted_qty, entry_params)
+                        except Exception as retry_exc:
+                            exc = retry_exc
                 if order is None:
-                    logger.error("open_%s confirmed not filled for %s: %s", direction, symbol, exc)
-                    raise exc
+                    err_s = str(exc)
+                    deterministic_reject = any(code in err_s for code in ("-4164", "-2019", "-1111", "-4003", "-2021"))
+                    if deterministic_reject:
+                        logger.warning("Entry order deterministically rejected for %s: %s", symbol, exc)
+                        raise exc
+                    logger.warning("Entry order error for %s (cid=%s): %s. Reconciling...", symbol, client_oid, exc)
+                    order = self._reconcile_order_by_client_id(symbol, client_oid)
+                    if order is None:
+                        logger.error("open_%s confirmed not filled for %s: %s", direction, symbol, exc)
+                        raise exc
 
         filled_qty = float(order.get("filled") or formatted_qty)
         if filled_qty <= 0:
@@ -841,6 +920,7 @@ class Executor:
     # Close positions
     # ------------------------------------------------------------------
 
+    @_exchange_locked
     def close_position(self, trade: dict, exit_price: float, reason: str) -> dict:
         """
         Close an open position and calculate realized P&L.
@@ -900,7 +980,12 @@ class Executor:
                     exit_fee = self._resolve_order_fee(symbol, sl_order)
                 if open_time_ms > 0:
                     fill_summary = self.fetch_position_close_fills(
-                        symbol, direction, open_time_ms, expected_qty=qty
+                        symbol,
+                        direction,
+                        open_time_ms,
+                        expected_qty=qty,
+                        strict_since=bool(trade.get("strict_close_since")),
+                        skip_entry_fee=bool(trade.get("skip_entry_fee_recovery")),
                     )
                     if fill_summary:
                         if float(fill_summary.get("filled_qty") or 0.0) > 0:
@@ -957,9 +1042,14 @@ class Executor:
                     if avg > 0:
                         actual_exit_price = avg
                     exit_fee = self._resolve_order_fee(symbol, close_order)
-                if open_time_ms > 0 and (exit_fee <= 0 or entry_fee <= 0):
+                if open_time_ms > 0 and (exit_fee <= 0 or (entry_fee <= 0 and not trade.get("skip_entry_fee_recovery"))):
                     fill_summary = self.fetch_position_close_fills(
-                        symbol, direction, open_time_ms, expected_qty=qty
+                        symbol,
+                        direction,
+                        open_time_ms,
+                        expected_qty=qty,
+                        strict_since=bool(trade.get("strict_close_since")),
+                        skip_entry_fee=bool(trade.get("skip_entry_fee_recovery")),
                     )
                     if fill_summary:
                         if fill_summary.get("exit_price", 0.0) > 0:
@@ -1019,6 +1109,7 @@ class Executor:
         )
         return trade
 
+    @_exchange_locked
     def partial_close_position(
         self,
         trade: dict,
@@ -1053,29 +1144,31 @@ class Executor:
                 "sl_updated": True,
             }
 
-        pos_info = self.get_position(symbol, direction=direction)
-        if pos_info is not None and pos_info["size"] == 0.0:
-            return {"already_closed_on_exchange": True}
+        with self._exchange_lock:
+            pos_info = self.get_position(symbol, direction=direction)
+            if pos_info is not None and pos_info["size"] == 0.0:
+                return {"already_closed_on_exchange": True}
 
-        live_qty = float(pos_info["size"]) if (pos_info and pos_info["size"] > 0) else float(trade["quantity"])
-        part_qty = self._fmt_qty(symbol, live_qty * float(close_ratio))
-        rem_qty = self._fmt_qty(symbol, max(0.0, live_qty - part_qty))
+            live_qty = float(pos_info["size"]) if (pos_info and pos_info["size"] > 0) else float(trade["quantity"])
+            part_qty = self._fmt_qty(symbol, live_qty * float(close_ratio))
+            rem_qty = self._fmt_qty(symbol, max(0.0, live_qty - part_qty))
 
-        # Edge case: position is a single minimum lot and cannot be split in half -> still move SL to breakeven
-        if part_qty <= 0 or rem_qty <= 0:
-            sl_res = self.update_stop_loss(
-                symbol, direction, target_sl, live_qty, old_sl_order_id=sl_order_id
-            )
-            return {
-                "already_closed_on_exchange": False,
-                "closed_qty": 0.0,
-                "remaining_qty": live_qty,
-                "fill_price": float(fallback_price),
-                "fee": 0.0,
-                "sl_order_id": sl_res.get("sl_order_id", sl_order_id),
-                "stop_loss": float(sl_res.get("stop_loss") or (target_sl if sl_res.get("updated") else orig_sl)),
-                "sl_updated": bool(sl_res.get("updated")),
-            }
+            # Edge case: position is a single minimum lot and cannot be split in half -> still move SL to breakeven
+            if part_qty <= 0 or rem_qty <= 0:
+                sl_res = self.update_stop_loss(
+                    symbol, direction, target_sl, live_qty, old_sl_order_id=sl_order_id
+                )
+                return {
+                    "already_closed_on_exchange": False,
+                    "unsplittable": True,
+                    "closed_qty": 0.0,
+                    "remaining_qty": live_qty,
+                    "fill_price": float(fallback_price),
+                    "fee": 0.0,
+                    "sl_order_id": sl_res.get("sl_order_id", sl_order_id),
+                    "stop_loss": float(sl_res.get("stop_loss") or (target_sl if sl_res.get("updated") else orig_sl)),
+                    "sl_updated": bool(sl_res.get("updated")),
+                }
 
         part_order = None
         sl_cancelled_for_retry = False
@@ -1165,6 +1258,7 @@ class Executor:
             "sl_updated": sl_updated,
         }
 
+    @_exchange_locked
     def verify_or_repair_sl_order(
         self,
         symbol: str,
@@ -1280,6 +1374,7 @@ class Executor:
             logger.warning("get_balance failed: %s", exc)
             return None
 
+    @_exchange_locked
     def open_trade(
         self,
         symbol: str,

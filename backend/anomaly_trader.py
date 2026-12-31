@@ -50,10 +50,17 @@ _LIVE_EXCHANGE_SYNC_INTERVAL_SEC = 15.0
 _MAX_SL_REPAIR_FAILURES = 3
 
 
-def max_anomaly_sl_pct_for_leverage(leverage: int) -> float:
-    """Upper bound on SL % so STOP_MARKET triggers safely ahead of isolated-margin liquidation."""
+def max_anomaly_sl_pct_for_leverage(leverage: int, mmr: float = 0.03) -> float:
+    """
+    Upper bound on SL % so STOP_MARKET triggers safely ahead of isolated-margin liquidation,
+    accounting for altcoin Maintenance Margin Rate (MMR, conservative default 3%) & fees.
+    """
     lev = max(1, int(leverage))
-    return min(95.0, round((100.0 / lev) * 0.90, 2))
+    eff_mmr = max(0.005, min(0.25, float(mmr)))
+    liq_dist = ((1.0 / lev) - eff_mmr) / max(0.5, 1.0 - eff_mmr)
+    if liq_dist <= 0:
+        return 1.0
+    return max(1.0, min(95.0, round(liq_dist * 0.85 * 100.0, 2)))
 
 
 def _fmt_price(price: float) -> str:
@@ -302,27 +309,25 @@ class AnomalyAutoTrader:
 
     async def _check_consolidation_and_volume_spike(
         self, symbol: str, proxy: Optional[str] = None
-    ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[Tuple[float, float]]]:
+    ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[Tuple[float, float]], Optional[float]]:
         """
         Fetch recent 1h (24 bars) & 5m (2 bars) klines to measure:
           - vol_ratio: current 5m quote volume / average 5m quote volume over prior consolidation
           - pre_24h_amp_pct: price amplitude of the prior 22-23h consolidation window
           - pre_24h_max_close: highest 1h close in the prior 22-23h window (hour-boundary safe)
-          - cur_5m_hl: (high, low) of the latest 5m bar for wick retrace check
-        When within the first 10 minutes past the hour (HH:00..HH:09), excludes BOTH the current
-        1h bar and the just-closed 1h bar (k1h[:-2]) so a breakout starting at HH-1:58 never
-        filters itself out.
+          - cur_5m_hl: (high, low) of the latest 5m impulse window (merges k5m[-2] if k5m[-1] < 60s old)
+          - latest_price: fresh close price from k5m[-1]
         """
         now_mono = time.monotonic()
         cached = self._kline_cache.get(symbol)
         if cached is not None and (now_mono - cached[0]) < _KLINE_CACHE_TTL_SEC:
-            return cached[1], cached[2], cached[3], cached[4]
+            return cached[1], cached[2], cached[3], cached[4], cached[5]
 
         async with self._kline_sem:
             now_mono = time.monotonic()
             cached = self._kline_cache.get(symbol)
             if cached is not None and (now_mono - cached[0]) < _KLINE_CACHE_TTL_SEC:
-                return cached[1], cached[2], cached[3], cached[4]
+                return cached[1], cached[2], cached[3], cached[4], cached[5]
 
             norm_proxy = _normalize_httpx_proxy(proxy)
             kwargs: Dict[str, Any] = {"timeout": 2.5}
@@ -337,14 +342,14 @@ class AnomalyAutoTrader:
                         return_exceptions=True,
                     )
                 if isinstance(r1h, Exception) or r1h.status_code != 200:
-                    return None, None, None, None
+                    return None, None, None, None, None
                 if isinstance(r5m, Exception) or r5m.status_code != 200:
-                    return None, None, None, None
+                    return None, None, None, None, None
 
                 k1h = r1h.json()
                 k5m = r5m.json()
                 if not isinstance(k1h, list) or len(k1h) < 6 or not isinstance(k5m, list) or not k5m:
-                    return None, None, None, None
+                    return None, None, None, None, None
 
                 # Hour-boundary guard: within first 10 min of the hour, exclude last 2 1h bars
                 now_utc = datetime.now(timezone.utc)
@@ -356,7 +361,7 @@ class AnomalyAutoTrader:
                 closes = [float(b[4]) for b in prior_1h if float(b[4]) > 0]
                 qvols = [float(b[7]) for b in prior_1h]
                 if not lows or not highs:
-                    return None, None, None, None
+                    return None, None, None, None, None
 
                 min_l = min(lows)
                 max_h = max(highs)
@@ -368,17 +373,28 @@ class AnomalyAutoTrader:
                 vol_ratio = round(cur_5m_qvol / avg_5m_qvol, 2) if avg_5m_qvol > 0 else None
 
                 latest_5m = k5m[-1]
-                cur_5m_hl = (float(latest_5m[2]), float(latest_5m[3]))
+                latest_open_ms = int(latest_5m[0])
+                latest_price = float(latest_5m[4]) if float(latest_5m[4]) > 0 else None
+                # If latest 5m bar just rolled over (< 60s old), merge previous 5m bar so rollover wicks aren't missed
+                if len(k5m) >= 2 and (time.time() * 1000.0 - latest_open_ms) < 60_000:
+                    cur_5m_hl = (
+                        max(float(k5m[-2][2]), float(latest_5m[2])),
+                        min(float(k5m[-2][3]), float(latest_5m[3])),
+                    )
+                else:
+                    cur_5m_hl = (float(latest_5m[2]), float(latest_5m[3]))
 
                 store_mono = time.monotonic()
                 for k, v in list(self._kline_cache.items()):
                     if (store_mono - v[0]) >= _KLINE_CACHE_TTL_SEC:
                         self._kline_cache.pop(k, None)
-                self._kline_cache[symbol] = (store_mono, vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl)
-                return vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl
+                self._kline_cache[symbol] = (
+                    store_mono, vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl, latest_price
+                )
+                return vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl, latest_price
             except Exception as exc:
                 logger.debug("Consolidation/volume check failed for %s: %s", symbol, exc)
-                return None, None, None, None
+                return None, None, None, None, None
 
     async def on_anomaly_alert(self, item: dict, suggestion: dict) -> Optional[dict]:
         """Entry hook invoked by MarketAnomalyMonitor after suggestion generation."""
@@ -435,7 +451,11 @@ class AnomalyAutoTrader:
         )
         if need_breakout_check:
             chk_res = await self._check_consolidation_and_volume_spike(symbol, cfg.get("proxy"))
-            if isinstance(chk_res, tuple) and len(chk_res) >= 4:
+            if isinstance(chk_res, tuple) and len(chk_res) >= 5:
+                vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl, fresh_p = chk_res[:5]
+                if fresh_p is not None and fresh_p > 0:
+                    price = float(fresh_p)
+            elif isinstance(chk_res, tuple) and len(chk_res) >= 4:
                 vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl = chk_res[0], chk_res[1], chk_res[2], chk_res[3]
             elif isinstance(chk_res, tuple) and len(chk_res) == 2:
                 vol_ratio, pre_24h_amp_pct = chk_res[0], chk_res[1]
@@ -715,6 +735,8 @@ class AnomalyAutoTrader:
                 symbol, pos["size"],
             )
             return None
+        # Confirmed flat on Binance -> clear any stale pending-orphan marker for this symbol (C-2)
+        self._pending_orphan_symbols.pop(symbol, None)
 
         lev = max(1, int(cfg["leverage"]))
         max_sl = max_anomaly_sl_pct_for_leverage(lev)
@@ -846,7 +868,7 @@ class AnomalyAutoTrader:
                 tp_half_done=False,
                 tp_half_pnl=0.0,
                 peak_price=actual_entry,
-                peak_time=now_utc,
+                peak_time=open_dt,
                 breakeven_armed=False,
                 last_price=actual_entry,
                 funding_paid=0.0,
@@ -1155,7 +1177,8 @@ class AnomalyAutoTrader:
         if self._pending_orphan_symbols:
             orphan_exec = self._get_sub_executor(cfg)
             if orphan_exec is not None:
-                closed_orphans = await asyncio.to_thread(self._reconcile_pending_orphans_sync, orphan_exec)
+                async with self._entry_lock:
+                    closed_orphans = await asyncio.to_thread(self._reconcile_pending_orphans_sync, orphan_exec)
                 for sym, o_qty in closed_orphans:
                     await self._send_notice(
                         cfg,
@@ -1582,6 +1605,8 @@ class AnomalyAutoTrader:
                 "entry_fee": recorded_open_fee,
                 "open_time": leg_open_dt,
                 "trailing_active": bool(t.tp_half_done),
+                "strict_close_since": bool(t.tp_half_done and t.tp_half_time),
+                "skip_entry_fee_recovery": bool(t.tp_half_done),
             }
             tp_half_done = bool(t.tp_half_done)
         finally:
@@ -1765,6 +1790,7 @@ class AnomalyAutoTrader:
         if action_type == "arm_breakeven" and partial_req is not None:
             new_sl_id = None
             sl_ok = False
+            actual_be_sl = float(be_sl)
             try:
                 upd_res = sub_exec.update_stop_loss(
                     partial_req["symbol"],
@@ -1773,12 +1799,17 @@ class AnomalyAutoTrader:
                     partial_req["quantity"],
                     old_sl_order_id=partial_req.get("sl_order_id"),
                 )
-                if isinstance(upd_res, dict) and upd_res.get("sl_order_id"):
-                    new_sl_id = str(upd_res["sl_order_id"])
+                if isinstance(upd_res, dict) and upd_res.get("updated"):
                     sl_ok = True
-                elif upd_res:
-                    new_sl_id = str(upd_res)
-                    sl_ok = True
+                    if upd_res.get("sl_order_id"):
+                        new_sl_id = str(upd_res["sl_order_id"])
+                    if upd_res.get("stop_loss"):
+                        actual_be_sl = float(upd_res["stop_loss"])
+                else:
+                    logger.warning(
+                        "[ANOMALY_AUTO] Sub-account LIVE breakeven SL update returned updated=False for #%d (%s): %s",
+                        trade_id, partial_req["symbol"], upd_res,
+                    )
             except Exception as exc:
                 logger.warning(
                     "[ANOMALY_AUTO] Sub-account LIVE breakeven SL update failed for #%d (%s): %s",
@@ -1790,13 +1821,14 @@ class AnomalyAutoTrader:
                 t = s_be.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
                 if not t or t.status != "open":
                     return None
-                t.stop_loss_price = float(be_sl)
+                t.stop_loss_price = actual_be_sl
                 t.breakeven_armed = True
-                if new_sl_id:
-                    t.sl_order_id = new_sl_id
+                if sl_ok:
+                    if new_sl_id:
+                        t.sl_order_id = new_sl_id
                     self._sl_repair_failures.pop(trade_id, None)
-                elif not sl_ok:
-                    self._sl_repair_failures[trade_id] = 1
+                else:
+                    self._sl_repair_failures[trade_id] = self._sl_repair_failures.get(trade_id, 0) + 1
                 s_be.commit()
                 serialized = self.serialize_trade(t)
             except Exception as exc:
@@ -1853,10 +1885,12 @@ class AnomalyAutoTrader:
 
                 t.fee_paid = float(t.fee_paid or 0.0) + part_fee
                 t.tp_half_done = True
-                t.tp_half_time = now_utc
+                # Advance tp_half_time by +1s so strict_close_since never re-matches the tp_half fill itself (H-2)
+                t.tp_half_time = now_utc + timedelta(seconds=1)
                 t.tp_half_pnl = half_net
                 t.realized_pnl = float(t.realized_pnl or 0.0) + half_net
                 t.remaining_qty = rem_qty
+                t.breakeven_armed = True
                 # M3: Always persist breakeven SL in DB so local breakeven_stop monitor protects immediately,
                 # and schedule exchange SL repair on subsequent ticks if exchange SL update failed.
                 t.stop_loss_price = float(part_res.get("stop_loss") or be_sl) if sl_updated else float(be_sl)
@@ -1876,7 +1910,7 @@ class AnomalyAutoTrader:
                 else:
                     t.unrealized_pnl = rem_qty * (fill_p - t.entry_price)
                     t.status = "half_closed"
-                    ev_type = "tp_half"
+                    ev_type = "breakeven_armed" if part_res.get("unsplittable") else "tp_half"
                     if not sl_updated:
                         self._sl_repair_failures[trade_id] = 1
                         logger.warning(
