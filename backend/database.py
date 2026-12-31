@@ -314,6 +314,8 @@ class AnomalyTrade(Base):
     tp_half_time = Column(DateTime, nullable=True)
     tp_half_pnl = Column(Float, default=0.0, nullable=False)
     peak_price = Column(Float, nullable=False)
+    peak_time = Column(DateTime, nullable=True)
+    breakeven_armed = Column(Boolean, default=False, nullable=False)
     last_price = Column(Float, nullable=False)
     exit_price = Column(Float, nullable=True)
     close_reason = Column(String(64), nullable=True)
@@ -503,6 +505,9 @@ DEFAULT_SETTINGS = {
     "anomaly_auto_high_funding_pct": "0.15",
     "anomaly_auto_high_funding_streak": "3",
     "anomaly_auto_funding_profit_ratio_pct": "15",
+    "anomaly_auto_stagnation_be_enabled": "1",
+    "anomaly_auto_stagnation_peak_pct": "20",
+    "anomaly_auto_stagnation_hours": "2",
     "anomaly_sub_binance_key": "",
     "anomaly_sub_binance_secret": "",
     "ai_enabled": "0",
@@ -688,6 +693,10 @@ def create_tables() -> None:
                 conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN exchange_order_id VARCHAR(64)"))
             if "sl_order_id" not in anom_trade_cols:
                 conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN sl_order_id VARCHAR(64)"))
+            if "peak_time" not in anom_trade_cols:
+                conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN peak_time DATETIME"))
+            if "breakeven_armed" not in anom_trade_cols:
+                conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN breakeven_armed BOOLEAN NOT NULL DEFAULT 0"))
 
         # Drop the redundant duplicate index (covered by uix_kline_sym_tf_ts)
         conn.execute(text("DROP INDEX IF EXISTS ix_kline_lookup"))

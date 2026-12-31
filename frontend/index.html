@@ -484,6 +484,22 @@
                         <label class="form-label" style="font-size:11px">费率占浮盈%</label>
                         <input type="number" class="form-control form-control-sm" id="anomalyAutoFundingProfitRatioPct" min="1" max="90" step="1" value="15" />
                       </div>
+                      <div class="col-12">
+                        <div class="d-flex align-items-center justify-content-between px-2 py-1 rounded border border-secondary-subtle">
+                          <span class="small">冲高滞涨自动保本止损</span>
+                          <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" role="switch" id="anomalyAutoStagnationBeEnabled" checked />
+                          </div>
+                        </div>
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">保本触发峰值涨幅 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoStagnationPeakPct" min="5" max="200" step="1" value="20" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">未创新高时长 (小时)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoStagnationHours" min="0.25" max="72" step="0.25" value="2" />
+                      </div>
                       <div class="col-6">
                         <label class="form-label" style="font-size:11px">子账户 API Key (实盘隔离)</label>
                         <input type="password" class="form-control form-control-sm" id="anomalySubBinanceKey" placeholder="仅实盘需填独立子账户 Key" autocomplete="off" />
@@ -1677,6 +1693,13 @@
                       <td class="text-secondary">
                         • 默认单笔名义仓位 <strong>100 U</strong>（10x 杠杆，实盘需预留 ≥50U 保证金或使用 2x 逐仓，并强制使用<strong>独立币安子账户</strong>）；<br/>
                         • 价格跌破 <code>开仓价 × (1 - 50%)</code>（亏损 50U）时全仓止损离场，记入 2h 冷却。
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><span class="badge bg-success-subtle text-success border border-success-subtle">3.5 冲高滞涨保本</span></td>
+                      <td class="text-secondary">
+                        • 未翻倍前若曾冲高浮盈 <strong>≥ 20%</strong>，且随后连续 <strong>≥ 2 小时</strong>未再创新高（缩量横盘滞涨），当前价仍安全高于成本价时，自动将止损位上移至<strong>保本位（开仓价 × 1.005）</strong>（实盘同步改挂交易所止损单）；<br/>
+                        • 保留 100% 全仓继续博二次起爆；若破位触发保本止损离场，<strong>不计入 2 小时止损冷却</strong>。
                       </td>
                     </tr>
                     <tr>

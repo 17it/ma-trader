@@ -76,6 +76,9 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_auto_high_funding_pct",
     "anomaly_auto_high_funding_streak",
     "anomaly_auto_funding_profit_ratio_pct",
+    "anomaly_auto_stagnation_be_enabled",
+    "anomaly_auto_stagnation_peak_pct",
+    "anomaly_auto_stagnation_hours",
     "anomaly_sub_binance_key",
     "anomaly_sub_binance_secret",
     "ai_enabled",
@@ -277,6 +280,24 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                 val = str(v_num)
             except ValueError:
                 raise HTTPException(status_code=400, detail="费率吞噬利润阈值必须在 1% 到 90% 之间")
+        if k == "anomaly_auto_stagnation_be_enabled":
+            val = "1" if val.lower() in {"1", "true", "yes", "on"} else "0"
+        if k == "anomaly_auto_stagnation_peak_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 5 or v_num > 200:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="滞涨保本峰值涨幅门槛必须在 5% 到 200% 之间")
+        if k == "anomaly_auto_stagnation_hours" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0.25 or v_num > 72:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="滞涨保本未创新高时长必须在 0.25 到 72 小时之间")
         if k == "anomaly_window_minutes" and val != "":
             try:
                 w_num = int(float(val))

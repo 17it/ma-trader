@@ -429,6 +429,10 @@ const SettingsManager = (() => {
     aaSetVal('anomalyAutoHighFundingPct', 'anomaly_auto_high_funding_pct', '0.15');
     aaSetVal('anomalyAutoHighFundingStreak', 'anomaly_auto_high_funding_streak', '3');
     aaSetVal('anomalyAutoFundingProfitRatioPct', 'anomaly_auto_funding_profit_ratio_pct', '15');
+    const aaStagEnEl = document.getElementById('anomalyAutoStagnationBeEnabled');
+    if (aaStagEnEl) aaStagEnEl.checked = String(settings.anomaly_auto_stagnation_be_enabled ?? '1') !== '0';
+    aaSetVal('anomalyAutoStagnationPeakPct', 'anomaly_auto_stagnation_peak_pct', '20');
+    aaSetVal('anomalyAutoStagnationHours', 'anomaly_auto_stagnation_hours', '2');
     aaSetVal('anomalySubBinanceKey', 'anomaly_sub_binance_key', '');
     aaSetVal('anomalySubBinanceSecret', 'anomaly_sub_binance_secret', '');
 
@@ -537,6 +541,9 @@ const SettingsManager = (() => {
       payload.anomaly_auto_high_funding_pct = (document.getElementById('anomalyAutoHighFundingPct')?.value ?? '0.15').toString().trim() || '0.15';
       payload.anomaly_auto_high_funding_streak = (document.getElementById('anomalyAutoHighFundingStreak')?.value ?? '3').toString().trim() || '3';
       payload.anomaly_auto_funding_profit_ratio_pct = (document.getElementById('anomalyAutoFundingProfitRatioPct')?.value ?? '15').toString().trim() || '15';
+      payload.anomaly_auto_stagnation_be_enabled = document.getElementById('anomalyAutoStagnationBeEnabled')?.checked ? '1' : '0';
+      payload.anomaly_auto_stagnation_peak_pct = (document.getElementById('anomalyAutoStagnationPeakPct')?.value ?? '20').toString().trim() || '20';
+      payload.anomaly_auto_stagnation_hours = (document.getElementById('anomalyAutoStagnationHours')?.value ?? '2').toString().trim() || '2';
       const subKey = (document.getElementById('anomalySubBinanceKey')?.value || '').trim();
       const subSec = (document.getElementById('anomalySubBinanceSecret')?.value || '').trim();
       if (subKey) payload.anomaly_sub_binance_key = subKey;

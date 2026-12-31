@@ -2349,7 +2349,9 @@ const AppController = (() => {
     const cardsHtml = [];
 
     items.forEach(t => {
-      let statusBadge = '<span class="badge bg-primary-subtle text-primary">持仓中</span>';
+      let statusBadge = t.breakeven_armed
+        ? '<span class="badge bg-success-subtle text-success border border-success-subtle">持仓中·已保本</span>'
+        : '<span class="badge bg-primary-subtle text-primary">持仓中</span>';
       if (t.status === 'half_closed') {
         statusBadge = '<span class="badge bg-warning-subtle text-warning border border-warning-subtle">已出半长拿</span>';
       } else if (t.status === 'closed') {

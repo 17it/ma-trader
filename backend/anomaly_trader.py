@@ -254,6 +254,10 @@ class AnomalyAutoTrader:
             "high_funding_pct": _num("anomaly_auto_high_funding_pct", 0.15, 0.01, 10.0),
             "high_funding_streak": int(_num("anomaly_auto_high_funding_streak", 3, 1, 20)),
             "funding_profit_ratio_pct": _num("anomaly_auto_funding_profit_ratio_pct", 15.0, 1.0, 90.0),
+            "stagnation_be_enabled": str(raw.get("anomaly_auto_stagnation_be_enabled", "1")).strip().lower()
+            not in {"0", "false", "no", "off"},
+            "stagnation_peak_pct": _num("anomaly_auto_stagnation_peak_pct", 20.0, 5.0, 200.0),
+            "stagnation_hours": _num("anomaly_auto_stagnation_hours", 2.0, 0.25, 72.0),
             "sub_binance_key": (raw.get("anomaly_sub_binance_key") or "").strip(),
             "sub_binance_secret": (raw.get("anomaly_sub_binance_secret") or "").strip(),
             "main_binance_key": (raw.get("binance_key") or "").strip(),
@@ -607,6 +611,8 @@ class AnomalyAutoTrader:
                 tp_half_done=False,
                 tp_half_pnl=0.0,
                 peak_price=price,
+                peak_time=now_utc,
+                breakeven_armed=False,
                 last_price=price,
                 funding_paid=0.0,
                 high_funding_streak=0,
@@ -794,6 +800,8 @@ class AnomalyAutoTrader:
                 tp_half_done=False,
                 tp_half_pnl=0.0,
                 peak_price=actual_entry,
+                peak_time=now_utc,
+                breakeven_armed=False,
                 last_price=actual_entry,
                 funding_paid=0.0,
                 high_funding_streak=0,
@@ -1337,18 +1345,19 @@ class AnomalyAutoTrader:
                 return None
 
             t.last_price = price
+            now_utc = datetime.now(timezone.utc)
             if price > t.peak_price:
                 t.peak_price = price
+                t.peak_time = now_utc
 
             # Apply any new funding rate settlements with settlement-time quantity accounting
             self._apply_funding_events(t, funding_events, cfg, price)
 
             t.unrealized_pnl = t.remaining_qty * (price - t.entry_price)
-            now_utc = datetime.now(timezone.utc)
             event_out: Optional[dict] = None
 
             if t.status == "open":
-                # 1. Stop loss (-50% default)
+                # 1. Stop loss (-50% default, or breakeven_stop if stagnation breakeven was armed)
                 if price <= t.stop_loss_price:
                     close_fee = t.remaining_qty * price * TAKER_FEE_RATE
                     pnl_gross = t.remaining_qty * (price - t.entry_price)
@@ -1358,7 +1367,7 @@ class AnomalyAutoTrader:
                     t.remaining_qty = 0.0
                     t.exit_price = price
                     t.status = "closed"
-                    t.close_reason = "stop_loss"
+                    t.close_reason = "breakeven_stop" if t.breakeven_armed else "stop_loss"
                     t.close_time = now_utc
                     event_out = {"type": "closed", "trade": self.serialize_trade(t)}
                 # 2. Take profit half (+100% default -> locks ~+50U, move SL to breakeven)
@@ -1377,7 +1386,13 @@ class AnomalyAutoTrader:
                     t.status = "half_closed"
                     # Move SL to breakeven (+0.5% buffer) to protect principal & realized profit
                     t.stop_loss_price = t.entry_price * 1.005
+                    t.breakeven_armed = True
                     event_out = {"type": "tp_half", "trade": self.serialize_trade(t)}
+                # 3. Stagnation breakeven protection: peaked >=20% and flat for >=2h -> arm breakeven SL
+                elif self._should_arm_stagnation_breakeven(t, price, cfg, now_utc):
+                    t.stop_loss_price = t.entry_price * 1.005
+                    t.breakeven_armed = True
+                    event_out = {"type": "breakeven_armed", "trade": self.serialize_trade(t)}
 
             elif t.status == "half_closed":
                 dd_pct = ((t.peak_price - price) / t.peak_price * 100.0) if t.peak_price > 0 else 0.0
@@ -1425,13 +1440,44 @@ class AnomalyAutoTrader:
             session.close()
 
     @staticmethod
+    def _should_arm_stagnation_breakeven(
+        t: AnomalyTrade, price: float, cfg: dict, now_utc: Optional[datetime] = None
+    ) -> bool:
+        """
+        True when an open trade surged >= stagnation_peak_pct (default 20%) and then failed
+        to make a new high for >= stagnation_hours (default 2h) while still safely above breakeven.
+        """
+        if not cfg.get("stagnation_be_enabled", True):
+            return False
+        if t.status != "open" or bool(t.breakeven_armed):
+            return False
+        entry = float(t.entry_price or 0.0)
+        peak = float(t.peak_price or 0.0)
+        if entry <= 0 or peak <= entry:
+            return False
+        peak_gain_pct = (peak / entry - 1.0) * 100.0
+        if peak_gain_pct < float(cfg.get("stagnation_peak_pct", 20.0)):
+            return False
+        # Require live price at least +1.5% above entry so moving SL to +0.5% won't immediately reject/trigger
+        if price < entry * 1.015:
+            return False
+        ref_dt = _ensure_utc(t.peak_time) or _ensure_utc(t.open_time)
+        if ref_dt is None:
+            return False
+        now = now_utc or datetime.now(timezone.utc)
+        elapsed_h = (now - ref_dt).total_seconds() / 3600.0
+        return elapsed_h >= float(cfg.get("stagnation_hours", 2.0))
+
+    @staticmethod
     def _evaluate_exit_decision(t: AnomalyTrade, price: float, cfg: dict) -> Tuple[Optional[str], Optional[str]]:
-        """Determine ('tp_half', None) or ('close', reason) or (None, None) for an active trade."""
+        """Determine ('tp_half', None), ('arm_breakeven', None), ('close', reason), or (None, None)."""
         if t.status == "open":
             if price <= t.stop_loss_price:
-                return "close", "stop_loss"
+                return "close", ("breakeven_stop" if t.breakeven_armed else "stop_loss")
             if price >= t.tp_half_price:
                 return "tp_half", None
+            if AnomalyAutoTrader._should_arm_stagnation_breakeven(t, price, cfg):
+                return "arm_breakeven", None
             return None, None
 
         if t.status == "half_closed":
@@ -1571,7 +1617,7 @@ class AnomalyAutoTrader:
                 elif ex_reason == "exchange_closed":
                     final_reason = "exchange_closed"
                 else:
-                    final_reason = "breakeven_stop" if tp_half_done else "stop_loss"
+                    final_reason = "breakeven_stop" if (tp_half_done or bool(t.breakeven_armed)) else "stop_loss"
             else:
                 final_reason = reason
 
@@ -1628,14 +1674,16 @@ class AnomalyAutoTrader:
                 return None
 
             t.last_price = price
+            now_utc = datetime.now(timezone.utc)
             if price > t.peak_price:
                 t.peak_price = price
+                t.peak_time = now_utc
             self._apply_funding_events(t, funding_events, cfg, price)
             t.unrealized_pnl = t.remaining_qty * (price - t.entry_price)
 
             if force_exchange_reconcile:
                 action_type = "close"
-                close_reason = "breakeven_stop" if t.status == "half_closed" else "stop_loss"
+                close_reason = "breakeven_stop" if (t.status == "half_closed" or t.breakeven_armed) else "stop_loss"
             else:
                 action_type, close_reason = self._evaluate_exit_decision(t, price, cfg)
 
@@ -1650,6 +1698,13 @@ class AnomalyAutoTrader:
                     "is_paper": False,
                     "sl_order_id": t.sl_order_id,
                 }
+            elif action_type == "arm_breakeven":
+                be_sl = t.entry_price * 1.005
+                partial_req = {
+                    "symbol": t.symbol,
+                    "quantity": float(t.remaining_qty),
+                    "sl_order_id": t.sl_order_id,
+                }
             session.commit()
         except Exception as exc:
             session.rollback()
@@ -1660,6 +1715,52 @@ class AnomalyAutoTrader:
 
         if action_type is None:
             return None
+
+        if action_type == "arm_breakeven" and partial_req is not None:
+            new_sl_id = None
+            sl_ok = False
+            try:
+                upd_res = sub_exec.update_stop_loss(
+                    partial_req["symbol"],
+                    "long",
+                    be_sl,
+                    partial_req["quantity"],
+                    old_sl_order_id=partial_req.get("sl_order_id"),
+                )
+                if isinstance(upd_res, dict) and upd_res.get("sl_order_id"):
+                    new_sl_id = str(upd_res["sl_order_id"])
+                    sl_ok = True
+                elif upd_res:
+                    new_sl_id = str(upd_res)
+                    sl_ok = True
+            except Exception as exc:
+                logger.warning(
+                    "[ANOMALY_AUTO] Sub-account LIVE breakeven SL update failed for #%d (%s): %s",
+                    trade_id, partial_req["symbol"], exc,
+                )
+
+            s_be = SessionLocal()
+            try:
+                t = s_be.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                if not t or t.status != "open":
+                    return None
+                t.stop_loss_price = float(be_sl)
+                t.breakeven_armed = True
+                if new_sl_id:
+                    t.sl_order_id = new_sl_id
+                    self._sl_repair_failures.pop(trade_id, None)
+                elif not sl_ok:
+                    self._sl_repair_failures[trade_id] = 1
+                s_be.commit()
+                serialized = self.serialize_trade(t)
+            except Exception as exc:
+                s_be.rollback()
+                logger.error("[ANOMALY_AUTO] Persist LIVE breakeven_armed failed for #%d: %s", trade_id, exc)
+                return None
+            finally:
+                s_be.close()
+
+            return {"type": "breakeven_armed", "trade": serialized}
 
         if action_type == "tp_half" and partial_req is not None:
             try:
@@ -1884,7 +1985,18 @@ class AnomalyAutoTrader:
         t = event["trade"]
         sym = t["symbol"]
         wx_sym = _format_neutral_symbol(sym)
-        if event["type"] == "tp_half":
+        if event["type"] == "breakeven_armed":
+            logger.info(
+                "[ANOMALY_AUTO] BREAKEVEN_ARMED %s (%s) peak=%s cur=%s new_SL=%s",
+                sym, t["mode"].upper(), _fmt_price(t["peak_price"]), _fmt_price(t["last_price"]), _fmt_price(t["stop_loss_price"]),
+            )
+            tg_msg = (
+                f"🛡️ *异动单冲高滞涨 · 已上移保本止损 ({t['mode'].upper()})*\n"
+                f"币种: `{sym}` | 现价: `{_fmt_price(t['last_price'])}` (峰值 `{_fmt_price(t['peak_price'])}`)\n"
+                f"止损已上移至保本位: `{_fmt_price(t['stop_loss_price'])}`（保留全仓继续博二次起爆）"
+            )
+            await self._send_notice(cfg, tg_msg, f"异动单已保本: {wx_sym}", tg_msg.replace("*", "").replace("`", ""))
+        elif event["type"] == "tp_half":
             logger.info(
                 "[ANOMALY_AUTO] TP_HALF %s @ %s locked=+%.2fU remaining_qty=%.4f new_SL=%s",
                 sym, _fmt_price(t["last_price"]), t["tp_half_pnl"], t["remaining_qty"], _fmt_price(t["stop_loss_price"]),
@@ -1914,6 +2026,7 @@ class AnomalyAutoTrader:
     @staticmethod
     def serialize_trade(t: AnomalyTrade) -> dict:
         open_dt = _ensure_utc(t.open_time)
+        peak_dt = _ensure_utc(t.peak_time)
         tp_dt = _ensure_utc(t.tp_half_time)
         close_dt = _ensure_utc(t.close_time)
         total_pnl = float(t.realized_pnl or 0.0) + (float(t.unrealized_pnl or 0.0) if t.status != "closed" else 0.0)
@@ -1934,6 +2047,8 @@ class AnomalyAutoTrader:
             "tp_half_time": tp_dt.isoformat() if tp_dt else None,
             "tp_half_pnl": round(float(t.tp_half_pnl or 0.0), 2),
             "peak_price": float(t.peak_price or 0.0),
+            "peak_time": peak_dt.isoformat() if peak_dt else None,
+            "breakeven_armed": bool(t.breakeven_armed),
             "last_price": float(t.last_price or 0.0),
             "exit_price": float(t.exit_price) if t.exit_price is not None else None,
             "close_reason": t.close_reason,
