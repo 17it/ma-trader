@@ -135,6 +135,32 @@ ANOMALY_AUTO_SCOPED_KEYS = (
     "anomaly_auto_stagnation_hours",
 )
 
+PAPER_ALPHA_SCOPED_KEYS = (
+    "squeeze_paper_enabled",
+    "squeeze_paper_notional_usdt",
+    "squeeze_paper_leverage",
+    "squeeze_paper_sl_pct",
+    "squeeze_paper_tp_half_pct",
+    "squeeze_paper_trail_dd_pct",
+    "squeeze_paper_max_concurrent",
+    "squeeze_paper_min_neg_funding_pct",
+    "squeeze_paper_max_neg_funding_pct",
+    "squeeze_paper_min_vol_usdt",
+    "squeeze_paper_min_settle_mins",
+    "blowoff_paper_enabled",
+    "blowoff_paper_notional_usdt",
+    "blowoff_paper_leverage",
+    "blowoff_paper_sl_pct",
+    "blowoff_paper_tp_half_pct",
+    "blowoff_paper_trail_dd_pct",
+    "blowoff_paper_max_concurrent",
+    "blowoff_paper_min_24h_gain_pct",
+    "blowoff_paper_min_pullback_pct",
+    "blowoff_paper_max_pullback_pct",
+    "blowoff_paper_funding_guard_pct",
+    "blowoff_paper_min_vol_usdt",
+)
+
 PAPER_SCOPED_SETTING_KEYS = (
     "strategy_mode",
     "cooldown_bars",
@@ -142,6 +168,7 @@ PAPER_SCOPED_SETTING_KEYS = (
     "telegram_token",
     "telegram_chat_id",
     *ANOMALY_AUTO_SCOPED_KEYS,
+    *PAPER_ALPHA_SCOPED_KEYS,
 )
 
 

@@ -388,6 +388,7 @@ const AppController = (() => {
     const atMobileEl = document.getElementById('anomalyTradesMobileList');
     if (atBodyEl) atBodyEl.addEventListener('click', _handleAnomalyTradeClick);
     if (atMobileEl) atMobileEl.addEventListener('click', _handleAnomalyTradeClick);
+    setupPaperAlphaUI();
     const anomalyDirWrap = document.getElementById('anomalyLogsDirFilter');
     if (anomalyDirWrap) {
       anomalyDirWrap.querySelectorAll('button[data-anomaly-dir]').forEach(btn => {
@@ -616,6 +617,18 @@ const AppController = (() => {
     const tabBt = document.getElementById('tabBacktest');
     if (navBt) navBt.style.display = IS_DEMO ? '' : 'none';
     if (tabBt && !IS_DEMO) tabBt.classList.remove('active', 'show');
+
+    // Strategy 1 (Short Squeeze) & Strategy 2 (Blow-Off Short) tabs & settings are Paper-only
+    ['navShortSqueezeItem', 'navBlowOffShortItem', 'squeezePaperSettingsGroup', 'blowoffPaperSettingsGroup'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = IS_DEMO ? '' : 'none';
+    });
+    if (!IS_DEMO) {
+      ['tabShortSqueeze', 'tabBlowOffShort'].forEach(id => {
+        const pane = document.getElementById(id);
+        if (pane) pane.classList.remove('active', 'show');
+      });
+    }
 
     // Sim order panel on homepage sidebar is only shown in /demo
     const simPanel = document.getElementById('simOrderPanel');
@@ -2629,6 +2642,486 @@ const AppController = (() => {
     }
   }
 
+  // ─── Paper-Only Alpha Strategies (Strategy 1: Short Squeeze, Strategy 2: Blow-Off Short) ───
+  const _PA_META = {
+    short_squeeze: {
+      prefix: 'sq',
+      tabHref: '#tabShortSqueeze',
+      label: '负费率逼空',
+      dirBadge: '<span class="badge bg-success-subtle text-success ms-1" style="font-size:10px">做多</span>',
+      peakLabel: '峰',
+    },
+    blowoff_short: {
+      prefix: 'bo',
+      tabHref: '#tabBlowOffShort',
+      label: '妖币衰竭做空',
+      dirBadge: '<span class="badge bg-danger-subtle text-danger ms-1" style="font-size:10px">做空</span>',
+      peakLabel: '低',
+    },
+  };
+  const _paState = {
+    short_squeeze: { statusFilter: 'all', decisionFilter: '', page: 1, trades: [] },
+    blowoff_short: { statusFilter: 'all', decisionFilter: '', page: 1, trades: [] },
+  };
+
+  function setupPaperAlphaUI() {
+    if (!IS_DEMO) return;
+    Object.entries(_PA_META).forEach(([strat, m]) => {
+      const p = m.prefix;
+      const P = p.charAt(0).toUpperCase() + p.slice(1);
+      const tabLink = document.querySelector(`a[href="${m.tabHref}"]`);
+      if (tabLink) {
+        tabLink.addEventListener('shown.bs.tab', () => {
+          loadPaperAlphaTrades(strat);
+          loadPaperAlphaSignals(strat);
+        });
+      }
+
+      const statusWrap = document.getElementById(`${p}TradesStatusFilter`);
+      if (statusWrap) {
+        statusWrap.querySelectorAll('button[data-pa-status]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            _paState[strat].statusFilter = btn.getAttribute('data-pa-status') || 'all';
+            statusWrap.querySelectorAll('button[data-pa-status]').forEach(b => {
+              b.className = (b === btn) ? 'btn btn-primary active' : 'btn btn-outline-secondary';
+            });
+            loadPaperAlphaTrades(strat);
+          });
+        });
+      }
+
+      const quickToggle = document.getElementById(`${p}QuickToggle`);
+      if (quickToggle) {
+        quickToggle.addEventListener('change', async () => {
+          try {
+            const res = await fetch(`/api/paper-alpha/${strat}/toggle?enabled=${quickToggle.checked ? 'true' : 'false'}`, { method: 'POST' });
+            if (res.ok) {
+              loadPaperAlphaTrades(strat);
+            } else {
+              quickToggle.checked = !quickToggle.checked;
+            }
+          } catch {
+            quickToggle.checked = !quickToggle.checked;
+          }
+        });
+      }
+
+      const btnScan = document.getElementById(`btnScan${P}`);
+      if (btnScan) {
+        btnScan.addEventListener('click', async () => {
+          const orig = btnScan.innerHTML;
+          btnScan.disabled = true;
+          btnScan.innerHTML = '<i class="fa-solid fa-spinner fa-spin me-1"></i>扫描中...';
+          try {
+            await fetch(`/api/paper-alpha/${strat}/scan`, { method: 'POST' });
+            await Promise.all([loadPaperAlphaTrades(strat), loadPaperAlphaSignals(strat)]);
+          } finally {
+            btnScan.disabled = false;
+            btnScan.innerHTML = orig;
+          }
+        });
+      }
+
+      const btnRefT = document.getElementById(`btnRefresh${P}Trades`);
+      if (btnRefT) btnRefT.addEventListener('click', () => loadPaperAlphaTrades(strat));
+
+      const btnClrT = document.getElementById(`btnClear${P}Trades`);
+      if (btnClrT) {
+        btnClrT.addEventListener('click', async () => {
+          if (!confirm(`确定清空所有已平仓的${m.label}模拟记录吗？`)) return;
+          const res = await fetch(`/api/paper-alpha/${strat}/trades/clear?confirm=true`, { method: 'POST' });
+          if (res.ok) loadPaperAlphaTrades(strat);
+        });
+      }
+
+      // Trade row delegated clicks (symbol -> K-line popup, close btn -> manual close)
+      const _onTradeClick = async (e) => {
+        const symBtn = e.target.closest('.pa-symbol-link');
+        if (symBtn) {
+          const sym = symBtn.getAttribute('data-symbol');
+          const tid = Number(symBtn.getAttribute('data-trade-id') || 0);
+          if (sym) openPaperAlphaTradeKlineModal(strat, sym, tid);
+          return;
+        }
+        const closeBtn = e.target.closest('.btn-close-pa-trade');
+        if (closeBtn) {
+          const tid = closeBtn.getAttribute('data-trade-id');
+          if (!tid || !confirm(`确定按市价手动平仓${m.label}模拟单 #${tid} 吗？`)) return;
+          try {
+            const res = await fetch(`/api/paper-alpha/${strat}/trades/${tid}/close`, { method: 'POST' });
+            if (res.ok) {
+              loadPaperAlphaTrades(strat);
+            } else {
+              const errData = await res.json().catch(() => ({}));
+              alert('❌ 平仓失败：' + (errData.detail || `HTTP ${res.status}`));
+            }
+          } catch (err) {
+            alert('❌ 平仓请求异常：' + (err.message || err));
+          }
+        }
+      };
+      const tBody = document.getElementById(`${p}TradesTableBody`);
+      const tMob = document.getElementById(`${p}TradesMobileList`);
+      if (tBody) tBody.addEventListener('click', _onTradeClick);
+      if (tMob) tMob.addEventListener('click', _onTradeClick);
+
+      // Signal filters
+      const decWrap = document.getElementById(`${p}SignalDecisionFilter`);
+      if (decWrap) {
+        decWrap.querySelectorAll('button[data-pa-dec]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            _paState[strat].decisionFilter = btn.getAttribute('data-pa-dec') || '';
+            _paState[strat].page = 1;
+            decWrap.querySelectorAll('button[data-pa-dec]').forEach(b => {
+              b.className = (b === btn) ? 'btn btn-primary active' : 'btn btn-outline-secondary';
+            });
+            loadPaperAlphaSignals(strat);
+          });
+        });
+      }
+      const daysSel = document.getElementById(`${p}SignalDaysFilter`);
+      if (daysSel) daysSel.addEventListener('change', () => { _paState[strat].page = 1; loadPaperAlphaSignals(strat); });
+      const kwInput = document.getElementById(`${p}SignalKeyword`);
+      if (kwInput) kwInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { _paState[strat].page = 1; loadPaperAlphaSignals(strat); } });
+      const btnResetKw = document.getElementById(`btnReset${P}SignalKw`);
+      if (btnResetKw && kwInput) btnResetKw.addEventListener('click', () => { kwInput.value = ''; _paState[strat].page = 1; loadPaperAlphaSignals(strat); });
+      const btnSearch = document.getElementById(`btnSearch${P}Signals`);
+      if (btnSearch) btnSearch.addEventListener('click', () => { _paState[strat].page = 1; loadPaperAlphaSignals(strat); });
+      const btnRefS = document.getElementById(`btnRefresh${P}Signals`);
+      if (btnRefS) btnRefS.addEventListener('click', () => loadPaperAlphaSignals(strat));
+      const btnClrS = document.getElementById(`btnClear${P}Signals`);
+      if (btnClrS) {
+        btnClrS.addEventListener('click', async () => {
+          if (!confirm(`确定清空所有${m.label}扫描记录吗？`)) return;
+          const res = await fetch(`/api/paper-alpha/${strat}/signals/clear?confirm=true`, { method: 'POST' });
+          if (res.ok) { _paState[strat].page = 1; loadPaperAlphaSignals(strat); }
+        });
+      }
+    });
+  }
+
+  function openPaperAlphaTradeKlineModal(strat, symbol, tradeId) {
+    if (typeof TradeKlineModal === 'undefined') return;
+    const m = _PA_META[strat];
+    const items = Array.isArray(_paState[strat]?.trades) ? _paState[strat].trades : [];
+    const symUpper = String(symbol || '').toUpperCase();
+    const modalTrades = [];
+    items.forEach(t => {
+      if (!t || !t.symbol) return;
+      const isLong = t.direction === 'long';
+      const tpDone = Boolean(t.tp_half_done && t.tp_half_time);
+      const isClosed = t.status === 'closed' && Boolean(t.close_time);
+      modalTrades.push({
+        symbol: t.symbol,
+        direction: t.direction,
+        open_time: t.open_time,
+        entry_price: t.entry_price,
+        close_time: isClosed ? t.close_time : (tpDone ? t.tp_half_time : null),
+        exit_price: isClosed ? t.exit_price : (tpDone ? t.tp_half_price : null),
+        pnl: isClosed ? t.realized_pnl : (tpDone ? t.tp_half_pnl : null),
+        close_reason: isClosed ? t.close_reason : (tpDone ? 'tp_half' : null),
+      });
+      if (tpDone && isClosed) {
+        modalTrades.push({
+          symbol: t.symbol,
+          direction: t.direction,
+          open_time: null,
+          entry_price: null,
+          close_time: t.tp_half_time,
+          exit_price: t.tp_half_price,
+          pnl: t.tp_half_pnl,
+          close_reason: 'tp_half',
+        });
+      }
+    });
+    TradeKlineModal.open({
+      title: `${m.label}模拟 #${tradeId || ''} ${symUpper} · 15m K线买卖点`,
+      symbol: symUpper,
+      timeframe: '15m',
+      trades: modalTrades,
+    });
+  }
+
+  async function loadPaperAlphaTrades(strat) {
+    if (!IS_DEMO) return;
+    const st = _paState[strat]?.statusFilter || 'all';
+    try {
+      const res = await fetch(`/api/paper-alpha/${strat}/trades?status=${encodeURIComponent(st)}&limit=100`);
+      if (!res.ok) return;
+      const data = await res.json();
+      renderPaperAlphaTrades(strat, data);
+    } catch (err) {
+      console.error(`[App] Load paper alpha trades (${strat}) error:`, err);
+    }
+  }
+
+  function renderPaperAlphaTrades(strat, data) {
+    const m = _PA_META[strat];
+    if (!m || !data) return;
+    const p = m.prefix;
+    const stBadge = document.getElementById(`${p}StatusBadge`);
+    const slotBadge = document.getElementById(`${p}SlotBadge`);
+    const pnlEl = document.getElementById(`${p}TotalPnl`);
+    const wrEl = document.getElementById(`${p}WinRate`);
+    const quickToggle = document.getElementById(`${p}QuickToggle`);
+    const tbody = document.getElementById(`${p}TradesTableBody`);
+    const mobileList = document.getElementById(`${p}TradesMobileList`);
+
+    const items = Array.isArray(data.items) ? data.items : [];
+    _paState[strat].trades = items;
+
+    if (quickToggle) quickToggle.checked = Boolean(data.enabled);
+    if (stBadge) {
+      stBadge.textContent = data.enabled ? '运行中' : '已暂停';
+      stBadge.className = data.enabled
+        ? 'badge bg-success-subtle text-success border border-success-subtle'
+        : 'badge bg-secondary-subtle text-secondary';
+    }
+    if (slotBadge) slotBadge.textContent = `持仓 ${data.active_count ?? 0} / ${data.max_concurrent ?? 5}`;
+    if (pnlEl) {
+      const tp = Number(data.total_pnl || 0);
+      pnlEl.textContent = `净盈亏 ${tp >= 0 ? '+' : ''}${tp.toFixed(2)} U`;
+      pnlEl.className = `anomaly-total-pnl-pill ${tp >= 0 ? 'is-profit' : 'is-loss'}`;
+    }
+    if (wrEl) {
+      wrEl.textContent = `胜率 ${Number(data.win_rate || 0).toFixed(1)}% (${data.win_count ?? 0}/${data.closed_count ?? 0})`;
+    }
+
+    if (items.length === 0) {
+      const emptyMsg = `暂无${m.label}模拟交易记录（每 60 秒自动扫描全市场，也可点击右上角「立即扫描」）`;
+      if (tbody) tbody.innerHTML = `<tr><td colspan="10" class="text-center text-secondary py-4">${emptyMsg}</td></tr>`;
+      if (mobileList) mobileList.innerHTML = `<div class="text-center text-secondary py-4 small">${emptyMsg}</div>`;
+      return;
+    }
+
+    const reasonLabel = {
+      stop_loss: '硬止损',
+      breakeven_stop: '保本止损',
+      trailing_stop: '追踪止盈',
+      pre_settlement_protect: '结算前护盈平仓',
+      manual: '手动平仓',
+    };
+
+    const rowsHtml = [];
+    const cardsHtml = [];
+    items.forEach(t => {
+      let statusBadge = t.breakeven_armed
+        ? '<span class="badge bg-success-subtle text-success border border-success-subtle">持仓中·已保本</span>'
+        : '<span class="badge bg-primary-subtle text-primary">持仓中</span>';
+      if (t.status === 'half_closed') {
+        statusBadge = '<span class="badge bg-info-subtle text-info">已出半·追踪中</span>';
+      } else if (t.status === 'closed') {
+        const lbl = reasonLabel[t.close_reason] || t.close_reason || '已平仓';
+        const cls = Number(t.total_pnl || 0) >= 0 ? 'bg-success-subtle text-success' : 'bg-danger-subtle text-danger';
+        statusBadge = `<span class="badge ${cls}">${esc(lbl)}</span>`;
+      }
+      const tp = Number(t.total_pnl || 0);
+      const pnlPct = Number(t.pnl_pct || 0);
+      const pnlCls = tp >= 0 ? 'text-success' : 'text-danger';
+      const pnlStr = `${tp >= 0 ? '+' : ''}${tp.toFixed(2)} U`;
+      const pnlPctStr = `${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%`;
+      const curPrice = t.status === 'closed' ? (t.exit_price ?? t.last_price) : t.last_price;
+      const isFav = t.direction === 'long'
+        ? Number(curPrice || 0) >= Number(t.entry_price || 0)
+        : Number(curPrice || 0) <= Number(t.entry_price || 0);
+      const curPriceCls = isFav ? 'is-up' : 'is-down';
+      const fundingVal = Number(t.funding_paid || 0);
+      // funding_paid > 0 means paid, < 0 means earned
+      const fundingDisplay = fundingVal < 0
+        ? `+${Math.abs(fundingVal).toFixed(2)}U(赚)`
+        : (fundingVal > 0 ? `-${fundingVal.toFixed(2)}U(付)` : '0.00U');
+      const frEntry = t.entry_funding_pct !== null && t.entry_funding_pct !== undefined
+        ? `${Number(t.entry_funding_pct) >= 0 ? '+' : ''}${Number(t.entry_funding_pct).toFixed(3)}%` : '—';
+      const chg24 = t.entry_change_24h_pct !== null && t.entry_change_24h_pct !== undefined
+        ? `${Number(t.entry_change_24h_pct) >= 0 ? '+' : ''}${Number(t.entry_change_24h_pct).toFixed(1)}%` : '—';
+      const metaCol = strat === 'short_squeeze'
+        ? `<div>费率 ${frEntry}</div><div class="text-secondary">24h ${chg24}</div>`
+        : `<div>24h ${chg24}</div><div class="text-secondary">费率 ${frEntry}</div>`;
+      const actionBtn = t.status !== 'closed'
+        ? `<button type="button" class="btn btn-outline-danger btn-xs btn-close-pa-trade" data-trade-id="${Number(t.id)}" title="按市价手动平仓">平仓</button>`
+        : '<span class="text-secondary small">—</span>';
+      const subTime = t.close_time ? `<div class="text-secondary">平 ${_fmtLogTime(t.close_time)}</div>` : '';
+      const symLink = `<button type="button" class="btn btn-link p-0 fw-semibold anomaly-symbol-link pa-symbol-link" data-symbol="${esc(t.symbol)}" data-trade-id="${Number(t.id)}" title="点击查看 15m K线及买卖点">${esc(t.symbol)}<i class="fa-solid fa-chart-line ms-1" style="font-size:11px;opacity:.75;"></i></button>`;
+
+      rowsHtml.push(`
+        <tr>
+          <td class="ps-3 text-secondary small font-monospace">#${Number(t.id)}</td>
+          <td class="small font-monospace"><div>开 ${_fmtLogTime(t.open_time)}</div>${subTime}</td>
+          <td class="fw-semibold">${symLink}</td>
+          <td>${statusBadge}</td>
+          <td class="small font-monospace">
+            <div class="text-secondary">开 ${_fmtAnomPrice(t.entry_price)} · ${m.peakLabel} ${_fmtAnomPrice(t.peak_price)}</div>
+            <div class="anomaly-live-price ${curPriceCls}">${t.status === 'closed' ? '出' : '现'} ${_fmtAnomPrice(curPrice)}</div>
+          </td>
+          <td class="small font-monospace">
+            <div class="text-danger">SL ${_fmtAnomPrice(t.stop_loss_price)}</div>
+            <div class="text-success">TP半 ${_fmtAnomPrice(t.tp_half_price)}</div>
+          </td>
+          <td class="small font-monospace">${metaCol}</td>
+          <td class="small font-monospace">
+            <div>落袋 ${Number(t.tp_half_pnl || 0) >= 0 ? '+' : ''}${Number(t.tp_half_pnl || 0).toFixed(2)}U | 浮 ${Number(t.unrealized_pnl || 0) >= 0 ? '+' : ''}${Number(t.unrealized_pnl || 0).toFixed(2)}U</div>
+            <div class="text-secondary">费率 ${fundingDisplay}</div>
+          </td>
+          <td class="font-monospace">
+            <div class="anomaly-pnl-main ${pnlCls}">${pnlStr}</div>
+            <span class="anomaly-pnl-pct-badge ${tp >= 0 ? 'is-profit' : 'is-loss'}">${pnlPctStr}</span>
+          </td>
+          <td class="pe-3">${actionBtn}</td>
+        </tr>
+      `);
+
+      cardsHtml.push(`
+        <div class="anomaly-mobile-card">
+          <div class="anomaly-mobile-head">
+            <div class="d-flex align-items-center gap-2 flex-wrap">${symLink}${statusBadge}</div>
+            <div class="d-flex align-items-center gap-2">
+              <div class="text-end font-monospace">
+                <div class="anomaly-pnl-main ${pnlCls}" style="font-size:15px;">${pnlStr}</div>
+                <span class="anomaly-pnl-pct-badge ${tp >= 0 ? 'is-profit' : 'is-loss'}">${pnlPctStr}</span>
+              </div>
+              ${actionBtn}
+            </div>
+          </div>
+          <div class="anomaly-mobile-grid">
+            <div>
+              <div class="anomaly-mobile-k">开仓 / ${t.status === 'closed' ? '平仓' : '现价'}</div>
+              <div class="anomaly-mobile-v">${_fmtAnomPrice(t.entry_price)} → <span class="anomaly-live-price ${curPriceCls}" style="font-size:13px;">${_fmtAnomPrice(curPrice)}</span></div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">${m.peakLabel} ${_fmtAnomPrice(t.peak_price)}</div>
+            </div>
+            <div>
+              <div class="anomaly-mobile-k">止损 / 出半位</div>
+              <div class="anomaly-mobile-v"><span class="text-danger">SL ${_fmtAnomPrice(t.stop_loss_price)}</span></div>
+              <div class="text-success font-monospace" style="font-size:11px;">TP半 ${_fmtAnomPrice(t.tp_half_price)}</div>
+            </div>
+            <div>
+              <div class="anomaly-mobile-k">费率 / 24h</div>
+              <div class="anomaly-mobile-v">${frEntry}</div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">24h ${chg24}</div>
+            </div>
+            <div>
+              <div class="anomaly-mobile-k">落袋 / 浮盈</div>
+              <div class="anomaly-mobile-v">落 ${Number(t.tp_half_pnl || 0) >= 0 ? '+' : ''}${Number(t.tp_half_pnl || 0).toFixed(2)} · 浮 ${Number(t.unrealized_pnl || 0) >= 0 ? '+' : ''}${Number(t.unrealized_pnl || 0).toFixed(2)}</div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">费 ${fundingDisplay}</div>
+            </div>
+          </div>
+          <div class="anomaly-mobile-footer font-monospace">
+            <span>#${Number(t.id)}</span>
+            <span>开 ${_fmtLogTime(t.open_time)}</span>
+          </div>
+        </div>
+      `);
+    });
+
+    if (tbody) tbody.innerHTML = rowsHtml.join('');
+    if (mobileList) mobileList.innerHTML = cardsHtml.join('');
+  }
+
+  async function loadPaperAlphaSignals(strat) {
+    if (!IS_DEMO) return;
+    const m = _PA_META[strat];
+    if (!m) return;
+    const p = m.prefix;
+    const st = _paState[strat];
+    const kw = (document.getElementById(`${p}SignalKeyword`)?.value || '').trim();
+    const days = document.getElementById(`${p}SignalDaysFilter`)?.value ?? '7';
+    const params = new URLSearchParams({
+      page: String(st.page || 1),
+      page_size: '20',
+      days: String(days),
+    });
+    if (st.decisionFilter) params.set('decision', st.decisionFilter);
+    if (kw) params.set('keyword', kw);
+    try {
+      const res = await fetch(`/api/paper-alpha/${strat}/signals?${params.toString()}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      renderPaperAlphaSignals(strat, data);
+    } catch (err) {
+      console.error(`[App] Load paper alpha signals (${strat}) error:`, err);
+    }
+  }
+
+  function renderPaperAlphaSignals(strat, data) {
+    const m = _PA_META[strat];
+    if (!m || !data) return;
+    const p = m.prefix;
+    const items = Array.isArray(data.items) ? data.items : [];
+    const total = Number(data.total || 0);
+    const page = Number(data.page || 1);
+    const pageSize = Number(data.page_size || 20);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+
+    const cntEl = document.getElementById(`${p}SignalCount`);
+    if (cntEl) cntEl.textContent = `共 ${total} 条`;
+    const infoEl = document.getElementById(`${p}SignalsPageInfo`);
+    if (infoEl) infoEl.textContent = `第 ${page} / ${totalPages} 页 · 共 ${total} 条 · 每页 ${pageSize} 条`;
+
+    const tbody = document.getElementById(`${p}SignalsTableBody`);
+    const mobileList = document.getElementById(`${p}SignalsMobileList`);
+    if (items.length === 0) {
+      const empty = '暂无候选扫描记录（可点击右上角「立即扫描」手动触发）';
+      if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="text-center text-secondary py-4">${empty}</td></tr>`;
+      if (mobileList) mobileList.innerHTML = `<div class="text-center text-secondary py-4 small">${empty}</div>`;
+    } else {
+      const decBadgeMap = {
+        opened: '<span class="badge bg-success-subtle text-success">已开仓</span>',
+        watching: '<span class="badge bg-info-subtle text-info">观察中</span>',
+        filtered: '<span class="badge bg-secondary-subtle text-secondary">已过滤</span>',
+      };
+      const rows = [];
+      const cards = [];
+      items.forEach(s => {
+        const decBadge = decBadgeMap[s.decision] || `<span class="badge bg-secondary">${esc(s.decision)}</span>`;
+        const frStr = s.funding_pct !== null && s.funding_pct !== undefined
+          ? `${Number(s.funding_pct) >= 0 ? '+' : ''}${Number(s.funding_pct).toFixed(3)}%` : '—';
+        const chgStr = s.change_24h_pct !== null && s.change_24h_pct !== undefined
+          ? `${Number(s.change_24h_pct) >= 0 ? '+' : ''}${Number(s.change_24h_pct).toFixed(1)}%` : '—';
+        const oiStr = s.oi_change_pct !== null && s.oi_change_pct !== undefined
+          ? `OI ${Number(s.oi_change_pct) >= 0 ? '+' : ''}${Number(s.oi_change_pct).toFixed(1)}%` : 'OI —';
+        const col6 = strat === 'short_squeeze'
+          ? `<div class="text-warning fw-semibold">${frStr}</div><div class="text-secondary">距结算 ${s.next_settle_mins != null ? Number(s.next_settle_mins).toFixed(0) + 'm' : '—'}</div>`
+          : `<div class="text-success fw-semibold">${chgStr}</div><div class="text-secondary">回撤 ${s.pullback_pct != null ? Number(s.pullback_pct).toFixed(1) + '%' : '—'}</div>`;
+        const col7 = strat === 'short_squeeze'
+          ? `<div>24h ${chgStr}</div><div class="text-secondary">${oiStr}</div>`
+          : `<div>费率 ${frStr}</div><div class="text-secondary">${oiStr}</div>`;
+
+        rows.push(`
+          <tr>
+            <td class="ps-3 text-secondary small font-monospace">#${Number(s.id)}</td>
+            <td class="small font-monospace">${_fmtLogTime(s.created_at)}</td>
+            <td class="fw-semibold">${esc(s.symbol)}</td>
+            <td>${decBadge}</td>
+            <td class="small font-monospace">${_fmtAnomPrice(s.price)}</td>
+            <td class="small font-monospace">${col6}</td>
+            <td class="small font-monospace">${col7}</td>
+            <td class="pe-3 small">${esc(s.reason || '—')}</td>
+          </tr>
+        `);
+        cards.push(`
+          <div class="anomaly-mobile-card">
+            <div class="anomaly-mobile-head">
+              <div class="d-flex align-items-center gap-2"><span class="fw-semibold">${esc(s.symbol)}</span>${decBadge}</div>
+              <span class="small font-monospace">${_fmtAnomPrice(s.price)}</span>
+            </div>
+            <div class="small text-secondary mb-1 font-monospace">费率 ${frStr} · 24h ${chgStr} · ${oiStr}</div>
+            <div class="small">${esc(s.reason || '—')}</div>
+            <div class="anomaly-mobile-footer font-monospace"><span>#${Number(s.id)}</span><span>${_fmtLogTime(s.created_at)}</span></div>
+          </div>
+        `);
+      });
+      if (tbody) tbody.innerHTML = rows.join('');
+      if (mobileList) mobileList.innerHTML = cards.join('');
+    }
+
+    const pager = document.getElementById(`${p}SignalsPagination`);
+    if (pager && typeof renderElPagination === 'function') {
+      renderElPagination(pager, page, totalPages, (nextPage) => {
+        _paState[strat].page = nextPage;
+        loadPaperAlphaSignals(strat);
+      });
+    }
+  }
+
   // ─── System Logs (persistent homepage logs with pagination + keyword filter) ─
   let _sysLogsRefreshTimer = null;
   function _scheduleSystemLogsRefresh() {
@@ -3152,6 +3645,23 @@ const AppController = (() => {
           filtered = rawItems.filter(r => r.status === 'closed');
         }
         renderAnomalyTrades({ ...snap, items: filtered });
+        break;
+      }
+
+      case 'paper_alpha_update': {
+        if (!IS_DEMO) break;
+        const strat = msg.strategy;
+        const snap = msg.data;
+        if (!strat || !_paState[strat] || !snap || typeof snap !== 'object') break;
+        const st = _paState[strat].statusFilter || 'all';
+        const rawItems = Array.isArray(snap.items) ? snap.items : [];
+        let filtered = rawItems;
+        if (st === 'active') {
+          filtered = rawItems.filter(r => r.status === 'open' || r.status === 'half_closed');
+        } else if (st === 'closed') {
+          filtered = rawItems.filter(r => r.status === 'closed');
+        }
+        renderPaperAlphaTrades(strat, { ...snap, items: filtered });
         break;
       }
 

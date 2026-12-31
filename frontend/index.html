@@ -161,6 +161,16 @@
           <i class="fa-solid fa-bolt me-1"></i>异动查询
         </a>
       </li>
+      <li class="nav-item" id="navShortSqueezeItem" style="display:none;">
+        <a class="nav-link" data-bs-toggle="tab" href="#tabShortSqueeze">
+          <i class="fa-solid fa-fire text-warning me-1"></i>负费率逼空
+        </a>
+      </li>
+      <li class="nav-item" id="navBlowOffShortItem" style="display:none;">
+        <a class="nav-link" data-bs-toggle="tab" href="#tabBlowOffShort">
+          <i class="fa-solid fa-arrow-trend-down text-danger me-1"></i>衰竭做空
+        </a>
+      </li>
       <li class="nav-item" id="navBacktestItem">
         <a class="nav-link" data-bs-toggle="tab" href="#tabBacktest">
           <i class="fa-solid fa-flask me-1"></i>回测
@@ -513,6 +523,126 @@
                     </div>
                     <div class="form-text text-secondary mt-1" style="font-size:11px">
                       匹配「顺势轻仓偏多」+ 缩量横盘放量突破；翻倍出半后自动保本并监控资金费率与动能衰竭追踪止盈
+                    </div>
+                  </div>
+
+                  <!-- 5.5 Strategy 1: Paper-only Short Squeeze -->
+                  <div class="settings-section-box" id="squeezePaperSettingsGroup" style="display:none;">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-fire me-1 text-warning"></i>负费率逼空（模拟盘 · 只做多）</span>
+                      <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-info-subtle text-info border border-info-subtle" style="font-size:10px">模拟盘专用</span>
+                        <div class="form-check form-switch mb-0">
+                          <input class="form-check-input" type="checkbox" role="switch" id="squeezePaperEnabled" checked />
+                        </div>
+                      </div>
+                    </div>
+                    <div class="row g-2">
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">最大同时持仓数</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperMaxConcurrent" min="1" max="30" step="1" value="5" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">单笔名义仓位 (U)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperNotionalUsdt" min="10" max="100000" step="10" value="100" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">杠杆 (x)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperLeverage" min="1" max="20" step="1" value="3" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">硬止损 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperSlPct" min="1" max="50" step="0.5" value="12" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">出半涨幅 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperTpHalfPct" min="3" max="200" step="1" value="15" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">追踪回撤 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperTrailDdPct" min="1" max="40" step="0.5" value="6" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">费率上限 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperMinNegFundingPct" min="-5" max="0" step="0.05" value="-0.25" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">费率下限 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperMaxNegFundingPct" min="-5" max="0" step="0.05" value="-1.20" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">最小24h成交额 (万U)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperMinVolWan" min="0" step="100" value="1000" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">距结算最小缓冲 (分钟)</label>
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperMinSettleMins" min="0" max="240" step="1" value="15" />
+                      </div>
+                    </div>
+                    <div class="form-text text-secondary mt-1" style="font-size:11px">
+                      只抓负费率初期～中期（默认 -0.25% ~ -1.20%）且 15m 企稳的逼空段，拒绝 -2% 尾声盘，结算前 4 分钟自动护盈防踩踏
+                    </div>
+                  </div>
+
+                  <!-- 5.6 Strategy 2: Paper-only Blow-Off Short -->
+                  <div class="settings-section-box" id="blowoffPaperSettingsGroup" style="display:none;">
+                    <div class="settings-section-header">
+                      <span><i class="fa-solid fa-arrow-trend-down me-1 text-danger"></i>妖币衰竭做空（模拟盘 · 只做空）</span>
+                      <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-info-subtle text-info border border-info-subtle" style="font-size:10px">模拟盘专用</span>
+                        <div class="form-check form-switch mb-0">
+                          <input class="form-check-input" type="checkbox" role="switch" id="blowoffPaperEnabled" checked />
+                        </div>
+                      </div>
+                    </div>
+                    <div class="row g-2">
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">最大同时持仓数</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperMaxConcurrent" min="1" max="30" step="1" value="5" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">单笔名义仓位 (U)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperNotionalUsdt" min="10" max="100000" step="10" value="100" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">杠杆 (x)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperLeverage" min="1" max="20" step="1" value="3" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">最大止损 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperSlPct" min="1" max="50" step="0.5" value="12" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">出半跌幅 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperTpHalfPct" min="3" max="200" step="1" value="15" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">追踪反弹 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperTrailDdPct" min="1" max="40" step="0.5" value="6" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">最小24h涨幅 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperMin24hGainPct" min="5" max="500" step="1" value="35" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">防逼空费率下限 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperFundingGuardPct" min="-5" max="1" step="0.05" value="-0.30" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">最小回撤 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperMinPullbackPct" min="1" max="80" step="0.5" value="5" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">最大回撤 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperMaxPullbackPct" min="2" max="80" step="0.5" value="22" />
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">最小成交额 (万U)</label>
+                        <input type="number" class="form-control form-control-sm" id="blowoffPaperMinVolWan" min="0" step="100" value="2000" />
+                      </div>
+                    </div>
+                    <div class="form-text text-secondary mt-1" style="font-size:11px">
+                      只做右侧破位（24h暴拉 + 次高不过前高 + 15m收阴破EMA10 + 量能/OI衰减 + 费率未深度为负），硬止损严格放在前高上方 +2.5%
                     </div>
                   </div>
 
@@ -1322,6 +1452,242 @@
               <span class="table-pagination-info" id="anomalyLogsPageInfo">第 1 / 1 页 · 共 0 条 · 每页 20 条</span>
               <nav aria-label="异动查询分页">
                 <ul class="el-pagination" id="anomalyLogsPagination"></ul>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ══════════ TAB 6.6: STRATEGY 1 - SHORT SQUEEZE (PAPER ONLY) ══════════ -->
+      <div class="tab-pane fade h-100 overflow-auto" id="tabShortSqueeze">
+        <div class="p-2 p-md-3">
+          <div class="card card-dark mb-3">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <span><i class="fa-solid fa-fire text-warning me-2"></i>负费率逼空模拟交易 <span class="badge bg-info-subtle text-info border border-info-subtle ms-1" style="font-size:10px">模拟盘专用 · 做多</span></span>
+                <span class="badge bg-secondary-subtle text-secondary" id="sqStatusBadge">未启用</span>
+                <span class="text-secondary small" id="sqSlotBadge">持仓 0 / 5</span>
+                <span class="small fw-semibold" id="sqTotalPnl">净盈亏 +0.00 U</span>
+                <span class="text-secondary small" id="sqWinRate">胜率 0.0%</span>
+                <div class="btn-group btn-group-sm ms-sm-2" role="group" id="sqTradesStatusFilter">
+                  <button type="button" class="btn btn-primary active" data-pa-status="all">全部</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-status="active">持仓中</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-status="closed">已平仓</button>
+                </div>
+              </div>
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <div class="form-check form-switch mb-0 me-1 d-inline-flex align-items-center gap-1" title="开启/关闭负费率逼空模拟自动开仓">
+                  <input class="form-check-input" type="checkbox" role="switch" id="sqQuickToggle" />
+                  <label class="form-check-label small text-secondary" for="sqQuickToggle">自动开仓</label>
+                </div>
+                <button class="btn btn-outline-warning btn-sm" id="btnScanSq" title="立即执行一次全市场负费率扫描">
+                  <i class="fa-solid fa-radar me-1"></i>立即扫描
+                </button>
+                <button class="btn btn-outline-secondary btn-sm" id="btnRefreshSqTrades" title="刷新交易列表">
+                  <i class="fa-solid fa-rotate-right me-1"></i>刷新
+                </button>
+                <button class="btn btn-outline-danger btn-sm" id="btnClearSqTrades" title="清空已平仓记录">
+                  <i class="fa-solid fa-trash-can me-1"></i>清空已平仓
+                </button>
+              </div>
+            </div>
+            <div class="card-body p-0">
+              <div class="table-responsive d-none d-md-block">
+                <table class="table table-hover align-middle mb-0">
+                  <thead>
+                    <tr>
+                      <th class="ps-3" style="width:60px;">ID</th>
+                      <th style="width:155px;">开仓 / 平仓时间</th>
+                      <th style="width:115px;">币种</th>
+                      <th style="width:105px;">状态</th>
+                      <th style="width:155px;">开仓价 / 现价(峰值)</th>
+                      <th style="width:145px;">止损 / 出半位</th>
+                      <th style="width:140px;">入场费率 / 24h涨幅</th>
+                      <th style="width:165px;">落袋 / 浮盈 / 费率</th>
+                      <th style="width:110px;">总净盈亏</th>
+                      <th class="pe-3" style="width:86px;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sqTradesTableBody"></tbody>
+                </table>
+              </div>
+              <div class="d-md-none anomaly-mobile-list" id="sqTradesMobileList"></div>
+            </div>
+          </div>
+
+          <div class="card card-dark">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <span><i class="fa-solid fa-binoculars text-warning me-2"></i>负费率候选与扫描记录</span>
+                <span class="text-secondary small" id="sqSignalCount">共 0 条</span>
+                <div class="btn-group btn-group-sm ms-sm-2" role="group" id="sqSignalDecisionFilter">
+                  <button type="button" class="btn btn-primary active" data-pa-dec="">全部</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-dec="opened">已开仓</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-dec="watching">观察中</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-dec="filtered">已过滤</button>
+                </div>
+                <select class="form-select form-select-sm" id="sqSignalDaysFilter" style="width:auto;">
+                  <option value="1">近 1 天</option>
+                  <option value="7" selected>近 7 天</option>
+                  <option value="30">近 30 天</option>
+                  <option value="0">全部时间</option>
+                </select>
+              </div>
+              <div class="d-flex flex-wrap align-items-center gap-2 anomaly-search-toolbar">
+                <div class="input-group input-group-sm anomaly-search-group">
+                  <span class="input-group-text"><i class="fa-solid fa-magnifying-glass fa-xs"></i></span>
+                  <input type="text" class="form-control" id="sqSignalKeyword" placeholder="搜索币种/触发依据" />
+                  <button class="btn btn-outline-secondary" type="button" id="btnResetSqSignalKw" title="清除">
+                    <i class="fa-solid fa-xmark"></i>
+                  </button>
+                </div>
+                <button class="btn btn-outline-primary btn-sm" id="btnSearchSqSignals"><i class="fa-solid fa-search me-1"></i>筛选</button>
+                <button class="btn btn-outline-secondary btn-sm" id="btnRefreshSqSignals"><i class="fa-solid fa-rotate-right me-1"></i>刷新</button>
+                <button class="btn btn-outline-danger btn-sm" id="btnClearSqSignals"><i class="fa-solid fa-trash-can me-1"></i>清空记录</button>
+              </div>
+            </div>
+            <div class="card-body p-0">
+              <div class="table-responsive d-none d-md-block">
+                <table class="table table-hover align-middle mb-0">
+                  <thead>
+                    <tr>
+                      <th class="ps-3" style="width:62px;">ID</th>
+                      <th style="width:150px;">扫描时间</th>
+                      <th style="width:120px;">币种</th>
+                      <th style="width:88px;">状态</th>
+                      <th style="width:110px;">现价</th>
+                      <th style="width:140px;">资金费率 / 距结算</th>
+                      <th style="width:140px;">24h涨幅 / OI变化</th>
+                      <th class="pe-3">判定与过滤原因</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sqSignalsTableBody"></tbody>
+                </table>
+              </div>
+              <div class="d-md-none anomaly-mobile-list" id="sqSignalsMobileList"></div>
+            </div>
+            <div class="table-pagination-bar">
+              <span class="table-pagination-info" id="sqSignalsPageInfo">第 1 / 1 页 · 共 0 条 · 每页 20 条</span>
+              <nav aria-label="负费率信号分页">
+                <ul class="el-pagination" id="sqSignalsPagination"></ul>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ══════════ TAB 6.7: STRATEGY 2 - BLOW-OFF SHORT (PAPER ONLY) ══════════ -->
+      <div class="tab-pane fade h-100 overflow-auto" id="tabBlowOffShort">
+        <div class="p-2 p-md-3">
+          <div class="card card-dark mb-3">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <span><i class="fa-solid fa-arrow-trend-down text-danger me-2"></i>妖币衰竭做空模拟交易 <span class="badge bg-info-subtle text-info border border-info-subtle ms-1" style="font-size:10px">模拟盘专用 · 做空</span></span>
+                <span class="badge bg-secondary-subtle text-secondary" id="boStatusBadge">未启用</span>
+                <span class="text-secondary small" id="boSlotBadge">持仓 0 / 5</span>
+                <span class="small fw-semibold" id="boTotalPnl">净盈亏 +0.00 U</span>
+                <span class="text-secondary small" id="boWinRate">胜率 0.0%</span>
+                <div class="btn-group btn-group-sm ms-sm-2" role="group" id="boTradesStatusFilter">
+                  <button type="button" class="btn btn-primary active" data-pa-status="all">全部</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-status="active">持仓中</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-status="closed">已平仓</button>
+                </div>
+              </div>
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <div class="form-check form-switch mb-0 me-1 d-inline-flex align-items-center gap-1" title="开启/关闭妖币衰竭做空模拟自动开仓">
+                  <input class="form-check-input" type="checkbox" role="switch" id="boQuickToggle" />
+                  <label class="form-check-label small text-secondary" for="boQuickToggle">自动开仓</label>
+                </div>
+                <button class="btn btn-outline-danger btn-sm" id="btnScanBo" title="立即执行一次妖币暴拉衰竭扫描">
+                  <i class="fa-solid fa-radar me-1"></i>立即扫描
+                </button>
+                <button class="btn btn-outline-secondary btn-sm" id="btnRefreshBoTrades" title="刷新交易列表">
+                  <i class="fa-solid fa-rotate-right me-1"></i>刷新
+                </button>
+                <button class="btn btn-outline-danger btn-sm" id="btnClearBoTrades" title="清空已平仓记录">
+                  <i class="fa-solid fa-trash-can me-1"></i>清空已平仓
+                </button>
+              </div>
+            </div>
+            <div class="card-body p-0">
+              <div class="table-responsive d-none d-md-block">
+                <table class="table table-hover align-middle mb-0">
+                  <thead>
+                    <tr>
+                      <th class="ps-3" style="width:60px;">ID</th>
+                      <th style="width:155px;">开仓 / 平仓时间</th>
+                      <th style="width:115px;">币种</th>
+                      <th style="width:105px;">状态</th>
+                      <th style="width:155px;">开仓价 / 现价(最低)</th>
+                      <th style="width:145px;">止损(前高上) / 出半位</th>
+                      <th style="width:140px;">入场24h涨幅 / 费率</th>
+                      <th style="width:165px;">落袋 / 浮盈 / 费率</th>
+                      <th style="width:110px;">总净盈亏</th>
+                      <th class="pe-3" style="width:86px;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="boTradesTableBody"></tbody>
+                </table>
+              </div>
+              <div class="d-md-none anomaly-mobile-list" id="boTradesMobileList"></div>
+            </div>
+          </div>
+
+          <div class="card card-dark">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <span><i class="fa-solid fa-binoculars text-danger me-2"></i>暴拉妖币观察池与扫描记录</span>
+                <span class="text-secondary small" id="boSignalCount">共 0 条</span>
+                <div class="btn-group btn-group-sm ms-sm-2" role="group" id="boSignalDecisionFilter">
+                  <button type="button" class="btn btn-primary active" data-pa-dec="">全部</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-dec="opened">已开仓</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-dec="watching">观察中</button>
+                  <button type="button" class="btn btn-outline-secondary" data-pa-dec="filtered">已过滤</button>
+                </div>
+                <select class="form-select form-select-sm" id="boSignalDaysFilter" style="width:auto;">
+                  <option value="1">近 1 天</option>
+                  <option value="7" selected>近 7 天</option>
+                  <option value="30">近 30 天</option>
+                  <option value="0">全部时间</option>
+                </select>
+              </div>
+              <div class="d-flex flex-wrap align-items-center gap-2 anomaly-search-toolbar">
+                <div class="input-group input-group-sm anomaly-search-group">
+                  <span class="input-group-text"><i class="fa-solid fa-magnifying-glass fa-xs"></i></span>
+                  <input type="text" class="form-control" id="boSignalKeyword" placeholder="搜索币种/衰竭判定" />
+                  <button class="btn btn-outline-secondary" type="button" id="btnResetBoSignalKw" title="清除">
+                    <i class="fa-solid fa-xmark"></i>
+                  </button>
+                </div>
+                <button class="btn btn-outline-primary btn-sm" id="btnSearchBoSignals"><i class="fa-solid fa-search me-1"></i>筛选</button>
+                <button class="btn btn-outline-secondary btn-sm" id="btnRefreshBoSignals"><i class="fa-solid fa-rotate-right me-1"></i>刷新</button>
+                <button class="btn btn-outline-danger btn-sm" id="btnClearBoSignals"><i class="fa-solid fa-trash-can me-1"></i>清空记录</button>
+              </div>
+            </div>
+            <div class="card-body p-0">
+              <div class="table-responsive d-none d-md-block">
+                <table class="table table-hover align-middle mb-0">
+                  <thead>
+                    <tr>
+                      <th class="ps-3" style="width:62px;">ID</th>
+                      <th style="width:150px;">扫描时间</th>
+                      <th style="width:120px;">币种</th>
+                      <th style="width:88px;">状态</th>
+                      <th style="width:110px;">现价</th>
+                      <th style="width:145px;">24h涨幅 / 峰值回撤</th>
+                      <th style="width:140px;">资金费率 / OI变化</th>
+                      <th class="pe-3">衰竭判定与过滤原因</th>
+                    </tr>
+                  </thead>
+                  <tbody id="boSignalsTableBody"></tbody>
+                </table>
+              </div>
+              <div class="d-md-none anomaly-mobile-list" id="boSignalsMobileList"></div>
+            </div>
+            <div class="table-pagination-bar">
+              <span class="table-pagination-info" id="boSignalsPageInfo">第 1 / 1 页 · 共 0 条 · 每页 20 条</span>
+              <nav aria-label="衰竭做空信号分页">
+                <ul class="el-pagination" id="boSignalsPagination"></ul>
               </nav>
             </div>
           </div>

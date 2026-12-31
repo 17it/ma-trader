@@ -83,6 +83,29 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_auto_stagnation_hours",
     "anomaly_sub_binance_key",
     "anomaly_sub_binance_secret",
+    "squeeze_paper_enabled",
+    "squeeze_paper_notional_usdt",
+    "squeeze_paper_leverage",
+    "squeeze_paper_sl_pct",
+    "squeeze_paper_tp_half_pct",
+    "squeeze_paper_trail_dd_pct",
+    "squeeze_paper_max_concurrent",
+    "squeeze_paper_min_neg_funding_pct",
+    "squeeze_paper_max_neg_funding_pct",
+    "squeeze_paper_min_vol_usdt",
+    "squeeze_paper_min_settle_mins",
+    "blowoff_paper_enabled",
+    "blowoff_paper_notional_usdt",
+    "blowoff_paper_leverage",
+    "blowoff_paper_sl_pct",
+    "blowoff_paper_tp_half_pct",
+    "blowoff_paper_trail_dd_pct",
+    "blowoff_paper_max_concurrent",
+    "blowoff_paper_min_24h_gain_pct",
+    "blowoff_paper_min_pullback_pct",
+    "blowoff_paper_max_pullback_pct",
+    "blowoff_paper_funding_guard_pct",
+    "blowoff_paper_min_vol_usdt",
     "ai_enabled",
     "ai_mode",
     "ai_api_base",
@@ -312,6 +335,96 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                 raise HTTPException(status_code=400, detail="费率吞噬利润阈值必须在 1% 到 90% 之间")
         if k == "anomaly_auto_stagnation_be_enabled":
             val = "1" if val.lower() in {"1", "true", "yes", "on"} else "0"
+        if k in {"squeeze_paper_enabled", "blowoff_paper_enabled"}:
+            val = "1" if val.lower() in {"1", "true", "yes", "on"} else "0"
+        if k in {"squeeze_paper_notional_usdt", "blowoff_paper_notional_usdt"} and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 10 or v_num > 100000:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="模拟盘单笔名义仓位必须在 10 到 100000 USDT 之间")
+        if k in {"squeeze_paper_leverage", "blowoff_paper_leverage"} and val != "":
+            try:
+                v_num = int(float(val))
+                if v_num < 1 or v_num > 20:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="模拟盘杠杆倍数必须在 1 到 20 之间")
+        if k in {"squeeze_paper_sl_pct", "blowoff_paper_sl_pct"} and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 1 or v_num > 50:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="模拟盘止损幅度必须在 1% 到 50% 之间")
+        if k in {"squeeze_paper_tp_half_pct", "blowoff_paper_tp_half_pct"} and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 3 or v_num > 200:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="模拟盘出半目标幅度必须在 3% 到 200% 之间")
+        if k in {"squeeze_paper_trail_dd_pct", "blowoff_paper_trail_dd_pct"} and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 1 or v_num > 40:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="模拟盘追踪回撤必须在 1% 到 40% 之间")
+        if k in {"squeeze_paper_max_concurrent", "blowoff_paper_max_concurrent"} and val != "":
+            try:
+                v_num = int(float(val))
+                if v_num < 1 or v_num > 30:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="模拟盘最大并发持仓数必须在 1 到 30 之间")
+        if k in {"squeeze_paper_min_neg_funding_pct", "squeeze_paper_max_neg_funding_pct", "blowoff_paper_funding_guard_pct"} and val != "":
+            try:
+                v_num = float(val)
+                if v_num < -5.0 or v_num > 1.0:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="资金费率阈值必须在 -5% 到 1% 之间")
+        if k in {"squeeze_paper_min_vol_usdt", "blowoff_paper_min_vol_usdt"} and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0 or v_num > 1e11:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="最小 24h 成交额无效")
+        if k == "squeeze_paper_min_settle_mins" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0 or v_num > 240:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="距结算最小缓冲分钟数必须在 0 到 240 之间")
+        if k == "blowoff_paper_min_24h_gain_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 5 or v_num > 500:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="暴拉最小 24h 涨幅必须在 5% 到 500% 之间")
+        if k in {"blowoff_paper_min_pullback_pct", "blowoff_paper_max_pullback_pct"} and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 1 or v_num > 80:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="距峰值回撤区间必须在 1% 到 80% 之间")
         if k == "anomaly_auto_stagnation_peak_pct" and val != "":
             try:
                 v_num = float(val)

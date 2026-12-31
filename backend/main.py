@@ -30,6 +30,7 @@ from auth import PASSWORD_CHANGE_ALLOWED_PATHS, validate_token, get_token_from_r
 from binance_ws import BinanceWSStreamer
 from market_anomaly import MarketAnomalyMonitor
 from anomaly_trader import AnomalyAutoTrader
+from paper_alpha_strategies import PaperAlphaEngine
 from routers import auth as auth_router
 from routers import settings as settings_router
 from routers import trading as trading_router
@@ -187,8 +188,15 @@ async def lifespan(app: FastAPI):
     anomaly_monitor.register_alert_callback(anomaly_trader.on_anomaly_alert)
     anomaly_monitor.start()
     anomaly_trader.start()
+    paper_alpha_engine = PaperAlphaEngine(
+        app.state.config,
+        anomaly_monitor=anomaly_monitor,
+        ws_callback=ws_manager.broadcast_threadsafe,
+    )
+    paper_alpha_engine.start()
     app.state.anomaly_monitor = anomaly_monitor
     app.state.anomaly_trader = anomaly_trader
+    app.state.paper_alpha_engine = paper_alpha_engine
     app.state.bots = {
         "paper:balanced": None,
         "paper:breakout": None,
@@ -220,6 +228,10 @@ async def lifespan(app: FastAPI):
                 await bot.stop()
             except Exception as exc:
                 logger.warning(f"Error stopping bot on shutdown: {exc}")
+    try:
+        await paper_alpha_engine.stop()
+    except Exception as exc:
+        logger.warning(f"Error stopping paper_alpha_engine on shutdown: {exc}")
     try:
         await anomaly_trader.stop()
     except Exception as exc:

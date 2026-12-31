@@ -334,6 +334,66 @@ class AnomalyTrade(Base):
     close_time = Column(DateTime, nullable=True)
 
 
+class PaperAlphaTrade(Base):
+    """Paper-only trade records for Strategy 1 (short_squeeze) and Strategy 2 (blowoff_short)."""
+    __tablename__ = "paper_alpha_trades"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    strategy = Column(String(32), nullable=False, index=True)            # "short_squeeze" | "blowoff_short"
+    symbol = Column(String(32), nullable=False, index=True)
+    direction = Column(String(16), nullable=False)                       # "long" | "short"
+    status = Column(String(20), default="open", nullable=False, index=True)  # "open" | "half_closed" | "closed"
+    notional_usdt = Column(Float, default=100.0, nullable=False)
+    leverage = Column(Integer, default=3, nullable=False)
+    entry_price = Column(Float, nullable=False)
+    initial_qty = Column(Float, nullable=False)
+    remaining_qty = Column(Float, nullable=False)
+    stop_loss_price = Column(Float, nullable=False)
+    tp_half_price = Column(Float, nullable=False)
+    tp_half_done = Column(Boolean, default=False, nullable=False)
+    tp_half_time = Column(DateTime, nullable=True)
+    tp_half_pnl = Column(Float, default=0.0, nullable=False)
+    peak_price = Column(Float, nullable=False)                           # best favorable price (max for long, min for short)
+    peak_time = Column(DateTime, nullable=True)
+    breakeven_armed = Column(Boolean, default=False, nullable=False)
+    last_price = Column(Float, nullable=False)
+    exit_price = Column(Float, nullable=True)
+    close_reason = Column(String(64), nullable=True)
+    funding_paid = Column(Float, default=0.0, nullable=False)            # positive = paid, negative = earned
+    last_funding_ts = Column(Float, default=0.0, nullable=False)
+    fee_paid = Column(Float, default=0.0, nullable=False)
+    realized_pnl = Column(Float, default=0.0, nullable=False)
+    unrealized_pnl = Column(Float, default=0.0, nullable=False)
+    entry_funding_pct = Column(Float, nullable=True)
+    entry_basis_pct = Column(Float, nullable=True)
+    entry_oi_usdt = Column(Float, nullable=True)
+    entry_change_24h_pct = Column(Float, nullable=True)
+    entry_note = Column(String, nullable=True)
+    open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+    close_time = Column(DateTime, nullable=True)
+
+
+class PaperAlphaSignal(Base):
+    """Persisted candidate / signal scan history for Paper-only Strategy 1 & Strategy 2."""
+    __tablename__ = "paper_alpha_signals"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    strategy = Column(String(32), nullable=False, index=True)            # "short_squeeze" | "blowoff_short"
+    symbol = Column(String(32), nullable=False, index=True)
+    decision = Column(String(24), default="watching", nullable=False, index=True)  # "opened" | "watching" | "filtered"
+    price = Column(Float, nullable=False)
+    funding_pct = Column(Float, nullable=True)
+    basis_pct = Column(Float, nullable=True)
+    change_24h_pct = Column(Float, nullable=True)
+    pullback_pct = Column(Float, nullable=True)
+    quote_vol_24h = Column(Float, nullable=True)
+    oi_usdt = Column(Float, nullable=True)
+    oi_change_pct = Column(Float, nullable=True)
+    next_settle_mins = Column(Float, nullable=True)
+    reason = Column(String, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+
+
 def record_market_anomaly_log(
     item: dict,
     *,
@@ -512,6 +572,31 @@ DEFAULT_SETTINGS = {
     "anomaly_auto_stagnation_hours": "2",
     "anomaly_sub_binance_key": "",
     "anomaly_sub_binance_secret": "",
+    # Strategy 1 (Paper-only): Short Squeeze
+    "squeeze_paper_enabled": "1",
+    "squeeze_paper_notional_usdt": "100",
+    "squeeze_paper_leverage": "3",
+    "squeeze_paper_sl_pct": "12",
+    "squeeze_paper_tp_half_pct": "15",
+    "squeeze_paper_trail_dd_pct": "6",
+    "squeeze_paper_max_concurrent": "5",
+    "squeeze_paper_min_neg_funding_pct": "-0.25",
+    "squeeze_paper_max_neg_funding_pct": "-1.20",
+    "squeeze_paper_min_vol_usdt": "10000000",
+    "squeeze_paper_min_settle_mins": "15",
+    # Strategy 2 (Paper-only): Blow-Off Short
+    "blowoff_paper_enabled": "1",
+    "blowoff_paper_notional_usdt": "100",
+    "blowoff_paper_leverage": "3",
+    "blowoff_paper_sl_pct": "12",
+    "blowoff_paper_tp_half_pct": "15",
+    "blowoff_paper_trail_dd_pct": "6",
+    "blowoff_paper_max_concurrent": "5",
+    "blowoff_paper_min_24h_gain_pct": "35",
+    "blowoff_paper_min_pullback_pct": "5",
+    "blowoff_paper_max_pullback_pct": "22",
+    "blowoff_paper_funding_guard_pct": "-0.30",
+    "blowoff_paper_min_vol_usdt": "20000000",
     "ai_enabled": "0",
     "ai_mode": "shadow",
     "ai_api_base": "https://api.sensenova.cn/compatible-mode/v1",

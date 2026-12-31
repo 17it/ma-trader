@@ -27,6 +27,8 @@ from database import (
     SystemLog,
     MarketAnomalyLog,
     AnomalyTrade,
+    PaperAlphaTrade,
+    PaperAlphaSignal,
     record_operation_log,
     record_system_log,
 )
@@ -1649,6 +1651,225 @@ def clear_operation_logs(
     return {"status": "cleared", "deleted": deleted}
 
 
+
+# ---------------------------------------------------------------------------
+# Paper-Only Alpha Strategies (Strategy 1: short_squeeze, Strategy 2: blowoff_short)
+# ---------------------------------------------------------------------------
+
+def _validate_alpha_strategy(strategy: str) -> str:
+    s = (strategy or "").strip().lower()
+    if s not in ("short_squeeze", "blowoff_short"):
+        raise HTTPException(status_code=400, detail="不支持的模拟策略类型，仅支持 short_squeeze 或 blowoff_short")
+    return s
+
+
+@router.get("/paper-alpha/{strategy}/trades")
+def list_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    status: str = Query("all", pattern="^(all|active|closed)$"),
+    limit: int = Query(100, ge=1, le=500),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    return engine.build_snapshot_sync(strat, status=status, limit=limit)
+
+
+@router.post("/paper-alpha/{strategy}/toggle")
+async def toggle_paper_alpha_strategy(
+    strategy: str,
+    request: Request,
+    enabled: bool = Query(...),
+):
+    strat = _validate_alpha_strategy(strategy)
+    cfg_mgr = getattr(request.app.state, "config", None)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if cfg_mgr is None:
+        raise HTTPException(status_code=503, detail="配置服务未初始化")
+    setting_key = (
+        "paper:squeeze_paper_enabled" if strat == "short_squeeze" else "paper:blowoff_paper_enabled"
+    )
+    cfg_mgr.set(setting_key, "1" if enabled else "0")
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_toggle",
+        title=f"{label}模拟盘开关切换",
+        message=f"已{'开启' if enabled else '关闭'}{label}模拟自动开仓",
+        level="info",
+        mode="paper",
+    )
+    return {"strategy": strat, "enabled": enabled}
+
+
+@router.post("/paper-alpha/{strategy}/scan")
+async def trigger_paper_alpha_scan(strategy: str, request: Request):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    res = await engine.run_scan_cycle(strategy=strat, force_refresh=True)
+    return {"status": "ok", "strategy": strat, "evaluated": res.get(strat, 0)}
+
+
+@router.post("/paper-alpha/{strategy}/trades/{trade_id}/close")
+async def manual_close_paper_alpha_trade(
+    strategy: str,
+    trade_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    target = (
+        db.query(PaperAlphaTrade)
+        .filter(PaperAlphaTrade.id == trade_id, PaperAlphaTrade.strategy == strat)
+        .first()
+    )
+    if target is None or target.status == "closed":
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    closed = await engine.close_trade_manually(trade_id)
+    if closed is None:
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    pnl_val = float(closed.get("realized_pnl") or 0.0)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_manual_close",
+        title=f"{closed.get('symbol', '')} {label}手动平仓",
+        message=(
+            f"模拟单 #{trade_id} 手动平仓 | 入场: {closed.get('entry_price')} | "
+            f"出场: {closed.get('exit_price')} | 净盈亏: {pnl_val:+.2f} U"
+        ),
+        level="success" if pnl_val >= 0 else "warning",
+        symbol=closed.get("symbol"),
+        mode="paper",
+    )
+    return {"status": "closed", "trade": closed}
+
+
+@router.post("/paper-alpha/{strategy}/trades/clear")
+async def clear_closed_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空模拟交易记录需二次确认（confirm=true）")
+    cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=2.0)
+    q = db.query(PaperAlphaTrade).filter(
+        PaperAlphaTrade.strategy == strat,
+        PaperAlphaTrade.status == "closed",
+        or_(
+            PaperAlphaTrade.close_time.is_(None),
+            PaperAlphaTrade.close_time < cd_cutoff,
+            PaperAlphaTrade.close_reason != "stop_loss",
+        ),
+    )
+    deleted = q.delete(synchronize_session=False)
+    db.commit()
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_clear_trades",
+        title=f"清空{label}已平仓记录",
+        message=f"已清空 {deleted} 条{label}模拟已平仓记录",
+        level="warning",
+        mode="paper",
+    )
+    return {"status": "cleared", "deleted": deleted}
+
+
+@router.get("/paper-alpha/{strategy}/signals")
+def list_paper_alpha_signals(
+    strategy: str,
+    keyword: Optional[str] = Query(None),
+    decision: Optional[str] = Query(None),
+    days: int = Query(7, ge=0, le=365),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    q = db.query(PaperAlphaSignal).filter(PaperAlphaSignal.strategy == strat)
+    if decision and decision in ("opened", "watching", "filtered"):
+        q = q.filter(PaperAlphaSignal.decision == decision)
+    if days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        q = q.filter(PaperAlphaSignal.created_at >= cutoff)
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        q = q.filter(
+            or_(
+                PaperAlphaSignal.symbol.ilike(like),
+                PaperAlphaSignal.reason.ilike(like),
+                PaperAlphaSignal.decision.ilike(like),
+            )
+        )
+    total = q.count()
+    rows = (
+        q.order_by(PaperAlphaSignal.created_at.desc(), PaperAlphaSignal.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = []
+    for r in rows:
+        dt = r.created_at
+        if dt is not None and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        items.append({
+            "id": r.id,
+            "strategy": r.strategy,
+            "symbol": r.symbol,
+            "decision": r.decision,
+            "price": r.price,
+            "funding_pct": r.funding_pct,
+            "basis_pct": r.basis_pct,
+            "change_24h_pct": r.change_24h_pct,
+            "pullback_pct": r.pullback_pct,
+            "quote_vol_24h": r.quote_vol_24h,
+            "oi_usdt": r.oi_usdt,
+            "oi_change_pct": r.oi_change_pct,
+            "next_settle_mins": r.next_settle_mins,
+            "reason": r.reason or "",
+            "created_at": dt.isoformat() if dt else None,
+        })
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.post("/paper-alpha/{strategy}/signals/clear")
+def clear_paper_alpha_signals(
+    strategy: str,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空扫描信号记录需二次确认（confirm=true）")
+    deleted = (
+        db.query(PaperAlphaSignal)
+        .filter(PaperAlphaSignal.strategy == strat)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"status": "cleared", "deleted": deleted}
+
+
 # ---------------------------------------------------------------------------
 # System Logs (persistent homepage system/signal logs with keyword search)
 # ---------------------------------------------------------------------------
@@ -1705,6 +1926,225 @@ def clear_system_logs(
     if mode:
         q = q.filter(SystemLog.mode == mode)
     deleted = q.delete()
+    db.commit()
+    return {"status": "cleared", "deleted": deleted}
+
+
+
+# ---------------------------------------------------------------------------
+# Paper-Only Alpha Strategies (Strategy 1: short_squeeze, Strategy 2: blowoff_short)
+# ---------------------------------------------------------------------------
+
+def _validate_alpha_strategy(strategy: str) -> str:
+    s = (strategy or "").strip().lower()
+    if s not in ("short_squeeze", "blowoff_short"):
+        raise HTTPException(status_code=400, detail="不支持的模拟策略类型，仅支持 short_squeeze 或 blowoff_short")
+    return s
+
+
+@router.get("/paper-alpha/{strategy}/trades")
+def list_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    status: str = Query("all", pattern="^(all|active|closed)$"),
+    limit: int = Query(100, ge=1, le=500),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    return engine.build_snapshot_sync(strat, status=status, limit=limit)
+
+
+@router.post("/paper-alpha/{strategy}/toggle")
+async def toggle_paper_alpha_strategy(
+    strategy: str,
+    request: Request,
+    enabled: bool = Query(...),
+):
+    strat = _validate_alpha_strategy(strategy)
+    cfg_mgr = getattr(request.app.state, "config", None)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if cfg_mgr is None:
+        raise HTTPException(status_code=503, detail="配置服务未初始化")
+    setting_key = (
+        "paper:squeeze_paper_enabled" if strat == "short_squeeze" else "paper:blowoff_paper_enabled"
+    )
+    cfg_mgr.set(setting_key, "1" if enabled else "0")
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_toggle",
+        title=f"{label}模拟盘开关切换",
+        message=f"已{'开启' if enabled else '关闭'}{label}模拟自动开仓",
+        level="info",
+        mode="paper",
+    )
+    return {"strategy": strat, "enabled": enabled}
+
+
+@router.post("/paper-alpha/{strategy}/scan")
+async def trigger_paper_alpha_scan(strategy: str, request: Request):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    res = await engine.run_scan_cycle(strategy=strat, force_refresh=True)
+    return {"status": "ok", "strategy": strat, "evaluated": res.get(strat, 0)}
+
+
+@router.post("/paper-alpha/{strategy}/trades/{trade_id}/close")
+async def manual_close_paper_alpha_trade(
+    strategy: str,
+    trade_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    target = (
+        db.query(PaperAlphaTrade)
+        .filter(PaperAlphaTrade.id == trade_id, PaperAlphaTrade.strategy == strat)
+        .first()
+    )
+    if target is None or target.status == "closed":
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    closed = await engine.close_trade_manually(trade_id)
+    if closed is None:
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    pnl_val = float(closed.get("realized_pnl") or 0.0)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_manual_close",
+        title=f"{closed.get('symbol', '')} {label}手动平仓",
+        message=(
+            f"模拟单 #{trade_id} 手动平仓 | 入场: {closed.get('entry_price')} | "
+            f"出场: {closed.get('exit_price')} | 净盈亏: {pnl_val:+.2f} U"
+        ),
+        level="success" if pnl_val >= 0 else "warning",
+        symbol=closed.get("symbol"),
+        mode="paper",
+    )
+    return {"status": "closed", "trade": closed}
+
+
+@router.post("/paper-alpha/{strategy}/trades/clear")
+async def clear_closed_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空模拟交易记录需二次确认（confirm=true）")
+    cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=2.0)
+    q = db.query(PaperAlphaTrade).filter(
+        PaperAlphaTrade.strategy == strat,
+        PaperAlphaTrade.status == "closed",
+        or_(
+            PaperAlphaTrade.close_time.is_(None),
+            PaperAlphaTrade.close_time < cd_cutoff,
+            PaperAlphaTrade.close_reason != "stop_loss",
+        ),
+    )
+    deleted = q.delete(synchronize_session=False)
+    db.commit()
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_clear_trades",
+        title=f"清空{label}已平仓记录",
+        message=f"已清空 {deleted} 条{label}模拟已平仓记录",
+        level="warning",
+        mode="paper",
+    )
+    return {"status": "cleared", "deleted": deleted}
+
+
+@router.get("/paper-alpha/{strategy}/signals")
+def list_paper_alpha_signals(
+    strategy: str,
+    keyword: Optional[str] = Query(None),
+    decision: Optional[str] = Query(None),
+    days: int = Query(7, ge=0, le=365),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    q = db.query(PaperAlphaSignal).filter(PaperAlphaSignal.strategy == strat)
+    if decision and decision in ("opened", "watching", "filtered"):
+        q = q.filter(PaperAlphaSignal.decision == decision)
+    if days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        q = q.filter(PaperAlphaSignal.created_at >= cutoff)
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        q = q.filter(
+            or_(
+                PaperAlphaSignal.symbol.ilike(like),
+                PaperAlphaSignal.reason.ilike(like),
+                PaperAlphaSignal.decision.ilike(like),
+            )
+        )
+    total = q.count()
+    rows = (
+        q.order_by(PaperAlphaSignal.created_at.desc(), PaperAlphaSignal.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = []
+    for r in rows:
+        dt = r.created_at
+        if dt is not None and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        items.append({
+            "id": r.id,
+            "strategy": r.strategy,
+            "symbol": r.symbol,
+            "decision": r.decision,
+            "price": r.price,
+            "funding_pct": r.funding_pct,
+            "basis_pct": r.basis_pct,
+            "change_24h_pct": r.change_24h_pct,
+            "pullback_pct": r.pullback_pct,
+            "quote_vol_24h": r.quote_vol_24h,
+            "oi_usdt": r.oi_usdt,
+            "oi_change_pct": r.oi_change_pct,
+            "next_settle_mins": r.next_settle_mins,
+            "reason": r.reason or "",
+            "created_at": dt.isoformat() if dt else None,
+        })
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.post("/paper-alpha/{strategy}/signals/clear")
+def clear_paper_alpha_signals(
+    strategy: str,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空扫描信号记录需二次确认（confirm=true）")
+    deleted = (
+        db.query(PaperAlphaSignal)
+        .filter(PaperAlphaSignal.strategy == strat)
+        .delete(synchronize_session=False)
+    )
     db.commit()
     return {"status": "cleared", "deleted": deleted}
 
@@ -1822,6 +2262,225 @@ def clear_market_anomaly_history(
         level="warning",
         mode="live",
     )
+    return {"status": "cleared", "deleted": deleted}
+
+
+
+# ---------------------------------------------------------------------------
+# Paper-Only Alpha Strategies (Strategy 1: short_squeeze, Strategy 2: blowoff_short)
+# ---------------------------------------------------------------------------
+
+def _validate_alpha_strategy(strategy: str) -> str:
+    s = (strategy or "").strip().lower()
+    if s not in ("short_squeeze", "blowoff_short"):
+        raise HTTPException(status_code=400, detail="不支持的模拟策略类型，仅支持 short_squeeze 或 blowoff_short")
+    return s
+
+
+@router.get("/paper-alpha/{strategy}/trades")
+def list_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    status: str = Query("all", pattern="^(all|active|closed)$"),
+    limit: int = Query(100, ge=1, le=500),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    return engine.build_snapshot_sync(strat, status=status, limit=limit)
+
+
+@router.post("/paper-alpha/{strategy}/toggle")
+async def toggle_paper_alpha_strategy(
+    strategy: str,
+    request: Request,
+    enabled: bool = Query(...),
+):
+    strat = _validate_alpha_strategy(strategy)
+    cfg_mgr = getattr(request.app.state, "config", None)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if cfg_mgr is None:
+        raise HTTPException(status_code=503, detail="配置服务未初始化")
+    setting_key = (
+        "paper:squeeze_paper_enabled" if strat == "short_squeeze" else "paper:blowoff_paper_enabled"
+    )
+    cfg_mgr.set(setting_key, "1" if enabled else "0")
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_toggle",
+        title=f"{label}模拟盘开关切换",
+        message=f"已{'开启' if enabled else '关闭'}{label}模拟自动开仓",
+        level="info",
+        mode="paper",
+    )
+    return {"strategy": strat, "enabled": enabled}
+
+
+@router.post("/paper-alpha/{strategy}/scan")
+async def trigger_paper_alpha_scan(strategy: str, request: Request):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    res = await engine.run_scan_cycle(strategy=strat, force_refresh=True)
+    return {"status": "ok", "strategy": strat, "evaluated": res.get(strat, 0)}
+
+
+@router.post("/paper-alpha/{strategy}/trades/{trade_id}/close")
+async def manual_close_paper_alpha_trade(
+    strategy: str,
+    trade_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    target = (
+        db.query(PaperAlphaTrade)
+        .filter(PaperAlphaTrade.id == trade_id, PaperAlphaTrade.strategy == strat)
+        .first()
+    )
+    if target is None or target.status == "closed":
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    closed = await engine.close_trade_manually(trade_id)
+    if closed is None:
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    pnl_val = float(closed.get("realized_pnl") or 0.0)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_manual_close",
+        title=f"{closed.get('symbol', '')} {label}手动平仓",
+        message=(
+            f"模拟单 #{trade_id} 手动平仓 | 入场: {closed.get('entry_price')} | "
+            f"出场: {closed.get('exit_price')} | 净盈亏: {pnl_val:+.2f} U"
+        ),
+        level="success" if pnl_val >= 0 else "warning",
+        symbol=closed.get("symbol"),
+        mode="paper",
+    )
+    return {"status": "closed", "trade": closed}
+
+
+@router.post("/paper-alpha/{strategy}/trades/clear")
+async def clear_closed_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空模拟交易记录需二次确认（confirm=true）")
+    cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=2.0)
+    q = db.query(PaperAlphaTrade).filter(
+        PaperAlphaTrade.strategy == strat,
+        PaperAlphaTrade.status == "closed",
+        or_(
+            PaperAlphaTrade.close_time.is_(None),
+            PaperAlphaTrade.close_time < cd_cutoff,
+            PaperAlphaTrade.close_reason != "stop_loss",
+        ),
+    )
+    deleted = q.delete(synchronize_session=False)
+    db.commit()
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_clear_trades",
+        title=f"清空{label}已平仓记录",
+        message=f"已清空 {deleted} 条{label}模拟已平仓记录",
+        level="warning",
+        mode="paper",
+    )
+    return {"status": "cleared", "deleted": deleted}
+
+
+@router.get("/paper-alpha/{strategy}/signals")
+def list_paper_alpha_signals(
+    strategy: str,
+    keyword: Optional[str] = Query(None),
+    decision: Optional[str] = Query(None),
+    days: int = Query(7, ge=0, le=365),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    q = db.query(PaperAlphaSignal).filter(PaperAlphaSignal.strategy == strat)
+    if decision and decision in ("opened", "watching", "filtered"):
+        q = q.filter(PaperAlphaSignal.decision == decision)
+    if days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        q = q.filter(PaperAlphaSignal.created_at >= cutoff)
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        q = q.filter(
+            or_(
+                PaperAlphaSignal.symbol.ilike(like),
+                PaperAlphaSignal.reason.ilike(like),
+                PaperAlphaSignal.decision.ilike(like),
+            )
+        )
+    total = q.count()
+    rows = (
+        q.order_by(PaperAlphaSignal.created_at.desc(), PaperAlphaSignal.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = []
+    for r in rows:
+        dt = r.created_at
+        if dt is not None and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        items.append({
+            "id": r.id,
+            "strategy": r.strategy,
+            "symbol": r.symbol,
+            "decision": r.decision,
+            "price": r.price,
+            "funding_pct": r.funding_pct,
+            "basis_pct": r.basis_pct,
+            "change_24h_pct": r.change_24h_pct,
+            "pullback_pct": r.pullback_pct,
+            "quote_vol_24h": r.quote_vol_24h,
+            "oi_usdt": r.oi_usdt,
+            "oi_change_pct": r.oi_change_pct,
+            "next_settle_mins": r.next_settle_mins,
+            "reason": r.reason or "",
+            "created_at": dt.isoformat() if dt else None,
+        })
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.post("/paper-alpha/{strategy}/signals/clear")
+def clear_paper_alpha_signals(
+    strategy: str,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空扫描信号记录需二次确认（confirm=true）")
+    deleted = (
+        db.query(PaperAlphaSignal)
+        .filter(PaperAlphaSignal.strategy == strat)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
     return {"status": "cleared", "deleted": deleted}
 
 
@@ -1969,4 +2628,222 @@ async def clear_closed_anomaly_trades(
         level="warning",
         mode=mode,
     )
+    return {"status": "cleared", "deleted": deleted}
+
+
+# ---------------------------------------------------------------------------
+# Paper-Only Alpha Strategies (Strategy 1: short_squeeze, Strategy 2: blowoff_short)
+# ---------------------------------------------------------------------------
+
+def _validate_alpha_strategy(strategy: str) -> str:
+    s = (strategy or "").strip().lower()
+    if s not in ("short_squeeze", "blowoff_short"):
+        raise HTTPException(status_code=400, detail="不支持的模拟策略类型，仅支持 short_squeeze 或 blowoff_short")
+    return s
+
+
+@router.get("/paper-alpha/{strategy}/trades")
+def list_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    status: str = Query("all", pattern="^(all|active|closed)$"),
+    limit: int = Query(100, ge=1, le=500),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    return engine.build_snapshot_sync(strat, status=status, limit=limit)
+
+
+@router.post("/paper-alpha/{strategy}/toggle")
+async def toggle_paper_alpha_strategy(
+    strategy: str,
+    request: Request,
+    enabled: bool = Query(...),
+):
+    strat = _validate_alpha_strategy(strategy)
+    cfg_mgr = getattr(request.app.state, "config", None)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if cfg_mgr is None:
+        raise HTTPException(status_code=503, detail="配置服务未初始化")
+    setting_key = (
+        "paper:squeeze_paper_enabled" if strat == "short_squeeze" else "paper:blowoff_paper_enabled"
+    )
+    cfg_mgr.set(setting_key, "1" if enabled else "0")
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_toggle",
+        title=f"{label}模拟盘开关切换",
+        message=f"已{'开启' if enabled else '关闭'}{label}模拟自动开仓",
+        level="info",
+        mode="paper",
+    )
+    return {"strategy": strat, "enabled": enabled}
+
+
+@router.post("/paper-alpha/{strategy}/scan")
+async def trigger_paper_alpha_scan(strategy: str, request: Request):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    res = await engine.run_scan_cycle(strategy=strat, force_refresh=True)
+    return {"status": "ok", "strategy": strat, "evaluated": res.get(strat, 0)}
+
+
+@router.post("/paper-alpha/{strategy}/trades/{trade_id}/close")
+async def manual_close_paper_alpha_trade(
+    strategy: str,
+    trade_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+    target = (
+        db.query(PaperAlphaTrade)
+        .filter(PaperAlphaTrade.id == trade_id, PaperAlphaTrade.strategy == strat)
+        .first()
+    )
+    if target is None or target.status == "closed":
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    closed = await engine.close_trade_manually(trade_id)
+    if closed is None:
+        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
+    pnl_val = float(closed.get("realized_pnl") or 0.0)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_manual_close",
+        title=f"{closed.get('symbol', '')} {label}手动平仓",
+        message=(
+            f"模拟单 #{trade_id} 手动平仓 | 入场: {closed.get('entry_price')} | "
+            f"出场: {closed.get('exit_price')} | 净盈亏: {pnl_val:+.2f} U"
+        ),
+        level="success" if pnl_val >= 0 else "warning",
+        symbol=closed.get("symbol"),
+        mode="paper",
+    )
+    return {"status": "closed", "trade": closed}
+
+
+@router.post("/paper-alpha/{strategy}/trades/clear")
+async def clear_closed_paper_alpha_trades(
+    strategy: str,
+    request: Request,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空模拟交易记录需二次确认（confirm=true）")
+    cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=2.0)
+    q = db.query(PaperAlphaTrade).filter(
+        PaperAlphaTrade.strategy == strat,
+        PaperAlphaTrade.status == "closed",
+        or_(
+            PaperAlphaTrade.close_time.is_(None),
+            PaperAlphaTrade.close_time < cd_cutoff,
+            PaperAlphaTrade.close_reason != "stop_loss",
+        ),
+    )
+    deleted = q.delete(synchronize_session=False)
+    db.commit()
+    engine = getattr(request.app.state, "paper_alpha_engine", None)
+    if engine is not None:
+        await engine.broadcast_snapshot(strat)
+    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    record_operation_log(
+        log_type=f"{strat}_clear_trades",
+        title=f"清空{label}已平仓记录",
+        message=f"已清空 {deleted} 条{label}模拟已平仓记录",
+        level="warning",
+        mode="paper",
+    )
+    return {"status": "cleared", "deleted": deleted}
+
+
+@router.get("/paper-alpha/{strategy}/signals")
+def list_paper_alpha_signals(
+    strategy: str,
+    keyword: Optional[str] = Query(None),
+    decision: Optional[str] = Query(None),
+    days: int = Query(7, ge=0, le=365),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    q = db.query(PaperAlphaSignal).filter(PaperAlphaSignal.strategy == strat)
+    if decision and decision in ("opened", "watching", "filtered"):
+        q = q.filter(PaperAlphaSignal.decision == decision)
+    if days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        q = q.filter(PaperAlphaSignal.created_at >= cutoff)
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        q = q.filter(
+            or_(
+                PaperAlphaSignal.symbol.ilike(like),
+                PaperAlphaSignal.reason.ilike(like),
+                PaperAlphaSignal.decision.ilike(like),
+            )
+        )
+    total = q.count()
+    rows = (
+        q.order_by(PaperAlphaSignal.created_at.desc(), PaperAlphaSignal.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = []
+    for r in rows:
+        dt = r.created_at
+        if dt is not None and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        items.append({
+            "id": r.id,
+            "strategy": r.strategy,
+            "symbol": r.symbol,
+            "decision": r.decision,
+            "price": r.price,
+            "funding_pct": r.funding_pct,
+            "basis_pct": r.basis_pct,
+            "change_24h_pct": r.change_24h_pct,
+            "pullback_pct": r.pullback_pct,
+            "quote_vol_24h": r.quote_vol_24h,
+            "oi_usdt": r.oi_usdt,
+            "oi_change_pct": r.oi_change_pct,
+            "next_settle_mins": r.next_settle_mins,
+            "reason": r.reason or "",
+            "created_at": dt.isoformat() if dt else None,
+        })
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.post("/paper-alpha/{strategy}/signals/clear")
+def clear_paper_alpha_signals(
+    strategy: str,
+    confirm: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    strat = _validate_alpha_strategy(strategy)
+    if not confirm:
+        raise HTTPException(status_code=400, detail="清空扫描信号记录需二次确认（confirm=true）")
+    deleted = (
+        db.query(PaperAlphaSignal)
+        .filter(PaperAlphaSignal.strategy == strat)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
     return {"status": "cleared", "deleted": deleted}
