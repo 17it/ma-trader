@@ -587,7 +587,7 @@ const AppController = (() => {
       statsModeSel.style.display = 'none';
     }
 
-    // Settings visibility: hide Binance API keys, live strategy selector & global anomaly settings on /demo
+    // Settings visibility: hide live-only blocks & credentials on /demo
     const binanceBlk = document.getElementById('binanceSettingsBlock');
     const bkGrp = document.getElementById('binanceKeyGroup');
     const bsGrp = document.getElementById('binanceSecretGroup');
@@ -595,6 +595,9 @@ const AppController = (() => {
     const anomGrp = document.getElementById('anomalySettingsGroup');
     const ppGrp = document.getElementById('pushplusSettingsGroup');
     const aiGrp = document.getElementById('aiSettingsGroup');
+    const subKeyGrp = document.getElementById('anomalySubKeyGroup');
+    const subSecGrp = document.getElementById('anomalySubSecretGroup');
+    const notifyTitle = document.getElementById('notifySettingsTitle');
     if (binanceBlk) binanceBlk.style.display = IS_DEMO ? 'none' : '';
     if (bkGrp) bkGrp.style.display = IS_DEMO ? 'none' : '';
     if (bsGrp) bsGrp.style.display = IS_DEMO ? 'none' : '';
@@ -602,6 +605,9 @@ const AppController = (() => {
     if (anomGrp) anomGrp.style.display = IS_DEMO ? 'none' : '';
     if (ppGrp) ppGrp.style.display = IS_DEMO ? 'none' : '';
     if (aiGrp) aiGrp.style.display = IS_DEMO ? 'none' : '';
+    if (subKeyGrp) subKeyGrp.style.display = IS_DEMO ? 'none' : '';
+    if (subSecGrp) subSecGrp.style.display = IS_DEMO ? 'none' : '';
+    if (notifyTitle && IS_DEMO) notifyTitle.textContent = '消息通知（TG）';
   }
 
   // ─── Sidebar Collapse / Expand ─────────────────────────────────────

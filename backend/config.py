@@ -140,6 +140,8 @@ def extract_env_settings(raw_settings: Dict[str, str], env: str = "live") -> Dic
     paper_view = dict(base)
     paper_view.pop("binance_key", None)
     paper_view.pop("binance_secret", None)
+    paper_view.pop("anomaly_sub_binance_key", None)
+    paper_view.pop("anomaly_sub_binance_secret", None)
     paper_view.pop("pushplus_token", None)
     paper_view.pop("ai_api_key", None)
     for k in PAPER_SCOPED_SETTING_KEYS:

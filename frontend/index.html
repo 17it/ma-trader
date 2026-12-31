@@ -324,7 +324,8 @@
                   <!-- 3. Notifications (Telegram + PushPlus WeChat) -->
                   <div class="settings-section-box" id="notifySettingsBlock">
                     <div class="settings-section-header">
-                      <span><i class="fa-solid fa-bell me-1 text-primary"></i>消息通知（TG &amp; 微信）</span>
+                      <span><i class="fa-solid fa-bell me-1 text-primary"></i><span id="notifySettingsTitle">消息通知（TG &amp; 微信）</span></span>
+                      <span class="badge bg-primary-subtle text-primary border border-primary-subtle" style="font-size:10px" title="模拟盘与实盘分开独立配置，互不影响">独立设置</span>
                     </div>
                     <div class="mb-2">
                       <label class="form-label small">Telegram Token</label>
@@ -356,6 +357,7 @@
                   <div class="settings-section-box" id="strategyRiskBlock">
                     <div class="settings-section-header">
                       <span><i class="fa-solid fa-wand-magic-sparkles me-1 text-primary"></i>交易策略与风控</span>
+                      <span class="badge bg-primary-subtle text-primary border border-primary-subtle" style="font-size:10px" title="模拟盘与实盘分开独立配置，互不影响">独立设置</span>
                     </div>
                     <div class="mb-2" id="strategyModeGroup">
                       <label class="form-label small">交易策略方案</label>
@@ -387,8 +389,11 @@
                   <div class="settings-section-box" id="anomalySettingsGroup">
                     <div class="settings-section-header">
                       <span><i class="fa-solid fa-bolt me-1 text-warning"></i>全市场振幅异动监控</span>
-                      <div class="form-check form-switch mb-0">
-                        <input class="form-check-input" type="checkbox" id="anomalyAlertEnabled" checked />
+                      <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-warning-subtle text-warning border border-warning-subtle" style="font-size:10px">实盘专用</span>
+                        <div class="form-check form-switch mb-0">
+                          <input class="form-check-input" type="checkbox" id="anomalyAlertEnabled" checked />
+                        </div>
                       </div>
                     </div>
                     <div class="row g-2">
@@ -418,8 +423,11 @@
                   <div class="settings-section-box" id="anomalyAutoSettingsGroup">
                     <div class="settings-section-header">
                       <span><i class="fa-solid fa-rocket me-1 text-success"></i>异动自动交易（独立执行器 · 只做多）</span>
-                      <div class="form-check form-switch mb-0">
-                        <input class="form-check-input" type="checkbox" role="switch" id="anomalyAutoEnabled" />
+                      <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle" style="font-size:10px">全局共享</span>
+                        <div class="form-check form-switch mb-0">
+                          <input class="form-check-input" type="checkbox" role="switch" id="anomalyAutoEnabled" />
+                        </div>
                       </div>
                     </div>
                     <div class="row g-2">
@@ -512,12 +520,12 @@
                         <label class="form-label" style="font-size:11px">未创新高时长 (小时)</label>
                         <input type="number" class="form-control form-control-sm" id="anomalyAutoStagnationHours" min="0.25" max="72" step="0.25" value="2" />
                       </div>
-                      <div class="col-6">
-                        <label class="form-label" style="font-size:11px">子账户 API Key (实盘隔离)</label>
+                      <div class="col-6" id="anomalySubKeyGroup">
+                        <label class="form-label" style="font-size:11px">子账户 API Key <span class="badge bg-warning-subtle text-warning border border-warning-subtle ms-1" style="font-size:9px">实盘专用</span></label>
                         <input type="password" class="form-control form-control-sm" id="anomalySubBinanceKey" placeholder="仅实盘需填独立子账户 Key" autocomplete="off" />
                       </div>
-                      <div class="col-6">
-                        <label class="form-label" style="font-size:11px">子账户 API Secret</label>
+                      <div class="col-6" id="anomalySubSecretGroup">
+                        <label class="form-label" style="font-size:11px">子账户 API Secret <span class="badge bg-warning-subtle text-warning border border-warning-subtle ms-1" style="font-size:9px">实盘专用</span></label>
                         <input type="password" class="form-control form-control-sm" id="anomalySubBinanceSecret" placeholder="仅实盘需填独立子账户 Secret" autocomplete="off" />
                       </div>
                     </div>
@@ -530,8 +538,11 @@
                   <div class="settings-section-box" id="aiSettingsGroup">
                     <div class="settings-section-header">
                       <span><i class="fa-solid fa-robot me-1 text-info"></i>AI 开平仓决策辅助（日日新）</span>
-                      <div class="form-check form-switch mb-0">
-                        <input class="form-check-input" type="checkbox" role="switch" id="aiEnabled" />
+                      <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-warning-subtle text-warning border border-warning-subtle" style="font-size:10px">实盘专用</span>
+                        <div class="form-check form-switch mb-0">
+                          <input class="form-check-input" type="checkbox" role="switch" id="aiEnabled" />
+                        </div>
                       </div>
                     </div>
                     <div class="row g-2">
