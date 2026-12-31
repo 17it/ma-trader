@@ -1395,6 +1395,26 @@ hr {
   color: #dc2626;
   background: rgba(220, 38, 38, 0.12);
 }
+.anomaly-symbol-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent-blue, #3b82f6);
+  font-weight: 700;
+  cursor: pointer;
+  text-decoration: none;
+}
+.anomaly-symbol-link:hover {
+  text-decoration: underline;
+  opacity: 0.88;
+}
+.anomaly-symbol-link i {
+  font-size: 11px;
+  opacity: 0.78;
+}
 .settings-section-box .form-label {
   margin-bottom: 3px;
   color: var(--text-regular);

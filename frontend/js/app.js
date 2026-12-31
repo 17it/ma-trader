@@ -356,6 +356,38 @@ const AppController = (() => {
     if (btnRefreshAnomalyTrades) btnRefreshAnomalyTrades.addEventListener('click', loadAnomalyTrades);
     const btnClearAnomalyTrades = document.getElementById('btnClearAnomalyTrades');
     if (btnClearAnomalyTrades) btnClearAnomalyTrades.addEventListener('click', clearClosedAnomalyTrades);
+
+    // Delegated click handler for anomaly trades (symbol -> K-line popup, close button -> manual close)
+    const _handleAnomalyTradeClick = async (e) => {
+      const symBtn = e.target.closest('.anomaly-symbol-link');
+      if (symBtn) {
+        const sym = symBtn.getAttribute('data-symbol');
+        const tid = Number(symBtn.getAttribute('data-trade-id') || 0);
+        if (sym) openAnomalyTradeKlineModal(sym, tid);
+        return;
+      }
+      const closeBtn = e.target.closest('.btn-close-anomaly-trade');
+      if (closeBtn) {
+        const tid = closeBtn.getAttribute('data-trade-id');
+        if (!tid || !confirm(`确定按市价手动平仓异动单 #${tid} 吗？`)) return;
+        try {
+          const res = await fetch(`/api/anomaly-trades/${tid}/close?mode=${APP_ENV}`, { method: 'POST' });
+          if (res.ok) {
+            loadAnomalyTrades();
+          } else {
+            const errData = await res.json().catch(() => ({}));
+            alert('❌ 异动单平仓失败：' + (errData.detail || `HTTP ${res.status}`));
+          }
+        } catch (err) {
+          console.error('[App] Manual close anomaly trade error:', err);
+          alert('❌ 异动单平仓请求异常：' + (err.message || err));
+        }
+      }
+    };
+    const atBodyEl = document.getElementById('anomalyTradesTableBody');
+    const atMobileEl = document.getElementById('anomalyTradesMobileList');
+    if (atBodyEl) atBodyEl.addEventListener('click', _handleAnomalyTradeClick);
+    if (atMobileEl) atMobileEl.addEventListener('click', _handleAnomalyTradeClick);
     const anomalyDirWrap = document.getElementById('anomalyLogsDirFilter');
     if (anomalyDirWrap) {
       anomalyDirWrap.querySelectorAll('button[data-anomaly-dir]').forEach(btn => {
@@ -2308,6 +2340,104 @@ const AppController = (() => {
     }
   }
 
+  function _buildAnomalyModalTrades(items) {
+    const out = [];
+    (items || []).forEach(t => {
+      const sym = String(t.symbol || '').toUpperCase();
+      if (!sym || !t.open_time) return;
+      if (t.status === 'open') {
+        out.push({
+          id: t.id,
+          symbol: sym,
+          direction: 'long',
+          open_time: t.open_time,
+          close_time: null,
+          entry_price: t.entry_price,
+          exit_price: null,
+          pnl: t.total_pnl,
+          pnl_pct: t.roi_notional_pct,
+          close_reason: '',
+          status: 'open',
+        });
+      } else if (t.status === 'half_closed') {
+        // Show entry (B) + TP-half sell marker (S)
+        out.push({
+          id: t.id,
+          symbol: sym,
+          direction: 'long',
+          open_time: t.open_time,
+          close_time: t.tp_half_time || null,
+          entry_price: t.entry_price,
+          exit_price: t.tp_half_price,
+          pnl: t.tp_half_pnl,
+          pnl_pct: t.roi_notional_pct,
+          close_reason: '翻倍出半',
+          status: t.tp_half_time ? 'closed' : 'open',
+        });
+      } else {
+        // Closed trade: if tp_half happened before final close, emit both sell legs so both S markers show
+        if (t.tp_half_done && t.tp_half_time) {
+          out.push({
+            id: `${t.id}-半`,
+            symbol: sym,
+            direction: 'long',
+            open_time: t.open_time,
+            close_time: t.tp_half_time,
+            entry_price: t.entry_price,
+            exit_price: t.tp_half_price,
+            pnl: t.tp_half_pnl,
+            pnl_pct: null,
+            close_reason: '翻倍出半',
+            status: 'closed',
+          });
+          out.push({
+            id: t.id,
+            symbol: sym,
+            direction: 'long',
+            open_time: t.open_time,
+            close_time: t.close_time,
+            entry_price: t.entry_price,
+            exit_price: t.exit_price,
+            pnl: t.realized_pnl,
+            pnl_pct: t.roi_notional_pct,
+            close_reason: t.close_reason || 'closed',
+            status: 'closed',
+          });
+        } else {
+          out.push({
+            id: t.id,
+            symbol: sym,
+            direction: 'long',
+            open_time: t.open_time,
+            close_time: t.close_time,
+            entry_price: t.entry_price,
+            exit_price: t.exit_price,
+            pnl: t.realized_pnl,
+            pnl_pct: t.roi_notional_pct,
+            close_reason: t.close_reason || 'closed',
+            status: 'closed',
+          });
+        }
+      }
+    });
+    return out;
+  }
+
+  function openAnomalyTradeKlineModal(symbol, tradeId) {
+    if (typeof TradeKlineModal === 'undefined') return;
+    const items = Array.isArray(state.anomalyTrades) ? state.anomalyTrades : [];
+    const modalTrades = _buildAnomalyModalTrades(items);
+    const symUpper = String(symbol || '').toUpperCase();
+    const envLabel = APP_ENV === 'live' ? '实盘' : '模拟盘';
+    const titlePrefix = tradeId ? `异动${envLabel} #${tradeId} ${symUpper}` : `异动${envLabel} ${symUpper}`;
+    TradeKlineModal.open({
+      title: `${titlePrefix} · K线买卖点`,
+      symbol: symUpper,
+      timeframe: '5m',
+      trades: modalTrades,
+    });
+  }
+
   function renderAnomalyTrades(data) {
     const stBadge = document.getElementById('anomalyAutoStatusBadge');
     const slotBadge = document.getElementById('anomalyAutoSlotBadge');
@@ -2315,6 +2445,9 @@ const AppController = (() => {
     const wrEl = document.getElementById('anomalyAutoWinRate');
     const tbody = document.getElementById('anomalyTradesTableBody');
     const mobileList = document.getElementById('anomalyTradesMobileList');
+
+    const items = Array.isArray(data.items) ? data.items : [];
+    state.anomalyTrades = items;
 
     const isLiveEnv = APP_ENV === 'live';
     const modeMatchesEnv = Boolean(data.enabled && (data.mode === 'both' || data.mode === APP_ENV));
@@ -2343,7 +2476,6 @@ const AppController = (() => {
       wrEl.textContent = `胜率 ${Number(data.win_rate || 0).toFixed(1)}% (${data.win_count ?? 0}/${data.closed_count ?? 0})`;
     }
 
-    const items = Array.isArray(data.items) ? data.items : [];
     if (items.length === 0) {
       if (tbody) tbody.innerHTML = '<tr><td colspan="10" class="text-center text-secondary py-4">暂无异动自动交易记录（可在「设置 → 异动自动交易」开启开关）</td></tr>';
       if (mobileList) mobileList.innerHTML = '<div class="text-center text-secondary py-4 small">暂无异动自动交易记录（可在「设置 → 异动自动交易」开启开关）</div>';
@@ -2401,6 +2533,9 @@ const AppController = (() => {
         ? '0.00U'
         : `${fundingPnl > 0 ? '+' : ''}${fundingPnl.toFixed(2)}U`;
 
+      const safeSym = _escapeHtml(t.symbol);
+      const symBtnHtml = `<button type="button" class="anomaly-symbol-link" data-symbol="${safeSym}" data-trade-id="${Number(t.id)}" title="点击查看 ${safeSym} K线与买卖点">${safeSym}<i class="fa-solid fa-chart-line"></i></button>`;
+
       rowsHtml.push(`
         <tr>
           <td class="ps-3 py-2 text-secondary">#${Number(t.id)}</td>
@@ -2408,7 +2543,7 @@ const AppController = (() => {
             <div>开 ${_fmtLogTime(t.open_time)}</div>
             ${subTimeHtml}
           </td>
-          <td class="py-2 fw-semibold">${_escapeHtml(t.symbol)}</td>
+          <td class="py-2">${symBtnHtml}</td>
           <td class="py-2">${statusBadge}</td>
           <td class="py-2 font-monospace small">
             <div class="text-secondary" style="font-size:11px;">开 ${_fmtAnomalyPrice(t.entry_price)} · 峰 ${_fmtAnomalyPrice(t.peak_price)}</div>
@@ -2438,7 +2573,7 @@ const AppController = (() => {
         <div class="anomaly-mobile-card">
           <div class="anomaly-mobile-card-top">
             <div class="d-flex align-items-center gap-2 flex-wrap">
-              <span class="fw-bold fs-6">${_escapeHtml(t.symbol)}</span>
+              <button type="button" class="anomaly-symbol-link fs-6" data-symbol="${safeSym}" data-trade-id="${Number(t.id)}" title="点击查看 ${safeSym} K线与买卖点">${safeSym}<i class="fa-solid fa-chart-line"></i></button>
               ${statusBadge}
             </div>
             <div class="d-flex align-items-center gap-2">
@@ -2481,30 +2616,6 @@ const AppController = (() => {
 
     if (tbody) tbody.innerHTML = rowsHtml.join('');
     if (mobileList) mobileList.innerHTML = cardsHtml.join('');
-
-    const bindCloseBtns = (root) => {
-      if (!root) return;
-      root.querySelectorAll('.btn-close-anomaly-trade').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          const tid = btn.getAttribute('data-trade-id');
-          if (!tid || !confirm(`确定按市价手动平仓异动单 #${tid} 吗？`)) return;
-          try {
-            const res = await fetch(`/api/anomaly-trades/${tid}/close?mode=${APP_ENV}`, { method: 'POST' });
-            if (res.ok) {
-              loadAnomalyTrades();
-            } else {
-              const errData = await res.json().catch(() => ({}));
-              alert('❌ 异动单平仓失败：' + (errData.detail || `HTTP ${res.status}`));
-            }
-          } catch (err) {
-            console.error('[App] Manual close anomaly trade error:', err);
-            alert('❌ 异动单平仓请求异常：' + (err.message || err));
-          }
-        });
-      });
-    };
-    bindCloseBtns(tbody);
-    bindCloseBtns(mobileList);
   }
 
   async function clearClosedAnomalyTrades() {
