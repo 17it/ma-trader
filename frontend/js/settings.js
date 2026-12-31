@@ -400,21 +400,10 @@ const SettingsManager = (() => {
     const anomCdEl = document.getElementById('anomalyCooldownMinutes');
     if (anomCdEl) anomCdEl.value = settings.anomaly_cooldown_minutes || '15';
 
-    // Independent Anomaly Auto-Trader settings
+    // Independent Anomaly Auto-Trader settings (per-environment isolated)
     settingsLoaded = true;
     const aaEnEl = document.getElementById('anomalyAutoEnabled');
     if (aaEnEl) aaEnEl.checked = String(settings.anomaly_auto_enabled ?? '0') === '1';
-    const aaModeVal = String(settings.anomaly_auto_mode || 'paper').toLowerCase();
-    const aaPaperEl = document.getElementById('anomalyAutoModePaper');
-    const aaLiveEl = document.getElementById('anomalyAutoModeLive');
-    if (aaPaperEl) {
-      aaPaperEl.disabled = false;
-      aaPaperEl.checked = (aaModeVal === 'paper' || aaModeVal === 'both');
-    }
-    if (aaLiveEl) {
-      aaLiveEl.disabled = IS_DEMO;
-      aaLiveEl.checked = (aaModeVal === 'live' || aaModeVal === 'both');
-    }
     const aaSetVal = (id, key, def) => {
       const el = document.getElementById(id);
       if (el) el.value = (settings[key] !== undefined && settings[key] !== '') ? settings[key] : def;
@@ -535,15 +524,6 @@ const SettingsManager = (() => {
       anomaly_auto_stagnation_peak_pct: (document.getElementById('anomalyAutoStagnationPeakPct')?.value ?? '20').toString().trim() || '20',
       anomaly_auto_stagnation_hours: (document.getElementById('anomalyAutoStagnationHours')?.value ?? '2').toString().trim() || '2',
     };
-    const aaPaperChecked = !!document.getElementById('anomalyAutoModePaper')?.checked;
-    const aaLiveChecked = !!document.getElementById('anomalyAutoModeLive')?.checked;
-    if (aaPaperChecked && aaLiveChecked) {
-      payload.anomaly_auto_mode = 'both';
-    } else if (aaLiveChecked) {
-      payload.anomaly_auto_mode = 'live';
-    } else {
-      payload.anomaly_auto_mode = 'paper';
-    }
     if (!IS_DEMO) {
       payload.binance_key = document.getElementById('binanceKey').value.trim();
       payload.binance_secret = document.getElementById('binanceSecret').value.trim();

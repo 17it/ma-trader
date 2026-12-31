@@ -1841,9 +1841,8 @@ def list_anomaly_trades(
     from anomaly_trader import AnomalyAutoTrader
 
     trader: Optional[AnomalyAutoTrader] = getattr(request.app.state, "anomaly_trader", None)
-    cfg = trader._read_settings() if trader is not None else {}
-    configured_mode = cfg.get("mode") or "paper"
-    filter_mode = mode if mode else ("all" if configured_mode == "both" else configured_mode)
+    filter_mode = mode if mode in ("paper", "live") else "paper"
+    cfg = trader._read_settings(filter_mode) if trader is not None else {}
 
     base_q = db.query(AnomalyTrade)
     if filter_mode in ("paper", "live"):
@@ -1866,14 +1865,15 @@ def list_anomaly_trades(
     else:
         chosen = all_rows[:limit]
 
-    sub_k = (cfg.get("sub_binance_key") or "").strip()
-    sub_s = (cfg.get("sub_binance_secret") or "").strip()
-    main_k = (cfg.get("main_binance_key") or "").strip()
+    live_cfg = trader._read_settings("live") if trader is not None else {}
+    sub_k = (live_cfg.get("sub_binance_key") or "").strip()
+    sub_s = (live_cfg.get("sub_binance_secret") or "").strip()
+    main_k = (live_cfg.get("main_binance_key") or "").strip()
     live_ready = bool(sub_k and sub_s and (not main_k or sub_k != main_k))
 
     return {
         "enabled": bool(cfg.get("enabled", False)),
-        "mode": configured_mode,
+        "mode": filter_mode,
         "filter_mode": filter_mode,
         "live_ready": live_ready,
         "max_concurrent": int(cfg.get("max_concurrent", 8)),
@@ -1945,7 +1945,7 @@ async def clear_closed_anomaly_trades(
     if not confirm:
         raise HTTPException(status_code=400, detail="清空异动交易记录需二次确认（confirm=true）")
     trader = getattr(request.app.state, "anomaly_trader", None)
-    sl_cd_hours = float(trader._read_settings().get("sl_cooldown_hours", 2.0)) if trader else 2.0
+    sl_cd_hours = float(trader._read_settings(mode).get("sl_cooldown_hours", 2.0)) if trader else 2.0
     q = db.query(AnomalyTrade).filter(AnomalyTrade.mode == mode, AnomalyTrade.status == "closed")
     if sl_cd_hours > 0:
         cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=sl_cd_hours)

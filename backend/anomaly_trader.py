@@ -26,7 +26,7 @@ import ccxt
 import httpx
 from sqlalchemy import and_, or_
 
-from config import ConfigManager
+from config import ConfigManager, extract_env_settings
 from data_feed import _normalize_httpx_proxy
 from database import AnomalyTrade, SessionLocal, record_operation_log
 from executor import Executor, _clean_symbol
@@ -111,7 +111,7 @@ class AnomalyAutoTrader:
         self._ws_callback = callback
 
     def _build_snapshot_sync(self, mode: str, limit: int = 100) -> dict:
-        cfg = self._read_settings()
+        cfg = self._read_settings(mode)
         session = SessionLocal()
         try:
             all_rows = (
@@ -225,8 +225,10 @@ class AnomalyAutoTrader:
             logger.error("[ANOMALY_AUTO] Failed to initialize sub-account Binance exchange: %s", exc)
             return None
 
-    def _read_settings(self) -> dict:
-        raw = self.config.get_all_cached() if self.config else {}
+    def _read_settings(self, env: str = "live") -> dict:
+        norm_env = "paper" if str(env or "").strip().lower() == "paper" else "live"
+        raw_all = self.config.get_all_cached() if self.config else {}
+        raw = extract_env_settings(raw_all, norm_env)
 
         def _num(key: str, default: float, lo: float, hi: float) -> float:
             try:
@@ -237,18 +239,18 @@ class AnomalyAutoTrader:
 
         enabled_raw = str(raw.get("anomaly_auto_enabled", "0")).strip().lower()
         enabled = enabled_raw in {"1", "true", "yes", "on"}
-        mode = str(raw.get("anomaly_auto_mode", "paper")).strip().lower()
-        if mode not in {"paper", "live", "both"}:
-            mode = "paper"
 
-        tg_token = (raw.get("telegram_token") or raw.get("paper:telegram_token") or "").strip()
-        tg_chat_id = (raw.get("telegram_chat_id") or raw.get("paper:telegram_chat_id") or "").strip()
-        pushplus_token = (raw.get("pushplus_token") or "").strip()
+        # Strict per-environment notification isolation:
+        #   - paper: ONLY paper:telegram_token / paper:telegram_chat_id, NO live TG fallback, NO WeChat PushPlus
+        #   - live : live telegram_token / telegram_chat_id + live pushplus_token
+        tg_token = (raw.get("telegram_token") or "").strip()
+        tg_chat_id = (raw.get("telegram_chat_id") or "").strip()
+        pushplus_token = "" if norm_env == "paper" else (raw.get("pushplus_token") or "").strip()
         proxy = (raw.get("http_proxy") or "").strip()
 
         return {
             "enabled": enabled,
-            "mode": mode,
+            "mode": norm_env,
             "notional_usdt": _num("anomaly_auto_notional_usdt", 100.0, 10.0, 100000.0),
             "leverage": int(_num("anomaly_auto_leverage", 2, 1, 50)),
             "sl_pct": _num("anomaly_auto_sl_pct", 45.0, 1.0, 95.0),
@@ -268,9 +270,9 @@ class AnomalyAutoTrader:
             not in {"0", "false", "no", "off"},
             "stagnation_peak_pct": _num("anomaly_auto_stagnation_peak_pct", 20.0, 5.0, 200.0),
             "stagnation_hours": _num("anomaly_auto_stagnation_hours", 2.0, 0.25, 72.0),
-            "sub_binance_key": (raw.get("anomaly_sub_binance_key") or "").strip(),
-            "sub_binance_secret": (raw.get("anomaly_sub_binance_secret") or "").strip(),
-            "main_binance_key": (raw.get("binance_key") or "").strip(),
+            "sub_binance_key": (raw_all.get("anomaly_sub_binance_key") or "").strip() if norm_env == "live" else "",
+            "sub_binance_secret": (raw_all.get("anomaly_sub_binance_secret") or "").strip() if norm_env == "live" else "",
+            "main_binance_key": (raw_all.get("binance_key") or "").strip() if norm_env == "live" else "",
             "tg_token": tg_token,
             "tg_chat_id": tg_chat_id,
             "pushplus_token": pushplus_token,
@@ -396,10 +398,58 @@ class AnomalyAutoTrader:
                 logger.debug("Consolidation/volume check failed for %s: %s", symbol, exc)
                 return None, None, None, None, None
 
+    @staticmethod
+    def _passes_entry_filters(
+        symbol: str,
+        price: float,
+        env_cfg: dict,
+        vol_ratio: Optional[float],
+        pre_24h_amp_pct: Optional[float],
+        pre_24h_max_close: Optional[float],
+        cur_5m_hl: Optional[Tuple[float, float]],
+    ) -> bool:
+        tag = env_cfg["mode"].upper()
+        if env_cfg["vol_spike_ratio"] > 0:
+            if vol_ratio is None or vol_ratio < env_cfg["vol_spike_ratio"]:
+                logger.info(
+                    "[ANOMALY_AUTO][%s] Skip %s: vol_ratio=%s < threshold %.1fx",
+                    tag, symbol, vol_ratio, env_cfg["vol_spike_ratio"],
+                )
+                return False
+        if env_cfg["max_pre_24h_amp_pct"] > 0:
+            if pre_24h_amp_pct is None or pre_24h_amp_pct > env_cfg["max_pre_24h_amp_pct"]:
+                logger.info(
+                    "[ANOMALY_AUTO][%s] Skip %s: pre_24h_amp=%s%% > max %.1f%% (not low-vol consolidation)",
+                    tag, symbol, pre_24h_amp_pct, env_cfg["max_pre_24h_amp_pct"],
+                )
+                return False
+        if env_cfg["require_breakout_24h"] and pre_24h_max_close is not None:
+            if price < pre_24h_max_close:
+                logger.info(
+                    "[ANOMALY_AUTO][%s] Skip %s: price=%s < prior 22-23h max 1h close=%s (downtrend bounce filter)",
+                    tag, symbol, _fmt_price(price), _fmt_price(pre_24h_max_close),
+                )
+                return False
+        if env_cfg["max_5m_wick_retrace_pct"] > 0 and cur_5m_hl is not None:
+            h5, l5 = cur_5m_hl
+            span5 = h5 - l5
+            if span5 > 0 and h5 > price:
+                wick_pct = (h5 - price) / span5 * 100.0
+                if wick_pct > env_cfg["max_5m_wick_retrace_pct"]:
+                    logger.info(
+                        "[ANOMALY_AUTO][%s] Skip %s: 5m upper wick retrace=%.1f%% > max %.1f%% (h=%s cur=%s)",
+                        tag, symbol, wick_pct, env_cfg["max_5m_wick_retrace_pct"], _fmt_price(h5), _fmt_price(price),
+                    )
+                    return False
+        return True
+
     async def on_anomaly_alert(self, item: dict, suggestion: dict) -> Optional[dict]:
         """Entry hook invoked by MarketAnomalyMonitor after suggestion generation."""
-        cfg = self._read_settings()
-        if not cfg["enabled"]:
+        paper_cfg = self._read_settings("paper")
+        live_cfg = self._read_settings("live")
+        run_paper = bool(paper_cfg["enabled"])
+        run_live = bool(live_cfg["enabled"])
+        if not run_paper and not run_live:
             return None
 
         action = str((suggestion or {}).get("action") or "")
@@ -412,17 +462,9 @@ class AnomalyAutoTrader:
         if not symbol or price <= 0:
             return None
 
-        run_paper = cfg["mode"] in ("paper", "both")
-        run_live = cfg["mode"] in ("live", "both")
-
         sub_exec: Optional[Executor] = None
         if run_live:
-            sub_exec = self._get_sub_executor(cfg, warn_symbol=symbol)
-
-        paper_cfg = dict(cfg)
-        paper_cfg["mode"] = "paper"
-        live_cfg = dict(cfg)
-        live_cfg["mode"] = "live"
+            sub_exec = self._get_sub_executor(live_cfg, warn_symbol=symbol)
 
         # Fast local DB eligibility check (open mutex, SL cooldown, max concurrent) BEFORE hitting Binance klines REST
         can_paper = (
@@ -438,19 +480,24 @@ class AnomalyAutoTrader:
         if not can_paper and not can_live:
             return None
 
-        # Check consolidation + first volume breakout + 24h high breakout + 5m wick retrace
+        # Shared single kline fetch for both environments, evaluated independently against each env's thresholds
         vol_ratio: Optional[float] = None
         pre_24h_amp_pct: Optional[float] = None
         pre_24h_max_close: Optional[float] = None
         cur_5m_hl: Optional[Tuple[float, float]] = None
-        need_breakout_check = (
-            cfg["vol_spike_ratio"] > 0
-            or cfg["max_pre_24h_amp_pct"] > 0
-            or cfg["require_breakout_24h"]
-            or cfg["max_5m_wick_retrace_pct"] > 0
-        )
+
+        def _needs_kline(c: dict) -> bool:
+            return bool(
+                c["vol_spike_ratio"] > 0
+                or c["max_pre_24h_amp_pct"] > 0
+                or c["require_breakout_24h"]
+                or c["max_5m_wick_retrace_pct"] > 0
+            )
+
+        need_breakout_check = (can_paper and _needs_kline(paper_cfg)) or (can_live and _needs_kline(live_cfg))
         if need_breakout_check:
-            chk_res = await self._check_consolidation_and_volume_spike(symbol, cfg.get("proxy"))
+            proxy = live_cfg.get("proxy") or paper_cfg.get("proxy")
+            chk_res = await self._check_consolidation_and_volume_spike(symbol, proxy)
             if isinstance(chk_res, tuple) and len(chk_res) >= 5:
                 vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl, fresh_p = chk_res[:5]
                 if fresh_p is not None and fresh_p > 0:
@@ -460,40 +507,18 @@ class AnomalyAutoTrader:
             elif isinstance(chk_res, tuple) and len(chk_res) == 2:
                 vol_ratio, pre_24h_amp_pct = chk_res[0], chk_res[1]
 
-            if cfg["vol_spike_ratio"] > 0:
-                if vol_ratio is None or vol_ratio < cfg["vol_spike_ratio"]:
-                    logger.info(
-                        "[ANOMALY_AUTO] Skip %s: vol_ratio=%s < threshold %.1fx",
-                        symbol, vol_ratio, cfg["vol_spike_ratio"],
-                    )
-                    return None
-            if cfg["max_pre_24h_amp_pct"] > 0:
-                if pre_24h_amp_pct is None or pre_24h_amp_pct > cfg["max_pre_24h_amp_pct"]:
-                    logger.info(
-                        "[ANOMALY_AUTO] Skip %s: pre_24h_amp=%s%% > max %.1f%% (not low-vol consolidation)",
-                        symbol, pre_24h_amp_pct, cfg["max_pre_24h_amp_pct"],
-                    )
-                    return None
-            if cfg["require_breakout_24h"] and pre_24h_max_close is not None:
-                if price < pre_24h_max_close:
-                    logger.info(
-                        "[ANOMALY_AUTO] Skip %s: price=%s < prior 22-23h max 1h close=%s (downtrend bounce filter)",
-                        symbol, _fmt_price(price), _fmt_price(pre_24h_max_close),
-                    )
-                    return None
-            if cfg["max_5m_wick_retrace_pct"] > 0 and cur_5m_hl is not None:
-                h5, l5 = cur_5m_hl
-                span5 = h5 - l5
-                if span5 > 0 and h5 > price:
-                    wick_pct = (h5 - price) / span5 * 100.0
-                    if wick_pct > cfg["max_5m_wick_retrace_pct"]:
-                        logger.info(
-                            "[ANOMALY_AUTO] Skip %s: 5m upper wick retrace=%.1f%% > max %.1f%% (h=%s cur=%s)",
-                            symbol, wick_pct, cfg["max_5m_wick_retrace_pct"], _fmt_price(h5), _fmt_price(price),
-                        )
-                        return None
+            if can_paper and _needs_kline(paper_cfg):
+                can_paper = self._passes_entry_filters(
+                    symbol, price, paper_cfg, vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl
+                )
+            if can_live and _needs_kline(live_cfg):
+                can_live = self._passes_entry_filters(
+                    symbol, price, live_cfg, vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl
+                )
+            if not can_paper and not can_live:
+                return None
 
-        opened_trades: List[dict] = []
+        opened_pairs: List[Tuple[dict, dict]] = []
         async with self._entry_lock:
             if can_paper:
                 created_paper = await asyncio.to_thread(
@@ -507,7 +532,7 @@ class AnomalyAutoTrader:
                     suggestion,
                 )
                 if created_paper:
-                    opened_trades.append(created_paper)
+                    opened_pairs.append((created_paper, paper_cfg))
 
             if can_live and sub_exec is not None:
                 created_live = await asyncio.to_thread(
@@ -522,9 +547,9 @@ class AnomalyAutoTrader:
                     suggestion,
                 )
                 if created_live:
-                    opened_trades.append(created_live)
+                    opened_pairs.append((created_live, live_cfg))
 
-        for created in opened_trades:
+        for created, env_cfg in opened_pairs:
             entry_p = float(created["entry_price"])
             mode_label = "子账户实盘" if created["mode"] == "live" else "模拟"
             logger.info(
@@ -544,8 +569,8 @@ class AnomalyAutoTrader:
                 f"🤖 *异动自动交易开多 ({created['mode'].upper()})*\n"
                 f"币种: `{symbol}` | 仓位: `{created['notional_usdt']:.0f} U` ({created['leverage']}x)\n"
                 f"开仓价: `{_fmt_price(entry_p)}` | 数量: `{created['initial_qty']:.4f}`\n"
-                f"止损位 (-{cfg['sl_pct']:.0f}%): `{_fmt_price(created['stop_loss_price'])}`\n"
-                f"翻倍出半 (+{cfg['tp_half_pct']:.0f}%): `{_fmt_price(created['tp_half_price'])}`\n"
+                f"止损位 (-{env_cfg['sl_pct']:.0f}%): `{_fmt_price(created['stop_loss_price'])}`\n"
+                f"翻倍出半 (+{env_cfg['tp_half_pct']:.0f}%): `{_fmt_price(created['tp_half_price'])}`\n"
                 f"起爆特征: 5m量比 `{vol_ratio if vol_ratio is not None else 'N/A'}x` | 前24h振幅 `{pre_24h_amp_pct if pre_24h_amp_pct is not None else 'N/A'}%`"
             )
             wx_title = f"异动{mode_label}开多: {wx_sym} @ {_fmt_price(entry_p)}"
@@ -556,10 +581,10 @@ class AnomalyAutoTrader:
                 f"止损: {_fmt_price(created['stop_loss_price'])} | 翻倍出半: {_fmt_price(created['tp_half_price'])}\n"
                 f"量比: {vol_ratio}x | 前24h振幅: {pre_24h_amp_pct}%"
             )
-            await self._send_notice(cfg, tg_msg, wx_title, wx_content)
+            await self._send_notice(env_cfg, tg_msg, wx_title, wx_content)
             await self.broadcast_snapshot(created["mode"])
 
-        return opened_trades[-1] if opened_trades else None
+        return opened_pairs[-1][0] if opened_pairs else None
 
     @staticmethod
     def _is_eligible_to_open(session: Any, symbol: str, cfg: dict) -> bool:
@@ -1173,15 +1198,17 @@ class AnomalyAutoTrader:
 
     async def evaluate_open_positions(self) -> None:
         """Evaluate all active anomaly positions for SL, TP-half, funding-exhaustion, and trailing stop."""
-        cfg = self._read_settings()
+        paper_cfg = self._read_settings("paper")
+        live_cfg = self._read_settings("live")
+        proxy = live_cfg.get("proxy") or paper_cfg.get("proxy")
         if self._pending_orphan_symbols:
-            orphan_exec = self._get_sub_executor(cfg)
+            orphan_exec = self._get_sub_executor(live_cfg)
             if orphan_exec is not None:
                 async with self._entry_lock:
                     closed_orphans = await asyncio.to_thread(self._reconcile_pending_orphans_sync, orphan_exec)
                 for sym, o_qty in closed_orphans:
                     await self._send_notice(
-                        cfg,
+                        live_cfg,
                         f"⚠️ *异动子账户孤儿仓位已自动平仓*\n币种: `{sym}` | 数量: `{o_qty}`\n原因: 开仓请求超时后网络恢复，检测到未入库多单已自动市价清理",
                         f"异动孤儿仓位清理: {_format_neutral_symbol(sym)}",
                         f"币种: {_format_neutral_symbol(sym)} 数量 {o_qty} 已自动市价平仓",
@@ -1208,12 +1235,12 @@ class AnomalyAutoTrader:
                 self._trade_locks.pop(lock_id, None)
 
         prices = await self._get_live_prices_batch(
-            [row["symbol"] for row in active_rows], cfg.get("proxy")
+            [row["symbol"] for row in active_rows], proxy
         )
 
         now_ts = time.time()
         live_rows = [r for r in active_rows if r.get("mode") == "live"]
-        sub_exec = self._get_sub_executor(cfg) if live_rows else None
+        sub_exec = self._get_sub_executor(live_cfg) if live_rows else None
         exchange_closed_tids: set[int] = set()
         did_periodic_live_sync = False
         if live_rows and sub_exec is not None:
@@ -1243,6 +1270,7 @@ class AnomalyAutoTrader:
         due_rows: List[dict] = []
         for row in active_rows:
             tid = row["id"]
+            row_cfg = live_cfg if row.get("mode") == "live" else paper_cfg
             price = prices.get(row["symbol"])
             if (price is None or price <= 0) and tid not in exchange_closed_tids:
                 continue
@@ -1261,7 +1289,7 @@ class AnomalyAutoTrader:
                     and (
                         eff_price <= row["stop_loss_price"]
                         or dd_pct >= _MOMENTUM_EXHAUSTION_DD_PCT
-                        or dd_pct >= cfg["trail_drawdown_pct"]
+                        or dd_pct >= row_cfg["trail_drawdown_pct"]
                     )
                 )
             )
@@ -1275,7 +1303,7 @@ class AnomalyAutoTrader:
             async def _fetch_funding_for_row(r: dict) -> Tuple[int, List[dict]]:
                 async with self._funding_sem:
                     evs = await self._fetch_new_funding_events(
-                        r["symbol"], float(r.get("last_funding_ts") or 0.0), cfg.get("proxy")
+                        r["symbol"], float(r.get("last_funding_ts") or 0.0), proxy
                     )
                     return r["id"], evs
 
@@ -1288,10 +1316,12 @@ class AnomalyAutoTrader:
                     tid, evs = item
                     funding_by_tid[tid] = evs
 
-        events: List[dict] = []
+        events: List[Tuple[dict, dict]] = []
         touched_modes: set[str] = set()
         for row in active_rows:
             tid = row["id"]
+            row_mode = row.get("mode") or "paper"
+            row_cfg = live_cfg if row_mode == "live" else paper_cfg
             is_ex_closed = tid in exchange_closed_tids
             price = prices.get(row["symbol"])
             if (price is None or price <= 0) and not is_ex_closed:
@@ -1300,9 +1330,9 @@ class AnomalyAutoTrader:
             if eff_price <= 0:
                 continue
 
-            touched_modes.add(row.get("mode") or "paper")
+            touched_modes.add(row_mode)
             async with self._get_trade_lock(tid):
-                if row.get("mode") == "live":
+                if row_mode == "live":
                     if sub_exec is None:
                         continue
                     event = await asyncio.to_thread(
@@ -1310,7 +1340,7 @@ class AnomalyAutoTrader:
                         tid,
                         eff_price,
                         funding_by_tid.get(tid, []),
-                        cfg,
+                        live_cfg,
                         sub_exec,
                         is_ex_closed,
                     )
@@ -1331,7 +1361,7 @@ class AnomalyAutoTrader:
                         tid,
                         eff_price,
                         funding_by_tid.get(tid, []),
-                        cfg,
+                        paper_cfg,
                     )
             if event:
                 if event.get("type") == "closed":
@@ -1339,11 +1369,11 @@ class AnomalyAutoTrader:
                     self._sl_repair_failures.pop(tid, None)
                     self._unverified_zero_alerted.discard(tid)
                     self._trade_locks.pop(tid, None)
-                events.append(event)
+                events.append((event, row_cfg))
 
         if events:
             await asyncio.gather(
-                *(self._notify_trade_event(ev, cfg) for ev in events),
+                *(self._notify_trade_event(ev, ev_cfg) for ev, ev_cfg in events),
                 return_exceptions=True,
             )
         for md in touched_modes:
@@ -1960,7 +1990,6 @@ class AnomalyAutoTrader:
 
     async def close_trade_manually(self, trade_id: int) -> Optional[dict]:
         """Manually close an open/half_closed anomaly position at current market price."""
-        cfg = self._read_settings()
         async with self._get_trade_lock(trade_id):
             session = SessionLocal()
             try:
@@ -1974,6 +2003,8 @@ class AnomalyAutoTrader:
                 since_ts = float(t.last_funding_ts or 0.0)
             finally:
                 session.close()
+
+            cfg = self._read_settings(trade_mode)
 
             sub_exec: Optional[Executor] = None
             if trade_mode == "live":

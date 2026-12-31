@@ -794,6 +794,47 @@ def create_tables() -> None:
             db.execute(text("UPDATE trade_archives SET is_paper = 1 WHERE is_paper = 0 OR is_paper IS NULL"))
             db.execute(text("UPDATE system_logs SET mode = 'paper' WHERE mode IS NULL"))
             db.add(SettingModel(key="_migrated_existing_data_to_paper_v1", value="1"))
+        # One-time migration: split legacy shared anomaly_auto_* into independent live & paper:* settings.
+        # Safely keeps paper enabled if legacy mode was paper/both, and turns OFF live unless legacy mode was live/both.
+        db.flush()
+        if not db.query(SettingModel).filter(SettingModel.key == "_migrated_anomaly_auto_per_env_v1").first():
+            all_cur = {r.key: (r.value or "") for r in db.query(SettingModel).all()}
+            old_en = str(all_cur.get("anomaly_auto_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"}
+            old_mode = str(all_cur.get("anomaly_auto_mode", "paper")).strip().lower()
+            anom_keys = (
+                "anomaly_auto_notional_usdt",
+                "anomaly_auto_leverage",
+                "anomaly_auto_sl_pct",
+                "anomaly_auto_tp_half_pct",
+                "anomaly_auto_max_concurrent",
+                "anomaly_auto_sl_cooldown_hours",
+                "anomaly_auto_vol_spike_ratio",
+                "anomaly_auto_max_pre_24h_amp_pct",
+                "anomaly_auto_require_breakout_24h",
+                "anomaly_auto_max_5m_wick_retrace_pct",
+                "anomaly_auto_trail_drawdown_pct",
+                "anomaly_auto_high_funding_pct",
+                "anomaly_auto_high_funding_streak",
+                "anomaly_auto_funding_profit_ratio_pct",
+                "anomaly_auto_stagnation_be_enabled",
+                "anomaly_auto_stagnation_peak_pct",
+                "anomaly_auto_stagnation_hours",
+            )
+            for k in anom_keys:
+                pk = f"paper:{k}"
+                if pk not in all_cur and k in all_cur:
+                    db.add(SettingModel(key=pk, value=all_cur[k]))
+            paper_en_val = "1" if (old_en and old_mode in {"paper", "both"}) else "0"
+            live_en_val = "1" if (old_en and old_mode in {"live", "both"}) else "0"
+            if "paper:anomaly_auto_enabled" not in all_cur:
+                db.add(SettingModel(key="paper:anomaly_auto_enabled", value=paper_en_val))
+            live_en_row = db.query(SettingModel).filter(SettingModel.key == "anomaly_auto_enabled").first()
+            if live_en_row:
+                live_en_row.value = live_en_val
+            else:
+                db.add(SettingModel(key="anomaly_auto_enabled", value=live_en_val))
+            db.add(SettingModel(key="_migrated_anomaly_auto_per_env_v1", value="1"))
+
         # Seed the admin user. Never ship a well-known default password:
         #   - ADMIN_PASSWORD from env if provided
         #   - otherwise a random password written to data/admin_initial_password.txt (0600)

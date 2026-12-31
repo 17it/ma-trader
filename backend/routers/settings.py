@@ -91,28 +91,7 @@ ALLOWED_SETTING_KEYS = {
     "ai_min_confidence",
     "ai_timeout_sec",
 }
-PAPER_SHARED_WRITABLE_KEYS = {
-    "http_proxy",
-    "anomaly_auto_enabled",
-    "anomaly_auto_mode",
-    "anomaly_auto_notional_usdt",
-    "anomaly_auto_leverage",
-    "anomaly_auto_sl_pct",
-    "anomaly_auto_tp_half_pct",
-    "anomaly_auto_max_concurrent",
-    "anomaly_auto_sl_cooldown_hours",
-    "anomaly_auto_vol_spike_ratio",
-    "anomaly_auto_max_pre_24h_amp_pct",
-    "anomaly_auto_require_breakout_24h",
-    "anomaly_auto_max_5m_wick_retrace_pct",
-    "anomaly_auto_trail_drawdown_pct",
-    "anomaly_auto_high_funding_pct",
-    "anomaly_auto_high_funding_streak",
-    "anomaly_auto_funding_profit_ratio_pct",
-    "anomaly_auto_stagnation_be_enabled",
-    "anomaly_auto_stagnation_peak_pct",
-    "anomaly_auto_stagnation_hours",
-}
+PAPER_SHARED_WRITABLE_KEYS = {"http_proxy"}
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 _MASK_PREFIX = "****"
 
@@ -578,19 +557,7 @@ def write_settings(
             if k in PAPER_SCOPED_SETTING_KEYS:
                 paper_updates[f"paper:{k}"] = v
             elif k in PAPER_SHARED_WRITABLE_KEYS:
-                # C-3: /demo (env=paper) may toggle the paper bit of anomaly_auto_mode but must never toggle live
-                if k == "anomaly_auto_mode":
-                    cur_mode = (existing_settings.get("anomaly_auto_mode") or "paper").strip().lower()
-                    cur_live_on = cur_mode in {"live", "both"}
-                    want_paper_on = v in {"paper", "both"}
-                    if cur_live_on and want_paper_on:
-                        paper_updates[k] = "both"
-                    elif cur_live_on and not want_paper_on:
-                        paper_updates[k] = "live"
-                    else:
-                        paper_updates[k] = "paper"
-                else:
-                    paper_updates[k] = v
+                paper_updates[k] = v
         updates = paper_updates
     else:
         # H-9: Prevent ai_api_key exfiltration by clearing stored key if ai_api_base host changed without a new key
@@ -621,14 +588,14 @@ def write_settings(
                     detail=f"当前仍有 {open_live_anom} 笔持仓中的异动子账户实盘订单，请先平仓后再修改或清空子账户 API Key/Secret",
                 )
 
-    # C-3 + H-4: Enforce anomaly leverage/SL & sub-account safety guards uniformly across BOTH paper and live
+    # Validate anomaly leverage/SL & (for live) sub-account keys in the current environment's scope
+    prefix = "paper:" if env == "paper" else ""
     touching_anomaly_cfg = any(
         k in updates
         for k in (
-            "anomaly_auto_enabled",
-            "anomaly_auto_mode",
-            "anomaly_auto_leverage",
-            "anomaly_auto_sl_pct",
+            f"{prefix}anomaly_auto_enabled",
+            f"{prefix}anomaly_auto_leverage",
+            f"{prefix}anomaly_auto_sl_pct",
             "anomaly_sub_binance_key",
             "anomaly_sub_binance_secret",
             "binance_key",
@@ -636,34 +603,36 @@ def write_settings(
     )
     if touching_anomaly_cfg:
         from anomaly_trader import max_anomaly_sl_pct_for_leverage
-        merged = {**existing_settings, **updates}
-        sub_k = (merged.get("anomaly_sub_binance_key") or "").strip()
-        sub_s = (merged.get("anomaly_sub_binance_secret") or "").strip()
-        main_k = (merged.get("binance_key") or "").strip()
-        if sub_k and main_k and sub_k == main_k:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="异动子账户 API Key 不能与主账户 API Key 相同，请使用独立子账户",
-            )
-        aa_en = str(merged.get("anomaly_auto_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"}
-        aa_mode = str(merged.get("anomaly_auto_mode", "paper")).strip().lower()
-        if aa_en and aa_mode in {"live", "both"} and (not sub_k or not sub_s):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="开启异动子账户实盘交易前，请先填写独立的子账户 API Key 和 Secret",
-            )
+        merged_full = {**existing_settings, **updates}
+        env_merged = extract_env_settings(merged_full, env)
+
+        if env == "live":
+            sub_k = (env_merged.get("anomaly_sub_binance_key") or "").strip()
+            sub_s = (env_merged.get("anomaly_sub_binance_secret") or "").strip()
+            main_k = (env_merged.get("binance_key") or "").strip()
+            if sub_k and main_k and sub_k == main_k:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="异动子账户 API Key 不能与主账户 API Key 相同，请使用独立子账户",
+                )
+            aa_en = str(env_merged.get("anomaly_auto_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"}
+            if aa_en and (not sub_k or not sub_s):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="开启异动子账户实盘交易前，请先填写独立的子账户 API Key 和 Secret",
+                )
 
         if (
-            "anomaly_auto_leverage" in updates
-            or "anomaly_auto_sl_pct" in updates
-            or (aa_en and aa_mode in {"live", "both"})
+            f"{prefix}anomaly_auto_leverage" in updates
+            or f"{prefix}anomaly_auto_sl_pct" in updates
+            or (env == "live" and str(env_merged.get("anomaly_auto_enabled", "0")).strip().lower() in {"1", "true", "yes", "on"})
         ):
             try:
-                eff_lev = max(1, min(50, int(float(merged.get("anomaly_auto_leverage") or 2))))
+                eff_lev = max(1, min(50, int(float(env_merged.get("anomaly_auto_leverage") or 2))))
             except (TypeError, ValueError):
                 eff_lev = 2
             try:
-                eff_sl = float(merged.get("anomaly_auto_sl_pct") or 40.0)
+                eff_sl = float(env_merged.get("anomaly_auto_sl_pct") or 40.0)
             except (TypeError, ValueError):
                 eff_sl = 40.0
             max_sl_pct = max_anomaly_sl_pct_for_leverage(eff_lev)

@@ -114,12 +114,34 @@ def set_setting(db: Session, key: str, value: str) -> None:
     update_settings(db, {key: value})
 
 
+ANOMALY_AUTO_SCOPED_KEYS = (
+    "anomaly_auto_enabled",
+    "anomaly_auto_notional_usdt",
+    "anomaly_auto_leverage",
+    "anomaly_auto_sl_pct",
+    "anomaly_auto_tp_half_pct",
+    "anomaly_auto_max_concurrent",
+    "anomaly_auto_sl_cooldown_hours",
+    "anomaly_auto_vol_spike_ratio",
+    "anomaly_auto_max_pre_24h_amp_pct",
+    "anomaly_auto_require_breakout_24h",
+    "anomaly_auto_max_5m_wick_retrace_pct",
+    "anomaly_auto_trail_drawdown_pct",
+    "anomaly_auto_high_funding_pct",
+    "anomaly_auto_high_funding_streak",
+    "anomaly_auto_funding_profit_ratio_pct",
+    "anomaly_auto_stagnation_be_enabled",
+    "anomaly_auto_stagnation_peak_pct",
+    "anomaly_auto_stagnation_hours",
+)
+
 PAPER_SCOPED_SETTING_KEYS = (
     "strategy_mode",
     "cooldown_bars",
     "max_daily_loss",
     "telegram_token",
     "telegram_chat_id",
+    *ANOMALY_AUTO_SCOPED_KEYS,
 )
 
 
@@ -128,7 +150,7 @@ def extract_env_settings(raw_settings: Dict[str, str], env: str = "live") -> Dic
     Build an environment-scoped settings view ('live' or 'paper').
     - 'live' : returns base keys (strips internal 'paper:*' & '_*' keys).
     - 'paper': overlays 'paper:<key>' onto '<key>' for PAPER_SCOPED_SETTING_KEYS,
-               keeps shared 'http_proxy', and omits live Binance API credentials.
+               keeps shared 'http_proxy', and isolates live credentials/switches.
     """
     norm_env = "paper" if str(env or "").strip().lower() == "paper" else "live"
     base = {
@@ -144,6 +166,9 @@ def extract_env_settings(raw_settings: Dict[str, str], env: str = "live") -> Dic
     paper_view.pop("anomaly_sub_binance_secret", None)
     paper_view.pop("pushplus_token", None)
     paper_view.pop("ai_api_key", None)
+    # Isolate paper TG and anomaly_auto settings from live values; fall back to DEFAULT_SETTINGS if unset
+    for k in ("telegram_token", "telegram_chat_id", *ANOMALY_AUTO_SCOPED_KEYS):
+        paper_view[k] = DEFAULT_SETTINGS.get(k, "")
     for k in PAPER_SCOPED_SETTING_KEYS:
         pk = f"paper:{k}"
         if pk in raw_settings:

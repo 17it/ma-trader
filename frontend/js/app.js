@@ -2450,7 +2450,7 @@ const AppController = (() => {
     state.anomalyTrades = items;
 
     const isLiveEnv = APP_ENV === 'live';
-    const modeMatchesEnv = Boolean(data.enabled && (data.mode === 'both' || data.mode === APP_ENV));
+    const modeMatchesEnv = Boolean(data.enabled);
     const needsSubKey = isLiveEnv && modeMatchesEnv && data.live_ready === false;
     if (stBadge) {
       if (needsSubKey) {

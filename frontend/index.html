@@ -419,26 +419,13 @@
                     <div class="settings-section-header">
                       <span><i class="fa-solid fa-rocket me-1 text-success"></i>异动自动交易（独立执行器 · 只做多）</span>
                       <div class="d-flex align-items-center gap-2">
-                        <span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle" style="font-size:10px">全局共享</span>
+                        <span class="badge bg-primary-subtle text-primary border border-primary-subtle" style="font-size:10px" title="模拟盘与实盘分开独立配置与独立通知，互不影响">独立设置</span>
                         <div class="form-check form-switch mb-0">
                           <input class="form-check-input" type="checkbox" role="switch" id="anomalyAutoEnabled" />
                         </div>
                       </div>
                     </div>
                     <div class="row g-2">
-                      <div class="col-12">
-                        <label class="form-label" style="font-size:11px">运行模式（可同时勾选并行运行）</label>
-                        <div class="d-flex flex-wrap align-items-center gap-3 px-2 py-1 rounded border border-secondary-subtle">
-                          <div class="form-check form-check-inline mb-0">
-                            <input class="form-check-input" type="checkbox" id="anomalyAutoModePaper" checked />
-                            <label class="form-check-label small" for="anomalyAutoModePaper">模拟盘 (Paper)</label>
-                          </div>
-                          <div class="form-check form-check-inline mb-0">
-                            <input class="form-check-input" type="checkbox" id="anomalyAutoModeLive" />
-                            <label class="form-check-label small" for="anomalyAutoModeLive">子账户实盘 (Live)</label>
-                          </div>
-                        </div>
-                      </div>
                       <div class="col-6">
                         <label class="form-label" style="font-size:11px">最大同时持仓数</label>
                         <input type="number" class="form-control form-control-sm" id="anomalyAutoMaxConcurrent" min="1" max="50" step="1" value="8" />
