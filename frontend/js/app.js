@@ -2153,17 +2153,21 @@ const AppController = (() => {
 
   function renderAnomalyLogs(logs) {
     const tbody = document.getElementById('anomalyLogsTableBody');
+    const mobileList = document.getElementById('anomalyLogsMobileList');
     const countEl = document.getElementById('anomalyLogCount');
     if (countEl) countEl.textContent = `共 ${state.anomalyLogsTotal ?? (logs || []).length} 条`;
-    if (!tbody) return;
 
     if (!logs || logs.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-4">暂无异动记录</td></tr>';
+      if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-4">暂无异动记录</td></tr>';
+      if (mobileList) mobileList.innerHTML = '<div class="text-center text-secondary py-4 small">暂无异动记录</div>';
       return;
     }
 
     const kw = state.anomalyLogsKeyword || '';
-    tbody.innerHTML = logs.map(item => {
+    const rowsHtml = [];
+    const cardsHtml = [];
+
+    logs.forEach(item => {
       const isUp = item.direction === 'up';
       const dirBadge = isUp
         ? '<span class="badge bg-success-subtle text-success border border-success-subtle">急涨</span>'
@@ -2197,7 +2201,7 @@ const AppController = (() => {
         ? `<div class="text-secondary small mt-1">${_highlightKeyword(item.reason, kw)}</div>`
         : '';
 
-      return `
+      rowsHtml.push(`
         <tr>
           <td class="ps-3 py-3 text-secondary">#${Number(item.id) || 0}</td>
           <td class="py-3 text-secondary font-monospace small">${_fmtLogTime(item.created_at)}</td>
@@ -2217,8 +2221,46 @@ const AppController = (() => {
           </td>
           <td class="pe-3 py-3">${actionHtml}${reasonHtml}</td>
         </tr>
-      `;
-    }).join('');
+      `);
+
+      cardsHtml.push(`
+        <div class="anomaly-mobile-card">
+          <div class="anomaly-mobile-card-top">
+            <div class="d-flex align-items-center gap-2">
+              <span class="fw-bold fs-6">${_highlightKeyword(item.symbol || '', kw)}</span>
+              ${dirBadge}
+            </div>
+            <div class="text-end font-monospace">
+              <div class="fw-semibold">${winMin}m ${ampVal}%</div>
+              <div class="${netCls}" style="font-size:11px;">${netSign}${netVal.toFixed(2)}%</div>
+            </div>
+          </div>
+          <div class="anomaly-mobile-grid">
+            <div class="anomaly-mobile-kv">
+              <div class="anomaly-mobile-k">现价 / 区间</div>
+              <div class="anomaly-mobile-v fw-semibold">${_fmtAnomalyPrice(item.price)}</div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">${_fmtAnomalyPrice(item.win_low)} ~ ${_fmtAnomalyPrice(item.win_high)}</div>
+            </div>
+            <div class="anomaly-mobile-kv">
+              <div class="anomaly-mobile-k">24h成交额 / 盘口</div>
+              <div class="anomaly-mobile-v">${_fmtAnomalyUsdt(item.quote_vol_24h)} USDT</div>
+              ${microHtml}
+            </div>
+          </div>
+          <div class="anomaly-mobile-suggestion">
+            ${actionHtml}
+            ${reasonHtml}
+          </div>
+          <div class="anomaly-mobile-footer font-monospace">
+            <span>#${Number(item.id) || 0}</span>
+            <span>${_fmtLogTime(item.created_at)}</span>
+          </div>
+        </div>
+      `);
+    });
+
+    if (tbody) tbody.innerHTML = rowsHtml.join('');
+    if (mobileList) mobileList.innerHTML = cardsHtml.join('');
   }
 
   async function clearAnomalyLogs() {
@@ -2253,6 +2295,7 @@ const AppController = (() => {
     const pnlEl = document.getElementById('anomalyAutoTotalPnl');
     const wrEl = document.getElementById('anomalyAutoWinRate');
     const tbody = document.getElementById('anomalyTradesTableBody');
+    const mobileList = document.getElementById('anomalyTradesMobileList');
 
     const isLiveEnv = APP_ENV === 'live';
     const modeMatchesEnv = Boolean(data.enabled && (data.mode === 'both' || data.mode === APP_ENV));
@@ -2280,11 +2323,11 @@ const AppController = (() => {
     if (wrEl) {
       wrEl.textContent = `胜率 ${Number(data.win_rate || 0).toFixed(1)}% (${data.win_count ?? 0}/${data.closed_count ?? 0})`;
     }
-    if (!tbody) return;
 
     const items = Array.isArray(data.items) ? data.items : [];
     if (items.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="10" class="text-center text-secondary py-4">暂无异动自动交易记录（可在「设置 → 异动自动交易」开启开关）</td></tr>';
+      if (tbody) tbody.innerHTML = '<tr><td colspan="10" class="text-center text-secondary py-4">暂无异动自动交易记录（可在「设置 → 异动自动交易」开启开关）</td></tr>';
+      if (mobileList) mobileList.innerHTML = '<div class="text-center text-secondary py-4 small">暂无异动自动交易记录（可在「设置 → 异动自动交易」开启开关）</div>';
       return;
     }
 
@@ -2302,7 +2345,10 @@ const AppController = (() => {
       manual: '手动平仓'
     };
 
-    tbody.innerHTML = items.map(t => {
+    const rowsHtml = [];
+    const cardsHtml = [];
+
+    items.forEach(t => {
       let statusBadge = '<span class="badge bg-primary-subtle text-primary">持仓中</span>';
       if (t.status === 'half_closed') {
         statusBadge = '<span class="badge bg-warning-subtle text-warning border border-warning-subtle">已出半长拿</span>';
@@ -2322,13 +2368,16 @@ const AppController = (() => {
       const subTimeHtml = t.close_time
         ? `<div class="text-secondary" style="font-size:11px;">平 ${_fmtLogTime(t.close_time)}</div>`
         : (t.tp_half_time ? `<div class="text-success" style="font-size:11px;">出半 ${_fmtLogTime(t.tp_half_time)}</div>` : '');
+      const subTimeInline = t.close_time
+        ? ` · 平 ${_fmtLogTime(t.close_time)}`
+        : (t.tp_half_time ? ` · 出半 ${_fmtLogTime(t.tp_half_time)}` : '');
 
       const fundingPnl = -Number(t.funding_paid || 0);
       const fundingDisplay = Math.abs(fundingPnl) < 0.005
         ? '0.00U'
         : `${fundingPnl > 0 ? '+' : ''}${fundingPnl.toFixed(2)}U`;
 
-      return `
+      rowsHtml.push(`
         <tr>
           <td class="ps-3 py-2 text-secondary">#${Number(t.id)}</td>
           <td class="py-2 text-secondary font-monospace small">
@@ -2359,21 +2408,73 @@ const AppController = (() => {
           </td>
           <td class="pe-3 py-2">${actionBtn}</td>
         </tr>
-      `;
-    }).join('');
+      `);
 
-    tbody.querySelectorAll('.btn-close-anomaly-trade').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const tid = btn.getAttribute('data-trade-id');
-        if (!tid || !confirm(`确定按市价手动平仓异动单 #${tid} 吗？`)) return;
-        try {
-          const res = await fetch(`/api/anomaly-trades/${tid}/close`, { method: 'POST' });
-          if (res.ok) loadAnomalyTrades();
-        } catch (err) {
-          console.error('[App] Manual close anomaly trade error:', err);
-        }
-      });
+      cardsHtml.push(`
+        <div class="anomaly-mobile-card">
+          <div class="anomaly-mobile-card-top">
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+              <span class="fw-bold fs-6">${_escapeHtml(t.symbol)}</span>
+              ${statusBadge}
+            </div>
+            <div class="d-flex align-items-center gap-2">
+              <div class="text-end font-monospace fw-bold ${pnlCls}">
+                <div>${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} U</div>
+                <div style="font-size:11px;">${Number(t.roi_notional_pct || 0) >= 0 ? '+' : ''}${Number(t.roi_notional_pct || 0).toFixed(1)}%</div>
+              </div>
+              ${t.status !== 'closed' ? actionBtn : ''}
+            </div>
+          </div>
+          <div class="anomaly-mobile-grid">
+            <div class="anomaly-mobile-kv">
+              <div class="anomaly-mobile-k">开仓 / ${t.status === 'closed' ? '平仓' : '现价'}</div>
+              <div class="anomaly-mobile-v">${_fmtAnomalyPrice(t.entry_price)} → ${_fmtAnomalyPrice(curOrExit)}</div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">峰值 ${_fmtAnomalyPrice(t.peak_price)}</div>
+            </div>
+            <div class="anomaly-mobile-kv">
+              <div class="anomaly-mobile-k">止损 / 翻倍出半</div>
+              <div class="anomaly-mobile-v text-danger">SL ${_fmtAnomalyPrice(t.stop_loss_price)}</div>
+              <div class="text-success font-monospace" style="font-size:11px;">TP半 ${_fmtAnomalyPrice(t.tp_half_price)}${t.tp_half_done ? ' ✓' : ''}</div>
+            </div>
+            <div class="anomaly-mobile-kv">
+              <div class="anomaly-mobile-k">起爆特征</div>
+              <div class="anomaly-mobile-v">量比 ${volStr}</div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">前24h ${ampStr}</div>
+            </div>
+            <div class="anomaly-mobile-kv">
+              <div class="anomaly-mobile-k">落袋 / 浮盈 / 费率</div>
+              <div class="anomaly-mobile-v">落 ${Number(t.tp_half_pnl || 0) >= 0 ? '+' : ''}${Number(t.tp_half_pnl || 0).toFixed(2)} · 浮 ${Number(t.unrealized_pnl || 0) >= 0 ? '+' : ''}${Number(t.unrealized_pnl || 0).toFixed(2)}</div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">费 ${fundingDisplay} (连高${Number(t.high_funding_streak || 0)}次)</div>
+            </div>
+          </div>
+          <div class="anomaly-mobile-footer font-monospace">
+            <span>#${Number(t.id)}</span>
+            <span>开 ${_fmtLogTime(t.open_time)}${subTimeInline}</span>
+          </div>
+        </div>
+      `);
     });
+
+    if (tbody) tbody.innerHTML = rowsHtml.join('');
+    if (mobileList) mobileList.innerHTML = cardsHtml.join('');
+
+    const bindCloseBtns = (root) => {
+      if (!root) return;
+      root.querySelectorAll('.btn-close-anomaly-trade').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const tid = btn.getAttribute('data-trade-id');
+          if (!tid || !confirm(`确定按市价手动平仓异动单 #${tid} 吗？`)) return;
+          try {
+            const res = await fetch(`/api/anomaly-trades/${tid}/close`, { method: 'POST' });
+            if (res.ok) loadAnomalyTrades();
+          } catch (err) {
+            console.error('[App] Manual close anomaly trade error:', err);
+          }
+        });
+      });
+    };
+    bindCloseBtns(tbody);
+    bindCloseBtns(mobileList);
   }
 
   async function clearClosedAnomalyTrades() {
@@ -2895,6 +2996,22 @@ const AppController = (() => {
     if (!msg || !msg.type) return;
 
     switch (msg.type) {
+      case 'anomaly_trades_update': {
+        if (msg.mode && msg.mode !== APP_ENV) break;
+        const snap = msg.data;
+        if (!snap || typeof snap !== 'object') break;
+        const st = state.anomalyTradesStatusFilter || 'all';
+        const rawItems = Array.isArray(snap.items) ? snap.items : [];
+        let filtered = rawItems;
+        if (st === 'active') {
+          filtered = rawItems.filter(r => r.status === 'open' || r.status === 'half_closed');
+        } else if (st === 'closed') {
+          filtered = rawItems.filter(r => r.status === 'closed');
+        }
+        renderAnomalyTrades({ ...snap, items: filtered });
+        break;
+      }
+
       case 'ticker': {
         state.prices = state.prices || {};
         state.prices[msg.symbol] = msg.price;

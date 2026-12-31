@@ -38,7 +38,7 @@ FUTURES_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines"
 FUTURES_FUNDING_URL = "https://fapi.binance.com/fapi/v1/fundingRate"
 FUTURES_TICKER_PRICE_URL = "https://fapi.binance.com/fapi/v1/ticker/price"
 TAKER_FEE_RATE = 0.0005  # 0.05% Binance Futures Taker
-_MONITOR_INTERVAL_SEC = 5.0
+_MONITOR_INTERVAL_SEC = 3.0
 _FUNDING_CHECK_INTERVAL_SEC = 600.0  # check funding settlements every 10 minutes
 _FUNDING_TRANSITION_MIN_GAP_SEC = 15.0
 _MOMENTUM_EXHAUSTION_DD_PCT = 10.0   # >=10% pullback from peak counts as momentum fading
@@ -78,12 +78,14 @@ class AnomalyAutoTrader:
         config: ConfigManager,
         anomaly_monitor: Any = None,
         sub_executor: Optional[Executor] = None,
+        ws_callback: Any = None,
     ):
         self.config = config
         self.anomaly_monitor = anomaly_monitor
         self._injected_sub_executor: Optional[Executor] = sub_executor
         self._sub_executor: Optional[Executor] = sub_executor
         self._sub_executor_fp: Optional[Tuple[str, str, str]] = None
+        self._ws_callback = ws_callback
         self._running: bool = False
         self._monitor_task: Optional[asyncio.Task] = None
         self._entry_lock = asyncio.Lock()
@@ -97,6 +99,66 @@ class AnomalyAutoTrader:
         self._funding_sem = asyncio.Semaphore(_FUNDING_CONCURRENCY)
         self._price_sem = asyncio.Semaphore(_PRICE_FALLBACK_CONCURRENCY)
         self._kline_cache: Dict[str, Tuple[float, Optional[float], Optional[float]]] = {}
+
+    def register_ws_callback(self, callback: Any) -> None:
+        self._ws_callback = callback
+
+    def _build_snapshot_sync(self, mode: str, limit: int = 100) -> dict:
+        cfg = self._read_settings()
+        session = SessionLocal()
+        try:
+            all_rows = (
+                session.query(AnomalyTrade)
+                .filter(AnomalyTrade.mode == mode)
+                .order_by(AnomalyTrade.id.desc())
+                .all()
+            )
+            active_rows = [r for r in all_rows if r.status in ("open", "half_closed")]
+            closed_rows = [r for r in all_rows if r.status == "closed"]
+            win_closed = [r for r in closed_rows if float(r.realized_pnl or 0.0) > 0]
+            total_realized = sum(float(r.realized_pnl or 0.0) for r in all_rows)
+            total_unrealized = sum(float(r.unrealized_pnl or 0.0) for r in active_rows)
+            total_funding = sum(float(r.funding_paid or 0.0) for r in all_rows)
+            win_rate = round(len(win_closed) / len(closed_rows) * 100.0, 1) if closed_rows else 0.0
+            sub_k = (cfg.get("sub_binance_key") or "").strip()
+            sub_s = (cfg.get("sub_binance_secret") or "").strip()
+            main_k = (cfg.get("main_binance_key") or "").strip()
+            live_ready = bool(sub_k and sub_s and (not main_k or sub_k != main_k))
+            return {
+                "enabled": bool(cfg.get("enabled", False)),
+                "mode": cfg.get("mode", "paper"),
+                "filter_mode": mode,
+                "live_ready": live_ready,
+                "max_concurrent": int(cfg.get("max_concurrent", 8)),
+                "notional_usdt": float(cfg.get("notional_usdt", 100.0)),
+                "leverage": int(cfg.get("leverage", 2)),
+                "sl_pct": float(cfg.get("sl_pct", 45.0)),
+                "tp_half_pct": float(cfg.get("tp_half_pct", 100.0)),
+                "active_count": len(active_rows),
+                "closed_count": len(closed_rows),
+                "win_count": len(win_closed),
+                "win_rate": win_rate,
+                "realized_pnl": round(total_realized, 2),
+                "unrealized_pnl": round(total_unrealized, 2),
+                "total_pnl": round(total_realized + total_unrealized, 2),
+                "total_funding_paid": round(total_funding, 2),
+                "items": [self.serialize_trade(r) for r in all_rows[:limit]],
+            }
+        finally:
+            session.close()
+
+    async def broadcast_snapshot(self, mode: str) -> None:
+        if self._ws_callback is None:
+            return
+        try:
+            snap = await asyncio.to_thread(self._build_snapshot_sync, mode)
+            self._ws_callback({
+                "type": "anomaly_trades_update",
+                "mode": mode,
+                "data": snap,
+            })
+        except Exception as exc:
+            logger.debug("AnomalyAutoTrader WS broadcast failed: %s", exc)
 
     def _get_trade_lock(self, trade_id: int) -> asyncio.Lock:
         lock = self._trade_locks.get(trade_id)
@@ -425,6 +487,7 @@ class AnomalyAutoTrader:
                 f"量比: {vol_ratio}x | 前24h振幅: {pre_24h_amp_pct}%"
             )
             await self._send_notice(cfg, tg_msg, wx_title, wx_content)
+            await self.broadcast_snapshot(created["mode"])
 
         return opened_trades[-1] if opened_trades else None
 
@@ -1149,6 +1212,7 @@ class AnomalyAutoTrader:
                     funding_by_tid[tid] = evs
 
         events: List[dict] = []
+        touched_modes: set[str] = set()
         for row in active_rows:
             tid = row["id"]
             is_ex_closed = tid in exchange_closed_tids
@@ -1159,6 +1223,7 @@ class AnomalyAutoTrader:
             if eff_price <= 0:
                 continue
 
+            touched_modes.add(row.get("mode") or "paper")
             async with self._get_trade_lock(tid):
                 if row.get("mode") == "live":
                     if sub_exec is None:
@@ -1204,6 +1269,8 @@ class AnomalyAutoTrader:
                 *(self._notify_trade_event(ev, cfg) for ev in events),
                 return_exceptions=True,
             )
+        for md in touched_modes:
+            await self.broadcast_snapshot(md)
 
     def _load_active_trades_sync(self) -> List[dict]:
         session = SessionLocal()
@@ -1765,6 +1832,7 @@ class AnomalyAutoTrader:
                     self._last_funding_check.pop(trade_id, None)
                     self._sl_repair_failures.pop(trade_id, None)
                     self._unverified_zero_alerted.discard(trade_id)
+                    await self.broadcast_snapshot(result["mode"])
                 return result
 
             def _do_paper_close() -> Optional[dict]:
@@ -1795,6 +1863,8 @@ class AnomalyAutoTrader:
 
             result = await asyncio.to_thread(_do_paper_close)
             self._last_funding_check.pop(trade_id, None)
+            if result is not None:
+                await self.broadcast_snapshot(result["mode"])
             return result
 
     async def _notify_trade_event(self, event: dict, cfg: dict) -> None:

@@ -179,7 +179,11 @@ async def lifespan(app: FastAPI):
     shared_ws.register_callback(ws_manager.broadcast_threadsafe)
     app.state.ws_streamer = shared_ws
     anomaly_monitor = MarketAnomalyMonitor(app.state.config)
-    anomaly_trader = AnomalyAutoTrader(app.state.config, anomaly_monitor=anomaly_monitor)
+    anomaly_trader = AnomalyAutoTrader(
+        app.state.config,
+        anomaly_monitor=anomaly_monitor,
+        ws_callback=ws_manager.broadcast_threadsafe,
+    )
     anomaly_monitor.register_alert_callback(anomaly_trader.on_anomaly_alert)
     anomaly_monitor.start()
     anomaly_trader.start()

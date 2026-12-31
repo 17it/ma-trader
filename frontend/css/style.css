@@ -1274,6 +1274,77 @@ hr {
 .settings-section-box:not(.is-collapsed) .settings-section-chevron {
   transform: rotate(90deg);
 }
+
+/* ─── Anomaly Page Mobile Card Layout ─── */
+.anomaly-search-group {
+  width: 280px;
+}
+@media (max-width: 767.98px) {
+  .anomaly-search-toolbar {
+    width: 100%;
+  }
+  .anomaly-search-group {
+    width: 100% !important;
+  }
+}
+.anomaly-mobile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+}
+.anomaly-mobile-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  padding: 11px 12px;
+  font-size: 12px;
+}
+.anomaly-mobile-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px dashed var(--border-light);
+}
+.anomaly-mobile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+.anomaly-mobile-kv {
+  min-width: 0;
+}
+.anomaly-mobile-k {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-bottom: 2px;
+}
+.anomaly-mobile-v {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+.anomaly-mobile-suggestion {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-light);
+  line-height: 1.5;
+}
+.anomaly-mobile-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-light);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
 .settings-section-box .form-label {
   margin-bottom: 3px;
   color: var(--text-regular);
