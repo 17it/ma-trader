@@ -72,6 +72,8 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_auto_sl_cooldown_hours",
     "anomaly_auto_vol_spike_ratio",
     "anomaly_auto_max_pre_24h_amp_pct",
+    "anomaly_auto_require_breakout_24h",
+    "anomaly_auto_max_5m_wick_retrace_pct",
     "anomaly_auto_trail_drawdown_pct",
     "anomaly_auto_high_funding_pct",
     "anomaly_auto_high_funding_streak",
@@ -248,6 +250,16 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                 val = str(v_num)
             except ValueError:
                 raise HTTPException(status_code=400, detail="横盘前24h最大振幅必须在 0 到 500% 之间")
+        if k == "anomaly_auto_require_breakout_24h":
+            val = "1" if val.lower() in {"1", "true", "yes", "on"} else "0"
+        if k == "anomaly_auto_max_5m_wick_retrace_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 0 or v_num > 95:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="5m上影线最大回吐比例必须在 0% 到 95% 之间")
         if k == "anomaly_auto_trail_drawdown_pct" and val != "":
             try:
                 v_num = float(val)

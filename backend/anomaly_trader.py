@@ -249,7 +249,10 @@ class AnomalyAutoTrader:
             "max_concurrent": int(_num("anomaly_auto_max_concurrent", 8, 1, 50)),
             "sl_cooldown_hours": _num("anomaly_auto_sl_cooldown_hours", 2.0, 0.0, 168.0),
             "vol_spike_ratio": _num("anomaly_auto_vol_spike_ratio", 5.0, 0.0, 500.0),
-            "max_pre_24h_amp_pct": _num("anomaly_auto_max_pre_24h_amp_pct", 35.0, 0.0, 500.0),
+            "max_pre_24h_amp_pct": _num("anomaly_auto_max_pre_24h_amp_pct", 20.0, 0.0, 500.0),
+            "require_breakout_24h": str(raw.get("anomaly_auto_require_breakout_24h", "1")).strip().lower()
+            not in {"0", "false", "no", "off"},
+            "max_5m_wick_retrace_pct": _num("anomaly_auto_max_5m_wick_retrace_pct", 30.0, 0.0, 95.0),
             "trail_drawdown_pct": _num("anomaly_auto_trail_drawdown_pct", 25.0, 3.0, 80.0),
             "high_funding_pct": _num("anomaly_auto_high_funding_pct", 0.15, 0.01, 10.0),
             "high_funding_streak": int(_num("anomaly_auto_high_funding_streak", 3, 1, 20)),
@@ -299,22 +302,27 @@ class AnomalyAutoTrader:
 
     async def _check_consolidation_and_volume_spike(
         self, symbol: str, proxy: Optional[str] = None
-    ) -> Tuple[Optional[float], Optional[float]]:
+    ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[Tuple[float, float]]]:
         """
         Fetch recent 1h (24 bars) & 5m (2 bars) klines to measure:
-          - pre_24h_amp_pct: price amplitude of the 23h consolidation window BEFORE the current 1h breakout bar
-          - vol_ratio: current 5m quote volume / average 5m quote volume over the prior 23h
+          - vol_ratio: current 5m quote volume / average 5m quote volume over prior consolidation
+          - pre_24h_amp_pct: price amplitude of the prior 22-23h consolidation window
+          - pre_24h_max_close: highest 1h close in the prior 22-23h window (hour-boundary safe)
+          - cur_5m_hl: (high, low) of the latest 5m bar for wick retrace check
+        When within the first 10 minutes past the hour (HH:00..HH:09), excludes BOTH the current
+        1h bar and the just-closed 1h bar (k1h[:-2]) so a breakout starting at HH-1:58 never
+        filters itself out.
         """
         now_mono = time.monotonic()
         cached = self._kline_cache.get(symbol)
         if cached is not None and (now_mono - cached[0]) < _KLINE_CACHE_TTL_SEC:
-            return cached[1], cached[2]
+            return cached[1], cached[2], cached[3], cached[4]
 
         async with self._kline_sem:
             now_mono = time.monotonic()
             cached = self._kline_cache.get(symbol)
             if cached is not None and (now_mono - cached[0]) < _KLINE_CACHE_TTL_SEC:
-                return cached[1], cached[2]
+                return cached[1], cached[2], cached[3], cached[4]
 
             norm_proxy = _normalize_httpx_proxy(proxy)
             kwargs: Dict[str, Any] = {"timeout": 2.5}
@@ -329,40 +337,48 @@ class AnomalyAutoTrader:
                         return_exceptions=True,
                     )
                 if isinstance(r1h, Exception) or r1h.status_code != 200:
-                    return None, None
+                    return None, None, None, None
                 if isinstance(r5m, Exception) or r5m.status_code != 200:
-                    return None, None
+                    return None, None, None, None
 
                 k1h = r1h.json()
                 k5m = r5m.json()
                 if not isinstance(k1h, list) or len(k1h) < 6 or not isinstance(k5m, list) or not k5m:
-                    return None, None
+                    return None, None, None, None
 
-                # Exclude the current breaking 1h bar so we measure the prior consolidation base
-                prior_1h = k1h[:-1]
+                # Hour-boundary guard: within first 10 min of the hour, exclude last 2 1h bars
+                now_utc = datetime.now(timezone.utc)
+                exclude_tail = 2 if (now_utc.minute < 10 and len(k1h) >= 8) else 1
+                prior_1h = k1h[:-exclude_tail]
+
                 lows = [float(b[3]) for b in prior_1h if float(b[3]) > 0]
                 highs = [float(b[2]) for b in prior_1h if float(b[2]) > 0]
+                closes = [float(b[4]) for b in prior_1h if float(b[4]) > 0]
                 qvols = [float(b[7]) for b in prior_1h]
                 if not lows or not highs:
-                    return None, None
+                    return None, None, None, None
 
                 min_l = min(lows)
                 max_h = max(highs)
                 pre_24h_amp_pct = round((max_h - min_l) / min_l * 100.0, 2) if min_l > 0 else None
+                pre_24h_max_close = max(closes) if closes else None
 
                 avg_5m_qvol = (sum(qvols) / (len(prior_1h) * 12.0)) if prior_1h else 0.0
                 cur_5m_qvol = max(float(b[7]) for b in k5m)
                 vol_ratio = round(cur_5m_qvol / avg_5m_qvol, 2) if avg_5m_qvol > 0 else None
 
+                latest_5m = k5m[-1]
+                cur_5m_hl = (float(latest_5m[2]), float(latest_5m[3]))
+
                 store_mono = time.monotonic()
                 for k, v in list(self._kline_cache.items()):
                     if (store_mono - v[0]) >= _KLINE_CACHE_TTL_SEC:
                         self._kline_cache.pop(k, None)
-                self._kline_cache[symbol] = (store_mono, vol_ratio, pre_24h_amp_pct)
-                return vol_ratio, pre_24h_amp_pct
+                self._kline_cache[symbol] = (store_mono, vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl)
+                return vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl
             except Exception as exc:
                 logger.debug("Consolidation/volume check failed for %s: %s", symbol, exc)
-                return None, None
+                return None, None, None, None
 
     async def on_anomaly_alert(self, item: dict, suggestion: dict) -> Optional[dict]:
         """Entry hook invoked by MarketAnomalyMonitor after suggestion generation."""
@@ -406,12 +422,24 @@ class AnomalyAutoTrader:
         if not can_paper and not can_live:
             return None
 
-        # Check consolidation + first volume breakout before acquiring entry lock
+        # Check consolidation + first volume breakout + 24h high breakout + 5m wick retrace
         vol_ratio: Optional[float] = None
         pre_24h_amp_pct: Optional[float] = None
-        need_breakout_check = cfg["vol_spike_ratio"] > 0 or cfg["max_pre_24h_amp_pct"] > 0
+        pre_24h_max_close: Optional[float] = None
+        cur_5m_hl: Optional[Tuple[float, float]] = None
+        need_breakout_check = (
+            cfg["vol_spike_ratio"] > 0
+            or cfg["max_pre_24h_amp_pct"] > 0
+            or cfg["require_breakout_24h"]
+            or cfg["max_5m_wick_retrace_pct"] > 0
+        )
         if need_breakout_check:
-            vol_ratio, pre_24h_amp_pct = await self._check_consolidation_and_volume_spike(symbol, cfg.get("proxy"))
+            chk_res = await self._check_consolidation_and_volume_spike(symbol, cfg.get("proxy"))
+            if isinstance(chk_res, tuple) and len(chk_res) >= 4:
+                vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl = chk_res[0], chk_res[1], chk_res[2], chk_res[3]
+            elif isinstance(chk_res, tuple) and len(chk_res) == 2:
+                vol_ratio, pre_24h_amp_pct = chk_res[0], chk_res[1]
+
             if cfg["vol_spike_ratio"] > 0:
                 if vol_ratio is None or vol_ratio < cfg["vol_spike_ratio"]:
                     logger.info(
@@ -426,6 +454,24 @@ class AnomalyAutoTrader:
                         symbol, pre_24h_amp_pct, cfg["max_pre_24h_amp_pct"],
                     )
                     return None
+            if cfg["require_breakout_24h"] and pre_24h_max_close is not None:
+                if price < pre_24h_max_close:
+                    logger.info(
+                        "[ANOMALY_AUTO] Skip %s: price=%s < prior 22-23h max 1h close=%s (downtrend bounce filter)",
+                        symbol, _fmt_price(price), _fmt_price(pre_24h_max_close),
+                    )
+                    return None
+            if cfg["max_5m_wick_retrace_pct"] > 0 and cur_5m_hl is not None:
+                h5, l5 = cur_5m_hl
+                span5 = h5 - l5
+                if span5 > 0 and h5 > price:
+                    wick_pct = (h5 - price) / span5 * 100.0
+                    if wick_pct > cfg["max_5m_wick_retrace_pct"]:
+                        logger.info(
+                            "[ANOMALY_AUTO] Skip %s: 5m upper wick retrace=%.1f%% > max %.1f%% (h=%s cur=%s)",
+                            symbol, wick_pct, cfg["max_5m_wick_retrace_pct"], _fmt_price(h5), _fmt_price(price),
+                        )
+                        return None
 
         opened_trades: List[dict] = []
         async with self._entry_lock:

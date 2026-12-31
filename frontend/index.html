@@ -466,7 +466,19 @@
                       </div>
                       <div class="col-6">
                         <label class="form-label" style="font-size:11px">前24h最大振幅% (0不限)</label>
-                        <input type="number" class="form-control form-control-sm" id="anomalyAutoMaxPre24hAmpPct" min="0" max="500" step="5" value="35" />
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoMaxPre24hAmpPct" min="0" max="500" step="5" value="20" />
+                      </div>
+                      <div class="col-6">
+                        <label class="form-label" style="font-size:11px">5m上影线最大回吐% (0不限)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoMax5mWickRetracePct" min="0" max="95" step="5" value="30" />
+                      </div>
+                      <div class="col-12">
+                        <div class="d-flex align-items-center justify-content-between px-2 py-1 rounded border border-secondary-subtle">
+                          <span class="small">必须突破前22-23h高点（防下跌反抽）</span>
+                          <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" role="switch" id="anomalyAutoRequireBreakout24h" checked />
+                          </div>
+                        </div>
                       </div>
                       <div class="col-6">
                         <label class="form-label" style="font-size:11px">长拿追踪回撤 (%)</label>
@@ -1676,8 +1688,9 @@
                       <td><span class="badge bg-primary-subtle text-primary border border-primary-subtle">1. 入场筛选</span></td>
                       <td class="text-secondary">
                         • <strong>信号匹配</strong>：全市场振幅异动触发且盘口建议为 <code>顺势轻仓偏多</code>（只做多，不做空）；<br/>
-                        • <strong>放量起爆校验</strong>：开仓前拉取近 24 根 1h + 2 根 5m K 线，要求当前 5m 成交额 ÷ 前 23h 每 5m 均量 <strong>≥ 5 倍</strong>（设 0 不限）；<br/>
-                        • <strong>低位横盘校验</strong>：排除当前拉升 K 线后，前 23h 价格振幅 <strong>≤ 35%</strong>（设 0 不限），专吃第一波起爆、避开已暴涨高位接盘。
+                        • <strong>放量起爆校验</strong>：开仓前拉取近 24 根 1h + 2 根 5m K 线，要求当前 5m 成交额 ÷ 前置横盘期每 5m 均量 <strong>≥ 5 倍</strong>（设 0 不限）；<br/>
+                        • <strong>低位横盘与防反抽突破</strong>：前置 22~23h（跨整点前 10 分钟自动排除刚收盘 1h 防误杀）价格振幅 <strong>≤ 20%</strong>，且现价必须 <strong>≥ 前置最高 1h 收盘价</strong>（一刀过滤阴跌通道死猫跳反抽）；<br/>
+                        • <strong>防避雷针接盘</strong>：当根 5m 上影线回吐 <strong>≤ 30%</strong>（设 0 不限），避开瞬间插针派发。
                       </td>
                     </tr>
                     <tr>

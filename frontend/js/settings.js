@@ -424,7 +424,10 @@ const SettingsManager = (() => {
     aaSetVal('anomalyAutoTpHalfPct', 'anomaly_auto_tp_half_pct', '100');
     aaSetVal('anomalyAutoSlCooldownHours', 'anomaly_auto_sl_cooldown_hours', '2');
     aaSetVal('anomalyAutoVolSpikeRatio', 'anomaly_auto_vol_spike_ratio', '5');
-    aaSetVal('anomalyAutoMaxPre24hAmpPct', 'anomaly_auto_max_pre_24h_amp_pct', '35');
+    aaSetVal('anomalyAutoMaxPre24hAmpPct', 'anomaly_auto_max_pre_24h_amp_pct', '20');
+    const aaBrkEl = document.getElementById('anomalyAutoRequireBreakout24h');
+    if (aaBrkEl) aaBrkEl.checked = String(settings.anomaly_auto_require_breakout_24h ?? '1') !== '0';
+    aaSetVal('anomalyAutoMax5mWickRetracePct', 'anomaly_auto_max_5m_wick_retrace_pct', '30');
     aaSetVal('anomalyAutoTrailDrawdownPct', 'anomaly_auto_trail_drawdown_pct', '25');
     aaSetVal('anomalyAutoHighFundingPct', 'anomaly_auto_high_funding_pct', '0.15');
     aaSetVal('anomalyAutoHighFundingStreak', 'anomaly_auto_high_funding_streak', '3');
@@ -536,7 +539,9 @@ const SettingsManager = (() => {
       payload.anomaly_auto_tp_half_pct = (document.getElementById('anomalyAutoTpHalfPct')?.value ?? '100').toString().trim() || '100';
       payload.anomaly_auto_sl_cooldown_hours = (document.getElementById('anomalyAutoSlCooldownHours')?.value ?? '2').toString().trim() || '2';
       payload.anomaly_auto_vol_spike_ratio = (document.getElementById('anomalyAutoVolSpikeRatio')?.value ?? '5').toString().trim() || '5';
-      payload.anomaly_auto_max_pre_24h_amp_pct = (document.getElementById('anomalyAutoMaxPre24hAmpPct')?.value ?? '35').toString().trim() || '35';
+      payload.anomaly_auto_max_pre_24h_amp_pct = (document.getElementById('anomalyAutoMaxPre24hAmpPct')?.value ?? '20').toString().trim() || '20';
+      payload.anomaly_auto_require_breakout_24h = document.getElementById('anomalyAutoRequireBreakout24h')?.checked ? '1' : '0';
+      payload.anomaly_auto_max_5m_wick_retrace_pct = (document.getElementById('anomalyAutoMax5mWickRetracePct')?.value ?? '30').toString().trim() || '30';
       payload.anomaly_auto_trail_drawdown_pct = (document.getElementById('anomalyAutoTrailDrawdownPct')?.value ?? '25').toString().trim() || '25';
       payload.anomaly_auto_high_funding_pct = (document.getElementById('anomalyAutoHighFundingPct')?.value ?? '0.15').toString().trim() || '0.15';
       payload.anomaly_auto_high_funding_streak = (document.getElementById('anomalyAutoHighFundingStreak')?.value ?? '3').toString().trim() || '3';
