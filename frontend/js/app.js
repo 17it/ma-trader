@@ -2318,7 +2318,7 @@ const AppController = (() => {
     if (pnlEl) {
       const tp = Number(data.total_pnl || 0);
       pnlEl.textContent = `净盈亏 ${tp >= 0 ? '+' : ''}${tp.toFixed(2)} U`;
-      pnlEl.className = `small fw-semibold ${tp >= 0 ? 'text-success' : 'text-danger'}`;
+      pnlEl.className = `anomaly-total-pnl-pill ${tp >= 0 ? 'is-profit' : 'is-loss'}`;
     }
     if (wrEl) {
       wrEl.textContent = `胜率 ${Number(data.win_rate || 0).toFixed(1)}% (${data.win_count ?? 0}/${data.closed_count ?? 0})`;
@@ -2359,8 +2359,11 @@ const AppController = (() => {
         statusBadge = `<span class="badge bg-secondary-subtle text-secondary">${_escapeHtml(rl)}</span>`;
       }
       const totalPnl = Number(t.total_pnl || 0);
-      const pnlCls = totalPnl >= 0 ? 'text-success' : 'text-danger';
+      const isProfit = totalPnl >= 0;
+      const pnlCls = isProfit ? 'text-success' : 'text-danger';
+      const pnlStateCls = isProfit ? 'is-profit' : 'is-loss';
       const curOrExit = t.status === 'closed' ? t.exit_price : t.last_price;
+      const priceDiffCls = Number(curOrExit || 0) >= Number(t.entry_price || 0) ? 'text-success' : 'text-danger';
       const volStr = t.vol_ratio != null ? `${Number(t.vol_ratio).toFixed(1)}x` : '—';
       const ampStr = t.pre_24h_amp_pct != null ? `${Number(t.pre_24h_amp_pct).toFixed(1)}%` : '—';
       const actionBtn = t.status !== 'closed'
@@ -2389,8 +2392,8 @@ const AppController = (() => {
           <td class="py-2 fw-semibold">${_escapeHtml(t.symbol)}</td>
           <td class="py-2">${statusBadge}</td>
           <td class="py-2 font-monospace small">
-            <div>开 ${_fmtAnomalyPrice(t.entry_price)}</div>
-            <div class="text-secondary" style="font-size:11px;">${t.status === 'closed' ? '平' : '现'} ${_fmtAnomalyPrice(curOrExit)} (峰 ${_fmtAnomalyPrice(t.peak_price)})</div>
+            <div class="text-secondary" style="font-size:11px;">开 ${_fmtAnomalyPrice(t.entry_price)} · 峰 ${_fmtAnomalyPrice(t.peak_price)}</div>
+            <div class="anomaly-live-price ${priceDiffCls}">${t.status === 'closed' ? '平' : '现'} ${_fmtAnomalyPrice(curOrExit)}</div>
           </td>
           <td class="py-2 font-monospace small">
             <div class="text-danger">SL ${_fmtAnomalyPrice(t.stop_loss_price)}</div>
@@ -2404,9 +2407,9 @@ const AppController = (() => {
             <div>落袋 ${Number(t.tp_half_pnl || 0) >= 0 ? '+' : ''}${Number(t.tp_half_pnl || 0).toFixed(2)}U | 浮 ${Number(t.unrealized_pnl || 0) >= 0 ? '+' : ''}${Number(t.unrealized_pnl || 0).toFixed(2)}U</div>
             <div class="text-secondary" style="font-size:11px;">费率 ${fundingDisplay} (连高${Number(t.high_funding_streak || 0)}次)</div>
           </td>
-          <td class="py-2 font-monospace fw-semibold ${pnlCls}">
-            <div>${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} U</div>
-            <div style="font-size:11px;">${Number(t.roi_notional_pct || 0) >= 0 ? '+' : ''}${Number(t.roi_notional_pct || 0).toFixed(1)}%</div>
+          <td class="py-2 font-monospace ${pnlCls}">
+            <div class="anomaly-row-pnl-main">${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} U</div>
+            <span class="anomaly-row-pnl-pct ${pnlStateCls}">${Number(t.roi_notional_pct || 0) >= 0 ? '+' : ''}${Number(t.roi_notional_pct || 0).toFixed(1)}%</span>
           </td>
           <td class="pe-3 py-2">${actionBtn}</td>
         </tr>
@@ -2420,9 +2423,9 @@ const AppController = (() => {
               ${statusBadge}
             </div>
             <div class="d-flex align-items-center gap-2">
-              <div class="text-end font-monospace fw-bold ${pnlCls}">
-                <div>${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} U</div>
-                <div style="font-size:11px;">${Number(t.roi_notional_pct || 0) >= 0 ? '+' : ''}${Number(t.roi_notional_pct || 0).toFixed(1)}%</div>
+              <div class="text-end font-monospace ${pnlCls}">
+                <div class="anomaly-row-pnl-main">${totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)} U</div>
+                <span class="anomaly-row-pnl-pct ${pnlStateCls}">${Number(t.roi_notional_pct || 0) >= 0 ? '+' : ''}${Number(t.roi_notional_pct || 0).toFixed(1)}%</span>
               </div>
               ${t.status !== 'closed' ? actionBtn : ''}
             </div>
@@ -2430,8 +2433,8 @@ const AppController = (() => {
           <div class="anomaly-mobile-grid">
             <div class="anomaly-mobile-kv">
               <div class="anomaly-mobile-k">开仓 / ${t.status === 'closed' ? '平仓' : '现价'}</div>
-              <div class="anomaly-mobile-v">${_fmtAnomalyPrice(t.entry_price)} → ${_fmtAnomalyPrice(curOrExit)}</div>
-              <div class="text-secondary font-monospace" style="font-size:11px;">峰值 ${_fmtAnomalyPrice(t.peak_price)}</div>
+              <div class="anomaly-live-price font-monospace ${priceDiffCls}">${t.status === 'closed' ? '平' : '现'} ${_fmtAnomalyPrice(curOrExit)}</div>
+              <div class="text-secondary font-monospace" style="font-size:11px;">开 ${_fmtAnomalyPrice(t.entry_price)} · 峰 ${_fmtAnomalyPrice(t.peak_price)}</div>
             </div>
             <div class="anomaly-mobile-kv">
               <div class="anomaly-mobile-k">止损 / 翻倍出半</div>

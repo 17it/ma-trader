@@ -1345,6 +1345,56 @@ hr {
   font-size: 11px;
   color: var(--text-secondary);
 }
+
+/* ─── Anomaly Auto-Trader Prominent Metrics ─── */
+.anomaly-total-pnl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+.anomaly-total-pnl-pill.is-profit {
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.13);
+  border: 1px solid rgba(22, 163, 74, 0.35);
+}
+.anomaly-total-pnl-pill.is-loss {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.12);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+}
+.anomaly-live-price {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
+}
+.anomaly-row-pnl-main {
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.25;
+  letter-spacing: 0.1px;
+}
+.anomaly-row-pnl-pct {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.anomaly-row-pnl-pct.is-profit {
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.12);
+}
+.anomaly-row-pnl-pct.is-loss {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.12);
+}
 .settings-section-box .form-label {
   margin-bottom: 3px;
   color: var(--text-regular);
