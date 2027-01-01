@@ -136,6 +136,8 @@ ANOMALY_AUTO_SCOPED_KEYS = (
     "anomaly_auto_instant_be_peak_pct",
     "anomaly_auto_profit_lock_peak_pct",
     "anomaly_auto_profit_lock_sl_pct",
+    "anomaly_auto_blowoff_protect_enabled",
+    "anomaly_auto_blowoff_min_gain_pct",
 )
 
 PAPER_ALPHA_SCOPED_KEYS = (

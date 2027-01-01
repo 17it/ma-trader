@@ -524,6 +524,16 @@
                         <label class="form-label" style="font-size:11px">锁利止损位 (%)</label>
                         <input type="number" class="form-control form-control-sm" id="anomalyAutoProfitLockSlPct" min="1" max="200" step="1" value="15" />
                       </div>
+                      <div class="col-8 d-flex align-items-end">
+                        <div class="form-check form-switch mb-1">
+                          <input class="form-check-input" type="checkbox" role="switch" id="anomalyAutoBlowoffProtectEnabled" checked />
+                          <label class="form-check-label small" for="anomalyAutoBlowoffProtectEnabled">衰竭做空信号联动出半护盈（动作A）</label>
+                        </div>
+                      </div>
+                      <div class="col-4">
+                        <label class="form-label" style="font-size:11px">联动最小浮盈 (%)</label>
+                        <input type="number" class="form-control form-control-sm" id="anomalyAutoBlowoffMinGainPct" min="1" max="200" step="1" value="10" />
+                      </div>
                       <div class="col-6" id="anomalySubKeyGroup">
                         <label class="form-label" style="font-size:11px">子账户 API Key <span class="badge bg-warning-subtle text-warning border border-warning-subtle ms-1" style="font-size:9px">实盘专用</span></label>
                         <input type="password" class="form-control form-control-sm" id="anomalySubBinanceKey" placeholder="仅实盘需填独立子账户 Key" autocomplete="off" />
@@ -580,7 +590,7 @@
                       </div>
                       <div class="col-4">
                         <label class="form-label" style="font-size:11px">费率下限 (%)</label>
-                        <input type="number" class="form-control form-control-sm" id="squeezePaperMaxNegFundingPct" min="-5" max="0" step="0.05" value="-1.20" />
+                        <input type="number" class="form-control form-control-sm" id="squeezePaperMaxNegFundingPct" min="-5" max="0" step="0.05" value="-0.80" />
                       </div>
                       <div class="col-6">
                         <label class="form-label" style="font-size:11px">最小24h成交额 (万U)</label>

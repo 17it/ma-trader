@@ -84,6 +84,8 @@ ALLOWED_SETTING_KEYS = {
     "anomaly_auto_instant_be_peak_pct",
     "anomaly_auto_profit_lock_peak_pct",
     "anomaly_auto_profit_lock_sl_pct",
+    "anomaly_auto_blowoff_protect_enabled",
+    "anomaly_auto_blowoff_min_gain_pct",
     "anomaly_sub_binance_key",
     "anomaly_sub_binance_secret",
     "squeeze_paper_enabled",
@@ -460,6 +462,16 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                 val = str(v_num)
             except ValueError:
                 raise HTTPException(status_code=400, detail="锁利止损位涨幅必须在 1% 到 200% 之间")
+        if k == "anomaly_auto_blowoff_protect_enabled":
+            val = "1" if val.lower() in {"1", "true", "yes", "on"} else "0"
+        if k == "anomaly_auto_blowoff_min_gain_pct" and val != "":
+            try:
+                v_num = float(val)
+                if v_num < 1 or v_num > 200:
+                    raise ValueError()
+                val = str(v_num)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="衰竭联动出半最小浮盈必须在 1% 到 200% 之间")
         if k == "anomaly_window_minutes" and val != "":
             try:
                 w_num = int(float(val))

@@ -110,6 +110,219 @@ class AnomalyAutoTrader:
     def register_ws_callback(self, callback: Any) -> None:
         self._ws_callback = callback
 
+    async def on_blowoff_signal(self, signal: dict) -> List[dict]:
+        """
+        Action A profit protection: when the Blow-Off Short scanner detects confirmed right-side
+        exhaustion on a symbol, take 50% profit on any matching open AnomalyTrade currently in
+        profit (>= blowoff_min_gain_pct, default 10%), move SL to breakeven/locked level, and
+        let the remaining 50% trail for multi-baggers.
+        """
+        if not isinstance(signal, dict):
+            return []
+        sym = str(signal.get("symbol") or "").upper().strip()
+        sig_price = float(signal.get("price") or 0.0)
+        sig_note = str(signal.get("note") or "右侧衰竭确认")
+        if not sym or sig_price <= 0:
+            return []
+
+        def _find_open_trades() -> List[Tuple[int, str]]:
+            s = SessionLocal()
+            try:
+                rows = (
+                    s.query(AnomalyTrade)
+                    .filter(
+                        AnomalyTrade.symbol == sym,
+                        AnomalyTrade.status == "open",
+                        AnomalyTrade.tp_half_done.is_(False),
+                    )
+                    .all()
+                )
+                return [(int(r.id), str(r.mode or "paper")) for r in rows]
+            finally:
+                s.close()
+
+        targets = await asyncio.to_thread(_find_open_trades)
+        if not targets:
+            return []
+
+        acted: List[dict] = []
+        touched_modes = set()
+
+        for trade_id, mode in targets:
+            cfg = self._read_settings(mode)
+            if not cfg.get("blowoff_protect_enabled", True):
+                continue
+            min_gain = float(cfg.get("blowoff_min_gain_pct", 10.0) or 10.0)
+            lock = self._trade_locks.setdefault(trade_id, asyncio.Lock())
+            async with lock:
+                if mode == "paper":
+                    ev = await asyncio.to_thread(
+                        self._execute_blowoff_half_tp_paper_sync, trade_id, sig_price, min_gain, sig_note
+                    )
+                else:
+                    ev = await asyncio.to_thread(
+                        self._execute_blowoff_half_tp_live_sync, trade_id, sig_price, min_gain, cfg, sig_note
+                    )
+                if ev:
+                    acted.append(ev)
+                    touched_modes.add(mode)
+                    t = ev["trade"]
+                    wx_sym = _format_neutral_symbol(sym)
+                    tg_msg = (
+                        f"⚡ *异动单触发衰竭联动 · 已止盈出半 ({mode.upper()})*\n"
+                        f"币种: `{sym}` (#{trade_id}) | 成交价: `{_fmt_price(t['last_price'])}`\n"
+                        f"先落袋利润: `{t['tp_half_pnl']:+.2f} U` | 止损已抬至 `{_fmt_price(t['stop_loss_price'])}`\n"
+                        f"触发信号: {sig_note}\n"
+                        f"剩余半仓已转入追踪止盈，继续博大妖币"
+                    )
+                    await self._send_notice(
+                        cfg, tg_msg, f"异动衰竭联动出半: {wx_sym}", tg_msg.replace("*", "").replace("`", "")
+                    )
+
+        for m in touched_modes:
+            await self.broadcast_snapshot(m)
+        return acted
+
+    def _execute_blowoff_half_tp_paper_sync(
+        self, trade_id: int, price: float, min_gain_pct: float, sig_note: str
+    ) -> Optional[dict]:
+        session = SessionLocal()
+        try:
+            t = session.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+            if not t or t.status != "open" or t.tp_half_done:
+                return None
+            entry = float(t.entry_price or 0.0)
+            if entry <= 0:
+                return None
+            gain_pct = (price / entry - 1.0) * 100.0
+            if gain_pct < min_gain_pct:
+                return None
+            now_utc = datetime.now(timezone.utc)
+            if price > float(t.peak_price or 0.0):
+                t.peak_price = price
+                t.peak_time = now_utc
+            t.last_price = price
+            half_qty = float(t.remaining_qty) * 0.5
+            close_fee = half_qty * price * TAKER_FEE_RATE
+            half_gross = half_qty * (price - entry)
+            half_net = half_gross - close_fee
+            t.fee_paid = float(t.fee_paid or 0.0) + close_fee
+            t.tp_half_done = True
+            t.tp_half_time = now_utc
+            t.tp_half_pnl = half_net
+            t.realized_pnl = float(t.realized_pnl or 0.0) + half_net
+            t.remaining_qty = max(0.0, float(t.remaining_qty) - half_qty)
+            t.unrealized_pnl = t.remaining_qty * (price - entry)
+            t.status = "half_closed"
+            t.stop_loss_price = max(float(t.stop_loss_price or 0.0), entry * 1.005)
+            t.breakeven_armed = True
+            session.commit()
+            serialized = self.serialize_trade(t)
+            record_operation_log(
+                log_type="anomaly_blowoff_tp_half",
+                title=f"{t.symbol} 异动单衰竭联动出半",
+                message=(
+                    f"#{t.id} 收到右侧衰竭信号({sig_note})，在 {_fmt_price(price)} (+{gain_pct:.1f}%) "
+                    f"止盈平半仓落袋 {half_net:+.2f} U，剩余半仓保本追踪"
+                ),
+                level="success",
+                symbol=t.symbol,
+                mode="paper",
+            )
+            return {"type": "blowoff_tp_half", "trade": serialized}
+        except Exception as exc:
+            session.rollback()
+            logger.warning("[ANOMALY_AUTO] Blowoff half-TP (paper) failed for #%d: %s", trade_id, exc)
+            return None
+        finally:
+            session.close()
+
+    def _execute_blowoff_half_tp_live_sync(
+        self, trade_id: int, price: float, min_gain_pct: float, cfg: dict, sig_note: str
+    ) -> Optional[dict]:
+        sub_exec = self._get_sub_executor(cfg)
+        if sub_exec is None:
+            return None
+        session = SessionLocal()
+        try:
+            t = session.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+            if not t or t.status != "open" or t.tp_half_done:
+                return None
+            entry = float(t.entry_price or 0.0)
+            if entry <= 0:
+                return None
+            gain_pct = (price / entry - 1.0) * 100.0
+            if gain_pct < min_gain_pct:
+                return None
+            be_sl = max(float(t.stop_loss_price or 0.0), entry * 1.005)
+            partial_req = {
+                "symbol": t.symbol,
+                "direction": "long",
+                "entry_price": entry,
+                "stop_loss": float(t.stop_loss_price),
+                "quantity": float(t.remaining_qty),
+                "is_paper": False,
+                "sl_order_id": t.sl_order_id,
+            }
+        finally:
+            session.close()
+
+        try:
+            part_res = sub_exec.partial_close_position(
+                partial_req, close_ratio=0.5, new_sl=be_sl, fallback_price=price
+            )
+        except Exception as exc:
+            logger.warning("[ANOMALY_AUTO] Blowoff half-TP (live) failed for #%d: %s", trade_id, exc)
+            return None
+
+        if not isinstance(part_res, dict) or part_res.get("unsplittable"):
+            return None
+
+        session2 = SessionLocal()
+        try:
+            t = session2.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+            if not t or t.status != "open":
+                return None
+            now_utc = datetime.now(timezone.utc)
+            fill_p = float(part_res.get("fill_price") or price)
+            closed_q = float(part_res.get("closed_qty") or (t.remaining_qty * 0.5))
+            rem_q = float(part_res.get("remaining_qty") or max(0.0, t.remaining_qty - closed_q))
+            close_fee = float(part_res.get("fee") or (closed_q * fill_p * TAKER_FEE_RATE))
+            half_net = closed_q * (fill_p - t.entry_price) - close_fee
+            t.last_price = fill_p
+            t.fee_paid = float(t.fee_paid or 0.0) + close_fee
+            t.tp_half_done = True
+            t.tp_half_time = now_utc
+            t.tp_half_pnl = half_net
+            t.realized_pnl = float(t.realized_pnl or 0.0) + half_net
+            t.remaining_qty = rem_q
+            t.unrealized_pnl = rem_q * (fill_p - t.entry_price)
+            t.status = "half_closed"
+            t.stop_loss_price = float(part_res.get("new_sl") or be_sl)
+            t.breakeven_armed = True
+            if part_res.get("sl_order_id"):
+                t.sl_order_id = str(part_res["sl_order_id"])
+            session2.commit()
+            serialized = self.serialize_trade(t)
+            record_operation_log(
+                log_type="anomaly_blowoff_tp_half",
+                title=f"{t.symbol} 异动实盘衰竭联动出半",
+                message=(
+                    f"#{t.id} 收到右侧衰竭信号({sig_note})，在 {_fmt_price(fill_p)} "
+                    f"止盈平半仓落袋 {half_net:+.2f} U，剩余半仓保本追踪"
+                ),
+                level="success",
+                symbol=t.symbol,
+                mode="live",
+            )
+            return {"type": "blowoff_tp_half", "trade": serialized}
+        except Exception as exc:
+            session2.rollback()
+            logger.error("[ANOMALY_AUTO] Persist blowoff half-TP (live) failed for #%d: %s", trade_id, exc)
+            return None
+        finally:
+            session2.close()
+
     def _build_snapshot_sync(self, mode: str, limit: int = 100) -> dict:
         cfg = self._read_settings(mode)
         session = SessionLocal()
@@ -273,6 +486,9 @@ class AnomalyAutoTrader:
             "instant_be_peak_pct": _num("anomaly_auto_instant_be_peak_pct", 30.0, 0.0, 500.0),
             "profit_lock_peak_pct": _num("anomaly_auto_profit_lock_peak_pct", 50.0, 0.0, 500.0),
             "profit_lock_sl_pct": _num("anomaly_auto_profit_lock_sl_pct", 15.0, 1.0, 200.0),
+            "blowoff_protect_enabled": str(raw.get("anomaly_auto_blowoff_protect_enabled", "1")).strip().lower()
+            not in {"0", "false", "no", "off"},
+            "blowoff_min_gain_pct": _num("anomaly_auto_blowoff_min_gain_pct", 10.0, 1.0, 200.0),
             "sub_binance_key": (raw_all.get("anomaly_sub_binance_key") or "").strip() if norm_env == "live" else "",
             "sub_binance_secret": (raw_all.get("anomaly_sub_binance_secret") or "").strip() if norm_env == "live" else "",
             "main_binance_key": (raw_all.get("binance_key") or "").strip() if norm_env == "live" else "",

@@ -193,6 +193,7 @@ async def lifespan(app: FastAPI):
         anomaly_monitor=anomaly_monitor,
         ws_callback=ws_manager.broadcast_threadsafe,
     )
+    paper_alpha_engine.register_blowoff_callback(anomaly_trader.on_blowoff_signal)
     paper_alpha_engine.start()
     app.state.anomaly_monitor = anomaly_monitor
     app.state.anomaly_trader = anomaly_trader

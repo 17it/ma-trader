@@ -430,6 +430,9 @@ const SettingsManager = (() => {
     aaSetVal('anomalyAutoInstantBePeakPct', 'anomaly_auto_instant_be_peak_pct', '30');
     aaSetVal('anomalyAutoProfitLockPeakPct', 'anomaly_auto_profit_lock_peak_pct', '50');
     aaSetVal('anomalyAutoProfitLockSlPct', 'anomaly_auto_profit_lock_sl_pct', '15');
+    const aaBoEnEl = document.getElementById('anomalyAutoBlowoffProtectEnabled');
+    if (aaBoEnEl) aaBoEnEl.checked = String(settings.anomaly_auto_blowoff_protect_enabled ?? '1') !== '0';
+    aaSetVal('anomalyAutoBlowoffMinGainPct', 'anomaly_auto_blowoff_min_gain_pct', '10');
     aaSetVal('anomalySubBinanceKey', 'anomaly_sub_binance_key', '');
     aaSetVal('anomalySubBinanceSecret', 'anomaly_sub_binance_secret', '');
 
@@ -443,7 +446,7 @@ const SettingsManager = (() => {
     aaSetVal('squeezePaperTpHalfPct', 'squeeze_paper_tp_half_pct', '15');
     aaSetVal('squeezePaperTrailDdPct', 'squeeze_paper_trail_dd_pct', '6');
     aaSetVal('squeezePaperMinNegFundingPct', 'squeeze_paper_min_neg_funding_pct', '-0.25');
-    aaSetVal('squeezePaperMaxNegFundingPct', 'squeeze_paper_max_neg_funding_pct', '-1.20');
+    aaSetVal('squeezePaperMaxNegFundingPct', 'squeeze_paper_max_neg_funding_pct', '-0.80');
     const sqVolEl = document.getElementById('squeezePaperMinVolWan');
     if (sqVolEl) sqVolEl.value = String(Math.round((parseFloat(settings.squeeze_paper_min_vol_usdt || '10000000') || 10000000) / 10000));
     aaSetVal('squeezePaperMinSettleMins', 'squeeze_paper_min_settle_mins', '15');
@@ -560,6 +563,8 @@ const SettingsManager = (() => {
       anomaly_auto_instant_be_peak_pct: (document.getElementById('anomalyAutoInstantBePeakPct')?.value ?? '30').toString().trim() || '30',
       anomaly_auto_profit_lock_peak_pct: (document.getElementById('anomalyAutoProfitLockPeakPct')?.value ?? '50').toString().trim() || '50',
       anomaly_auto_profit_lock_sl_pct: (document.getElementById('anomalyAutoProfitLockSlPct')?.value ?? '15').toString().trim() || '15',
+      anomaly_auto_blowoff_protect_enabled: document.getElementById('anomalyAutoBlowoffProtectEnabled')?.checked ? '1' : '0',
+      anomaly_auto_blowoff_min_gain_pct: (document.getElementById('anomalyAutoBlowoffMinGainPct')?.value ?? '10').toString().trim() || '10',
     };
     if (IS_DEMO) {
       payload.squeeze_paper_enabled = document.getElementById('squeezePaperEnabled')?.checked ? '1' : '0';

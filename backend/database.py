@@ -573,6 +573,8 @@ DEFAULT_SETTINGS = {
     "anomaly_auto_instant_be_peak_pct": "30",
     "anomaly_auto_profit_lock_peak_pct": "50",
     "anomaly_auto_profit_lock_sl_pct": "15",
+    "anomaly_auto_blowoff_protect_enabled": "1",
+    "anomaly_auto_blowoff_min_gain_pct": "10",
     "anomaly_sub_binance_key": "",
     "anomaly_sub_binance_secret": "",
     # Strategy 1 (Paper-only): Short Squeeze
@@ -584,7 +586,7 @@ DEFAULT_SETTINGS = {
     "squeeze_paper_trail_dd_pct": "6",
     "squeeze_paper_max_concurrent": "5",
     "squeeze_paper_min_neg_funding_pct": "-0.25",
-    "squeeze_paper_max_neg_funding_pct": "-1.20",
+    "squeeze_paper_max_neg_funding_pct": "-0.80",
     "squeeze_paper_min_vol_usdt": "10000000",
     "squeeze_paper_min_settle_mins": "15",
     # Strategy 2 (Paper-only): Blow-Off Short

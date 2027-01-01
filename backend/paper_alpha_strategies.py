@@ -106,6 +106,20 @@ class PaperAlphaEngine:
         self._signal_dedup: Dict[Tuple[str, str], Tuple[float, str]] = {}
         # Latest live scan summary per strategy
         self._last_scan_ts: Dict[str, float] = {"short_squeeze": 0.0, "blowoff_short": 0.0}
+        self._blowoff_callbacks: List[Any] = []
+
+    def register_blowoff_callback(self, callback: Any) -> None:
+        if callback and callback not in self._blowoff_callbacks:
+            self._blowoff_callbacks.append(callback)
+
+    async def _emit_blowoff_signal(self, payload: dict) -> None:
+        for cb in list(self._blowoff_callbacks):
+            try:
+                res = cb(payload)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                logger.warning(f"PaperAlphaEngine blowoff callback error: {exc}")
 
     def start(self) -> None:
         if self._running:
@@ -174,7 +188,7 @@ class PaperAlphaEngine:
                 "trail_dd_pct": max(1.0, min(40.0, _f("squeeze_paper_trail_dd_pct", 6.0))),
                 "max_concurrent": max(1, min(30, _i("squeeze_paper_max_concurrent", 5))),
                 "min_neg_funding_pct": _f("squeeze_paper_min_neg_funding_pct", -0.25),
-                "max_neg_funding_pct": _f("squeeze_paper_max_neg_funding_pct", -1.20),
+                "max_neg_funding_pct": _f("squeeze_paper_max_neg_funding_pct", -0.80),
                 "min_vol_usdt": max(0.0, _f("squeeze_paper_min_vol_usdt", 10_000_000.0)),
                 "min_settle_mins": max(0.0, _f("squeeze_paper_min_settle_mins", 15.0)),
             }
@@ -462,8 +476,8 @@ class PaperAlphaEngine:
                 )
                 continue
 
-            # Filter 3: Already over-extended 24h pump
-            if chg_24h > 45.0:
+            # Filter 3: Reject downtrend dumps (24h < -3%) and over-extended pumps (24h > +20%)
+            if chg_24h < -3.0:
                 await asyncio.to_thread(
                     self._record_signal_sync,
                     strategy="short_squeeze",
@@ -475,7 +489,22 @@ class PaperAlphaEngine:
                     change_24h_pct=chg_24h,
                     quote_vol_24h=qvol,
                     next_settle_mins=mins_to_settle,
-                    reason=f"24h已暴涨 +{chg_24h:.1f}% (> 45%)，不追高位接盘",
+                    reason=f"24h已下跌 {chg_24h:.1f}% (< -3%)，属阴跌主跌浪而非逼空，跳过",
+                )
+                continue
+            if chg_24h > 20.0:
+                await asyncio.to_thread(
+                    self._record_signal_sync,
+                    strategy="short_squeeze",
+                    symbol=sym,
+                    decision="filtered",
+                    price=price,
+                    funding_pct=fr_pct,
+                    basis_pct=basis_pct,
+                    change_24h_pct=chg_24h,
+                    quote_vol_24h=qvol,
+                    next_settle_mins=mins_to_settle,
+                    reason=f"24h已上涨 +{chg_24h:.1f}% (> +20%)，已错过逼空初期不追高",
                 )
                 continue
 
@@ -783,6 +812,23 @@ class PaperAlphaEngine:
                 )
                 continue
 
+            note = (
+                f"24h +{chg_24h:.1f}% | 峰值{_fmt_price(peak_val)}回撤{pullback_pct:.1f}% | "
+                f"费率{fr_pct:+.3f}% | {'量能衰减' if vol_fading else ''}{' OI撤退' if oi_retreating else ''}"
+            ).strip()
+
+            # Always notify linked listeners (e.g. AnomalyAutoTrader profit-protection Action A)
+            await self._emit_blowoff_signal({
+                "symbol": sym,
+                "price": price,
+                "peak_price": peak_val,
+                "pullback_pct": round(pullback_pct, 2),
+                "change_24h_pct": round(chg_24h, 2),
+                "funding_pct": round(fr_pct, 4),
+                "oi_change_pct": round(oi_change_pct, 2) if oi_change_pct is not None else None,
+                "note": note,
+            })
+
             if not cfg["enabled"]:
                 await asyncio.to_thread(
                     self._record_signal_sync,
@@ -807,11 +853,6 @@ class PaperAlphaEngine:
             hard_sl = min(peak_sl, cap_sl)
             if hard_sl <= price * 1.015:
                 hard_sl = price * (1.0 + min(cfg["sl_pct"], 8.0) / 100.0)
-
-            note = (
-                f"24h +{chg_24h:.1f}% | 峰值{_fmt_price(peak_val)}回撤{pullback_pct:.1f}% | "
-                f"费率{fr_pct:+.3f}% | {'量能衰减' if vol_fading else ''}{' OI撤退' if oi_retreating else ''}"
-            ).strip()
 
             opened, skip_reason = await self._try_open_trade(
                 strategy="blowoff_short",
@@ -1209,14 +1250,11 @@ class PaperAlphaEngine:
                 return _close_all("breakeven_stop" if trade.breakeven_armed else "stop_loss")
 
             # 2. Pre-Settlement Dump Protection for Strategy 1 (short_squeeze)
+            # Only close if already in profit >= +3%; never tighten SL to -3% on flat/red trades.
             if trade.strategy == "short_squeeze" and mins_to_settle is not None and 0.0 < mins_to_settle <= 4.0:
                 gain_pct = (price - trade.entry_price) / trade.entry_price * 100.0
                 if gain_pct >= 3.0:
                     return _close_all("pre_settlement_protect")
-                if not trade.breakeven_armed:
-                    tight_sl = price * 0.97
-                    if tight_sl > trade.stop_loss_price:
-                        trade.stop_loss_price = tight_sl
 
             # 3. TP-Half (+tp_half_pct% favorable move -> close 50% & move SL to breakeven)
             tp_hit = (
