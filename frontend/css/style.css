@@ -1427,3 +1427,6 @@ hr {
   border-top: 1px solid var(--border-light);
   margin-top: 4px;
 }
+#tradeKlineModal {
+  z-index: 1065;
+}

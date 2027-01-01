@@ -2843,11 +2843,11 @@ const AppController = (() => {
     const symUpper = String(symbol || '').toUpperCase();
     const modalTrades = [];
     items.forEach(t => {
-      if (!t || !t.symbol) return;
-      const isLong = t.direction === 'long';
+      if (!t || !t.symbol || !t.open_time) return;
       const tpDone = Boolean(t.tp_half_done && t.tp_half_time);
       const isClosed = t.status === 'closed' && Boolean(t.close_time);
       modalTrades.push({
+        id: t.id,
         symbol: t.symbol,
         direction: t.direction,
         open_time: t.open_time,
@@ -2855,17 +2855,20 @@ const AppController = (() => {
         close_time: isClosed ? t.close_time : (tpDone ? t.tp_half_time : null),
         exit_price: isClosed ? t.exit_price : (tpDone ? t.tp_half_price : null),
         pnl: isClosed ? t.realized_pnl : (tpDone ? t.tp_half_pnl : null),
+        pnl_pct: t.pnl_pct,
         close_reason: isClosed ? t.close_reason : (tpDone ? 'tp_half' : null),
       });
       if (tpDone && isClosed) {
         modalTrades.push({
+          id: `${t.id}-半`,
           symbol: t.symbol,
           direction: t.direction,
-          open_time: null,
-          entry_price: null,
+          open_time: t.open_time,
+          entry_price: t.entry_price,
           close_time: t.tp_half_time,
           exit_price: t.tp_half_price,
           pnl: t.tp_half_pnl,
+          pnl_pct: t.pnl_pct,
           close_reason: 'tp_half',
         });
       }
@@ -3199,6 +3202,7 @@ const AppController = (() => {
       klineTf: '5m',
       getMode: () => APP_ENV,
       getTrades: () => state.anomalyTrades || [],
+      getLastData: () => state.anomalyTradesLastData || null,
       reload: () => loadAnomalyTrades(),
     },
     short_squeeze: {
@@ -3209,6 +3213,7 @@ const AppController = (() => {
       klineTf: '15m',
       getMode: () => 'paper',
       getTrades: () => _paState.short_squeeze?.trades || [],
+      getLastData: () => _paState.short_squeeze?.lastTradesData || null,
       reload: () => loadPaperAlphaTrades('short_squeeze'),
     },
     blowoff_short: {
@@ -3219,6 +3224,7 @@ const AppController = (() => {
       klineTf: '15m',
       getMode: () => 'paper',
       getTrades: () => _paState.blowoff_short?.trades || [],
+      getLastData: () => _paState.blowoff_short?.lastTradesData || null,
       reload: () => loadPaperAlphaTrades('blowoff_short'),
     },
   };
@@ -3294,13 +3300,25 @@ const AppController = (() => {
         const delBtn = e.target.closest('.btn-del-strat-archive');
         if (delBtn) {
           const aid = Number(delBtn.getAttribute('data-archive-id') || 0);
-          if (!aid || !confirm(`确定删除存档 #${aid} 及其包含的历史交易明细吗？`)) return;
-          const res = await fetch(`/api/strategy-archives/${aid}`, { method: 'DELETE' });
-          if (res.ok) {
-            const wrap = document.getElementById('stratArchiveDetailWrap');
-            if (wrap) wrap.style.display = 'none';
-            openStrategyArchivesModal(_activeArchiveScope);
-            refreshStrategyArchiveCount(_activeArchiveScope);
+          const cfg = _STRAT_ARCHIVE_CFG[_activeArchiveScope];
+          if (!aid || !cfg || !confirm(`确定删除存档 #${aid} 及其包含的历史交易明细吗？`)) return;
+          delBtn.disabled = true;
+          try {
+            const url = `/api/strategy-archives/${aid}?scope=${encodeURIComponent(_activeArchiveScope)}&mode=${encodeURIComponent(cfg.getMode())}&confirm=true`;
+            const res = await fetch(url, { method: 'DELETE' });
+            if (res.ok) {
+              const wrap = document.getElementById('stratArchiveDetailWrap');
+              if (wrap) wrap.style.display = 'none';
+              openStrategyArchivesModal(_activeArchiveScope);
+              refreshStrategyArchiveCount(_activeArchiveScope);
+            } else {
+              const err = await res.json().catch(() => ({}));
+              alert('❌ 删除存档失败：' + (err.detail || `HTTP ${res.status}`));
+            }
+          } catch (err) {
+            alert('❌ 删除存档请求异常：' + (err.message || err));
+          } finally {
+            delBtn.disabled = false;
           }
         }
       });
@@ -3338,21 +3356,29 @@ const AppController = (() => {
     _activeArchiveScope = scope;
     const cfg = _STRAT_ARCHIVE_CFG[scope];
     if (!cfg) return;
-    const closed = (cfg.getTrades() || []).filter(t => t.status === 'closed');
-    const pnl = closed.reduce((acc, t) => acc + Number(t.realized_pnl || 0), 0);
+    const titleInput = document.getElementById('stratArchiveTitleInput');
+    if (titleInput) titleInput.value = '';
+    const snap = cfg.getLastData ? cfg.getLastData() : null;
+    const closedCount = snap && snap.closed_count !== undefined
+      ? Number(snap.closed_count || 0)
+      : (cfg.getTrades() || []).filter(t => t.status === 'closed').length;
     const titleEl = document.getElementById('stratArchiveConfirmTitle');
     const sumEl = document.getElementById('stratArchiveConfirmSummary');
     const btnConfirm = document.getElementById('btnConfirmStratArchive');
     if (titleEl) titleEl.textContent = `${cfg.label} · 存档确认`;
-    if (closed.length === 0) {
+    if (closedCount === 0) {
       if (sumEl) sumEl.innerHTML = '<div class="alert alert-warning py-2 mb-0">当前没有可归档的「已平仓」记录（持仓中的记录会保留在当前列表）。</div>';
       if (btnConfirm) btnConfirm.disabled = true;
     } else {
-      const wins = closed.filter(t => Number(t.realized_pnl || 0) > 0).length;
-      const wr = (wins / closed.length * 100).toFixed(1);
-      const cls = pnl >= 0 ? 'text-success' : 'text-danger';
+      const wr = snap && snap.win_rate !== undefined
+        ? Number(snap.win_rate || 0).toFixed(1)
+        : '0.0';
+      const realized = snap && snap.realized_pnl !== undefined
+        ? Number(snap.realized_pnl || 0)
+        : (cfg.getTrades() || []).filter(t => t.status === 'closed').reduce((acc, t) => acc + Number(t.realized_pnl || 0), 0);
+      const cls = realized >= 0 ? 'text-success' : 'text-danger';
       if (sumEl) {
-        sumEl.innerHTML = `即将归档 <strong>${closed.length}</strong> 笔已平仓记录 · 胜率 <strong>${wr}%</strong> · 累计净盈亏 <strong class="${cls}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} U</strong>`;
+        sumEl.innerHTML = `即将归档 <strong>${closedCount}</strong> 笔已平仓记录 · 胜率 <strong>${wr}%</strong> · 已实现盈亏 <strong class="${cls}">${realized >= 0 ? '+' : ''}${realized.toFixed(2)} U</strong>`;
       }
       if (btnConfirm) btnConfirm.disabled = false;
     }
@@ -3419,7 +3445,9 @@ const AppController = (() => {
     if (wrap) wrap.style.display = '';
     if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="text-center text-secondary py-3">加载明细...</td></tr>';
     try {
-      const res = await fetch(`/api/strategy-archives/${archiveId}`);
+      const cfg = _STRAT_ARCHIVE_CFG[_activeArchiveScope];
+      const q = cfg ? `?scope=${encodeURIComponent(_activeArchiveScope)}&mode=${encodeURIComponent(cfg.getMode())}` : '';
+      const res = await fetch(`/api/strategy-archives/${archiveId}${q}`);
       if (!res.ok) return;
       const data = await res.json();
       _activeArchiveDetailTrades = Array.isArray(data.trades) ? data.trades : [];

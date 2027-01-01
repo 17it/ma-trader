@@ -92,6 +92,7 @@ class PaperAlphaEngine:
         self._scan_task: Optional[asyncio.Task] = None
         self._monitor_task: Optional[asyncio.Task] = None
         self._entry_lock = asyncio.Lock()
+        self._trade_locks: Dict[int, asyncio.Lock] = {}
         self._http_sem = asyncio.Semaphore(_HTTP_CONCURRENCY)
 
         # Cached market snapshots from the 60s scanner
@@ -1114,10 +1115,15 @@ class PaperAlphaEngine:
                     if nft > now_ms:
                         mins_to_settle = (nft - now_ms) / 60000.0
 
-            event_msg = await asyncio.to_thread(
-                self._step_trade_sync, tid, price, cfg, funding_events, mins_to_settle
-            )
+            lock = self._trade_locks.setdefault(tid, asyncio.Lock())
+            async with lock:
+                event_msg = await asyncio.to_thread(
+                    self._step_trade_sync, tid, price, cfg, funding_events, mins_to_settle
+                )
             if event_msg:
+                if "模拟平仓" in event_msg:
+                    self._trade_locks.pop(tid, None)
+                    self._last_funding_check.pop(tid, None)
                 await self._notify_paper_tg(cfg, event_msg)
 
         for strat in touched_strategies:
@@ -1335,8 +1341,12 @@ class PaperAlphaEngine:
 
         cfg = self._read_settings(strat)
         price = await self._fetch_live_price(sym, cfg["proxy"])
-        closed = await asyncio.to_thread(self._manual_close_sync, trade_id, price)
+        lock = self._trade_locks.setdefault(trade_id, asyncio.Lock())
+        async with lock:
+            closed = await asyncio.to_thread(self._manual_close_sync, trade_id, price)
         if closed:
+            self._trade_locks.pop(trade_id, None)
+            self._last_funding_check.pop(trade_id, None)
             await self.broadcast_snapshot(strat)
         return closed
 

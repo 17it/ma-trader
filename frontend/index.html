@@ -24,7 +24,7 @@
   <!-- FontAwesome 6 -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha384-PPIZEGYM1v8zp5Py7UjFb79S58UeqCL9pYVnVPURKEqvioPROaVAJKKLzvH2rDnI" crossorigin="anonymous" />
   <!-- Custom Element-UI themed styles -->
-  <link rel="stylesheet" href="css/style.css?v=20261208_1" />
+  <link rel="stylesheet" href="css/style.css?v=20270101_1" />
 </head>
 <body>
 
@@ -2434,88 +2434,6 @@
   </div>
 </div>
 
-<!-- ══════════ MODAL: TRADE / BACKTEST K-LINE BUY/SELL VIEWER ══════════ -->
-<div class="modal fade" id="tradeKlineModal" tabindex="-1">
-  <div class="modal-dialog modal-dialog-centered modal-xl" style="max-width:94vw;">
-    <div class="modal-content card-dark shadow-lg">
-      <div class="modal-header py-2 d-flex flex-wrap align-items-center justify-content-between gap-2">
-        <div class="d-flex flex-wrap align-items-center gap-2">
-          <h6 class="modal-title fs-6 mb-0 d-flex align-items-center gap-2">
-            <i class="fa-solid fa-chart-line text-info"></i><span id="klineModalTitle">K线买卖点复盘</span>
-          </h6>
-          <span class="badge ms-1" style="background:#16c784;color:#fff;font-size:11px;">B 买入(开多/平空)</span>
-          <span class="badge" style="background:#f6465d;color:#fff;font-size:11px;">S 卖出(开空/平多)</span>
-          <span class="small text-secondary ms-1 d-none d-md-inline">
-            <span style="color:#f0b90b;font-weight:600;">━ MA7</span>
-            <span class="ms-2" style="color:#ec4899;font-weight:600;">━ MA25</span>
-            <span class="ms-2" style="color:#9b6dd6;font-weight:600;">━ MA60</span>
-          </span>
-        </div>
-        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-      </div>
-      <div class="modal-body p-2">
-        <!-- Toolbar: Symbol + Timeframe + Trade Quick Jumper -->
-        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 px-2 py-1 mb-2 rounded border border-secondary-subtle bg-body-tertiary">
-          <div class="d-flex flex-wrap align-items-center gap-2">
-            <select class="form-select form-select-sm w-auto py-0 px-2" id="klineModalSymbol" style="height:26px;font-size:12px;"></select>
-            <div class="btn-group btn-group-sm" id="klineModalTfBtns" role="group">
-              <button type="button" class="btn btn-xs btn-primary active" data-km-tf="1m">1m</button>
-              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="5m">5m</button>
-              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="15m">15m</button>
-              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="1h">1h</button>
-              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="4h">4h</button>
-            </div>
-            <span class="small text-secondary" id="klineModalStatsHint"></span>
-          </div>
-          <div class="d-flex flex-wrap align-items-center gap-1">
-            <button type="button" class="btn btn-xs btn-outline-secondary" id="btnKmPrevTrade" title="定位到上一笔交易">
-              <i class="fa-solid fa-chevron-left"></i> 上一笔
-            </button>
-            <select class="form-select form-select-sm w-auto py-0 px-2" id="klineModalTradeSelect" style="height:26px;font-size:12px;max-width:260px;">
-              <option value="-1">全部买卖点</option>
-            </select>
-            <button type="button" class="btn btn-xs btn-outline-secondary" id="btnKmNextTrade" title="定位到下一笔交易">
-              下一笔 <i class="fa-solid fa-chevron-right"></i>
-            </button>
-            <button type="button" class="btn btn-xs btn-outline-secondary ms-1" id="btnKmResetZoom" title="恢复最新全局视图">
-              <i class="fa-solid fa-expand"></i>
-            </button>
-          </div>
-        </div>
-
-        <!-- Chart Canvas Area -->
-        <div class="position-relative border border-secondary-subtle rounded overflow-hidden">
-          <div id="klineModalLoading" class="position-absolute top-0 start-0 w-100 h-100 d-none align-items-center justify-content-center" style="z-index:10;background:rgba(13,17,23,0.72);"></div>
-          <div id="klineModalHud" class="position-absolute top-0 start-0 px-2 py-1 small" style="z-index:6;pointer-events:none;font-size:11px;line-height:1.45;max-width:75%;"></div>
-          <div id="klineModalMainChart" style="width:100%;height:520px;overscroll-behavior:none;touch-action:none;"></div>
-          <div id="klineModalVolChart" class="d-none"></div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- ═══════════════════ STRATEGY ILLUSTRATED GUIDE MODAL ═══════════════════ -->
-<div class="modal fade" id="strategyDetailModal" tabindex="-1" aria-labelledby="strategyDetailModalTitle" aria-hidden="true">
-  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
-    <div class="modal-content card-dark shadow-lg">
-      <div class="modal-header py-2">
-        <h6 class="modal-title fs-6 d-flex align-items-center gap-2" id="strategyDetailModalTitle">
-          <i class="fa-solid fa-compass-drafting text-primary"></i>
-          <span>量化交易策略机制图文全解</span>
-          <span class="small text-secondary fw-normal d-none d-sm-inline">（与最新实盘/回测引擎代码实时对齐）</span>
-        </h6>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
-      </div>
-      <div class="modal-body p-3" id="strategyDetailModalBody"></div>
-      <div class="modal-footer py-2 justify-content-between">
-        <span class="small text-secondary"><i class="fa-regular fa-lightbulb me-1 text-warning"></i>提示：点击弹框顶部胶囊按钮可直接横向切换对比四个策略</span>
-        <button type="button" class="btn btn-secondary btn-sm px-3" data-bs-dismiss="modal">关闭</button>
-      </div>
-    </div>
-  </div>
-</div>
-
 <!-- ═══════════════════ STRATEGY ARCHIVE CONFIRM MODAL ═══════════════════ -->
 <div class="modal fade" id="strategyArchiveConfirmModal" tabindex="-1">
   <div class="modal-dialog modal-dialog-centered">
@@ -2611,6 +2529,88 @@
   </div>
 </div>
 
+<!-- ══════════ MODAL: TRADE / BACKTEST K-LINE BUY/SELL VIEWER ══════════ -->
+<div class="modal fade" id="tradeKlineModal" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered modal-xl" style="max-width:94vw;">
+    <div class="modal-content card-dark shadow-lg">
+      <div class="modal-header py-2 d-flex flex-wrap align-items-center justify-content-between gap-2">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <h6 class="modal-title fs-6 mb-0 d-flex align-items-center gap-2">
+            <i class="fa-solid fa-chart-line text-info"></i><span id="klineModalTitle">K线买卖点复盘</span>
+          </h6>
+          <span class="badge ms-1" style="background:#16c784;color:#fff;font-size:11px;">B 买入(开多/平空)</span>
+          <span class="badge" style="background:#f6465d;color:#fff;font-size:11px;">S 卖出(开空/平多)</span>
+          <span class="small text-secondary ms-1 d-none d-md-inline">
+            <span style="color:#f0b90b;font-weight:600;">━ MA7</span>
+            <span class="ms-2" style="color:#ec4899;font-weight:600;">━ MA25</span>
+            <span class="ms-2" style="color:#9b6dd6;font-weight:600;">━ MA60</span>
+          </span>
+        </div>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body p-2">
+        <!-- Toolbar: Symbol + Timeframe + Trade Quick Jumper -->
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 px-2 py-1 mb-2 rounded border border-secondary-subtle bg-body-tertiary">
+          <div class="d-flex flex-wrap align-items-center gap-2">
+            <select class="form-select form-select-sm w-auto py-0 px-2" id="klineModalSymbol" style="height:26px;font-size:12px;"></select>
+            <div class="btn-group btn-group-sm" id="klineModalTfBtns" role="group">
+              <button type="button" class="btn btn-xs btn-primary active" data-km-tf="1m">1m</button>
+              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="5m">5m</button>
+              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="15m">15m</button>
+              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="1h">1h</button>
+              <button type="button" class="btn btn-xs btn-outline-secondary" data-km-tf="4h">4h</button>
+            </div>
+            <span class="small text-secondary" id="klineModalStatsHint"></span>
+          </div>
+          <div class="d-flex flex-wrap align-items-center gap-1">
+            <button type="button" class="btn btn-xs btn-outline-secondary" id="btnKmPrevTrade" title="定位到上一笔交易">
+              <i class="fa-solid fa-chevron-left"></i> 上一笔
+            </button>
+            <select class="form-select form-select-sm w-auto py-0 px-2" id="klineModalTradeSelect" style="height:26px;font-size:12px;max-width:260px;">
+              <option value="-1">全部买卖点</option>
+            </select>
+            <button type="button" class="btn btn-xs btn-outline-secondary" id="btnKmNextTrade" title="定位到下一笔交易">
+              下一笔 <i class="fa-solid fa-chevron-right"></i>
+            </button>
+            <button type="button" class="btn btn-xs btn-outline-secondary ms-1" id="btnKmResetZoom" title="恢复最新全局视图">
+              <i class="fa-solid fa-expand"></i>
+            </button>
+          </div>
+        </div>
+
+        <!-- Chart Canvas Area -->
+        <div class="position-relative border border-secondary-subtle rounded overflow-hidden">
+          <div id="klineModalLoading" class="position-absolute top-0 start-0 w-100 h-100 d-none align-items-center justify-content-center" style="z-index:10;background:rgba(13,17,23,0.72);"></div>
+          <div id="klineModalHud" class="position-absolute top-0 start-0 px-2 py-1 small" style="z-index:6;pointer-events:none;font-size:11px;line-height:1.45;max-width:75%;"></div>
+          <div id="klineModalMainChart" style="width:100%;height:520px;overscroll-behavior:none;touch-action:none;"></div>
+          <div id="klineModalVolChart" class="d-none"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════════ STRATEGY ILLUSTRATED GUIDE MODAL ═══════════════════ -->
+<div class="modal fade" id="strategyDetailModal" tabindex="-1" aria-labelledby="strategyDetailModalTitle" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content card-dark shadow-lg">
+      <div class="modal-header py-2">
+        <h6 class="modal-title fs-6 d-flex align-items-center gap-2" id="strategyDetailModalTitle">
+          <i class="fa-solid fa-compass-drafting text-primary"></i>
+          <span>量化交易策略机制图文全解</span>
+          <span class="small text-secondary fw-normal d-none d-sm-inline">（与最新实盘/回测引擎代码实时对齐）</span>
+        </h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body p-3" id="strategyDetailModalBody"></div>
+      <div class="modal-footer py-2 justify-content-between">
+        <span class="small text-secondary"><i class="fa-regular fa-lightbulb me-1 text-warning"></i>提示：点击弹框顶部胶囊按钮可直接横向切换对比四个策略</span>
+        <button type="button" class="btn btn-secondary btn-sm px-3" data-bs-dismiss="modal">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Scripts -->
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js" integrity="sha384-o5uz97et3bErHvpKfD4Jz4n0JfhJDWABFuF4NP+iEEDxE1VwMWJ19QGR0lqFZnr6" crossorigin="anonymous"></script>
@@ -2619,7 +2619,7 @@
 <script src="js/chart.js?v=20261201_1"></script>
 <script src="js/settings.js?v=20270101_1"></script>
 <script src="js/backtest.js?v=20261207_1"></script>
-<script src="js/app.js?v=20270101_1"></script>
+<script src="js/app.js?v=20270101_2"></script>
 <script src="js/strategy-guide.js?v=20261207_1"></script>
 </body>
 </html>

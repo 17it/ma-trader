@@ -2348,13 +2348,22 @@ async def create_strategy_archive(
 
 
 @router.get("/strategy-archives/{archive_id}")
-def get_strategy_archive_detail(archive_id: int, db: Session = Depends(get_db)):
+def get_strategy_archive_detail(
+    archive_id: int,
+    scope: Optional[str] = Query(None, pattern="^(anomaly|short_squeeze|blowoff_short)$"),
+    mode: Optional[str] = Query(None, pattern="^(paper|live)$"),
+    db: Session = Depends(get_db),
+):
     from anomaly_trader import AnomalyAutoTrader
     from paper_alpha_strategies import PaperAlphaEngine
 
     batch = db.query(StrategyTradeArchive).filter(StrategyTradeArchive.id == archive_id).first()
     if batch is None:
         raise HTTPException(status_code=404, detail="未找到该存档记录")
+    if scope is not None and batch.scope != scope:
+        raise HTTPException(status_code=403, detail="禁止跨策略访问存档记录")
+    if mode is not None and batch.mode != mode:
+        raise HTTPException(status_code=403, detail="禁止跨环境访问存档记录（模拟盘/实盘不匹配）")
 
     if batch.scope == "anomaly":
         rows = (
@@ -2379,14 +2388,73 @@ def get_strategy_archive_detail(archive_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/strategy-archives/{archive_id}")
-def delete_strategy_archive(archive_id: int, db: Session = Depends(get_db)):
+def delete_strategy_archive(
+    archive_id: int,
+    request: Request,
+    scope: Optional[str] = Query(None, pattern="^(anomaly|short_squeeze|blowoff_short)$"),
+    mode: Optional[str] = Query(None, pattern="^(paper|live)$"),
+    confirm: bool = Query(False, description="二次确认标记，必须传 true 才执行删除"),
+    db: Session = Depends(get_db),
+):
+    if not confirm:
+        raise HTTPException(status_code=400, detail="删除存档需二次确认（confirm=true）")
     batch = db.query(StrategyTradeArchive).filter(StrategyTradeArchive.id == archive_id).first()
     if batch is None:
         raise HTTPException(status_code=404, detail="未找到该存档记录")
+    if scope is not None and batch.scope != scope:
+        raise HTTPException(status_code=403, detail="禁止跨策略删除存档记录")
+    if mode is not None and batch.mode != mode:
+        raise HTTPException(status_code=403, detail="禁止跨环境删除存档记录（模拟盘/实盘不匹配）")
+
+    # P1-2: Prevent SL cooldown bypass by rejecting deletion while any archived SL record is still in cooldown
     if batch.scope == "anomaly":
+        trader = getattr(request.app.state, "anomaly_trader", None)
+        sl_cd_hours = float(trader._read_settings(batch.mode).get("sl_cooldown_hours", 2.0)) if trader else 2.0
+        if sl_cd_hours > 0:
+            cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=sl_cd_hours)
+            active_cd = (
+                db.query(AnomalyTrade)
+                .filter(
+                    AnomalyTrade.archive_id == batch.id,
+                    AnomalyTrade.close_time >= cd_cutoff,
+                    AnomalyTrade.close_reason.in_(["stop_loss", "liquidation", "exchange_closed"]),
+                )
+                .first()
+            )
+            if active_cd is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"该存档包含仍处于 {sl_cd_hours:g}h 止损冷却期内的记录（{active_cd.symbol}），请待冷却结束后再删除",
+                )
         db.query(AnomalyTrade).filter(AnomalyTrade.archive_id == batch.id).delete(synchronize_session=False)
     else:
+        cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=2.0)
+        active_cd = (
+            db.query(PaperAlphaTrade)
+            .filter(
+                PaperAlphaTrade.archive_id == batch.id,
+                PaperAlphaTrade.close_time >= cd_cutoff,
+                PaperAlphaTrade.close_reason == "stop_loss",
+            )
+            .first()
+        )
+        if active_cd is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"该存档包含仍处于 2h 止损冷却期内的记录（{active_cd.symbol}），请待冷却结束后再删除",
+            )
         db.query(PaperAlphaTrade).filter(PaperAlphaTrade.archive_id == batch.id).delete(synchronize_session=False)
+
+    title_bak = batch.title
+    scope_bak = batch.scope
+    mode_bak = batch.mode
     db.delete(batch)
     db.commit()
+    record_operation_log(
+        log_type="delete_archive",
+        title=f"删除{_ARCHIVE_SCOPE_LABELS.get(scope_bak, scope_bak)}存档：{title_bak}",
+        message=f"已删除存档 #{archive_id} ({scope_bak}/{mode_bak})",
+        level="warning",
+        mode=mode_bak,
+    )
     return {"status": "deleted", "id": archive_id}

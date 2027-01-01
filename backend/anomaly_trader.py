@@ -128,10 +128,13 @@ class AnomalyAutoTrader:
         def _find_open_trades() -> List[Tuple[int, str]]:
             s = SessionLocal()
             try:
+                # P1-1: PaperAlphaEngine._scan_blowoff_short is configured via paper:blowoff_paper_*
+                # so only link paper AnomalyTrade rows to prevent paper settings from firing live orders.
                 rows = (
                     s.query(AnomalyTrade)
                     .filter(
                         AnomalyTrade.symbol == sym,
+                        AnomalyTrade.mode == "paper",
                         AnomalyTrade.status == "open",
                         AnomalyTrade.tp_half_done.is_(False),
                     )
@@ -272,11 +275,32 @@ class AnomalyAutoTrader:
                 partial_req, close_ratio=0.5, new_sl=be_sl, fallback_price=price
             )
         except Exception as exc:
+            rearmed_id = getattr(exc, "rearmed_sl_order_id", None)
+            if rearmed_id:
+                s_rearm = SessionLocal()
+                try:
+                    tr = s_rearm.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+                    if tr and tr.status != "closed":
+                        tr.sl_order_id = str(rearmed_id)
+                        s_rearm.commit()
+                except Exception:
+                    s_rearm.rollback()
+                finally:
+                    s_rearm.close()
             logger.warning("[ANOMALY_AUTO] Blowoff half-TP (live) failed for #%d: %s", trade_id, exc)
             return None
 
         if not isinstance(part_res, dict) or part_res.get("unsplittable"):
             return None
+
+        if part_res.get("already_closed_on_exchange"):
+            return self._execute_live_close_and_persist(
+                trade_id,
+                sub_exec,
+                price,
+                "breakeven_stop" if bool(partial_req.get("stop_loss", 0) >= partial_req.get("entry_price", 0)) else "stop_loss",
+                is_passive_reconcile=True,
+            )
 
         session2 = SessionLocal()
         try:
@@ -285,23 +309,54 @@ class AnomalyAutoTrader:
                 return None
             now_utc = datetime.now(timezone.utc)
             fill_p = float(part_res.get("fill_price") or price)
-            closed_q = float(part_res.get("closed_qty") or (t.remaining_qty * 0.5))
-            rem_q = float(part_res.get("remaining_qty") or max(0.0, t.remaining_qty - closed_q))
-            close_fee = float(part_res.get("fee") or (closed_q * fill_p * TAKER_FEE_RATE))
+            if fill_p > float(t.peak_price or 0.0):
+                t.peak_price = fill_p
+                t.peak_time = now_utc
+            closed_q = (
+                float(part_res["closed_qty"])
+                if part_res.get("closed_qty") is not None
+                else (t.remaining_qty * 0.5)
+            )
+            rem_q = (
+                float(part_res["remaining_qty"])
+                if part_res.get("remaining_qty") is not None
+                else max(0.0, t.remaining_qty - closed_q)
+            )
+            close_fee = (
+                float(part_res["fee"])
+                if part_res.get("fee") is not None
+                else (closed_q * fill_p * TAKER_FEE_RATE)
+            )
             half_net = closed_q * (fill_p - t.entry_price) - close_fee
             t.last_price = fill_p
             t.fee_paid = float(t.fee_paid or 0.0) + close_fee
             t.tp_half_done = True
-            t.tp_half_time = now_utc
+            t.tp_half_time = now_utc + timedelta(seconds=1)
             t.tp_half_pnl = half_net
             t.realized_pnl = float(t.realized_pnl or 0.0) + half_net
-            t.remaining_qty = rem_q
-            t.unrealized_pnl = rem_q * (fill_p - t.entry_price)
-            t.status = "half_closed"
-            t.stop_loss_price = float(part_res.get("new_sl") or be_sl)
+            t.remaining_qty = max(0.0, rem_q)
             t.breakeven_armed = True
-            if part_res.get("sl_order_id"):
-                t.sl_order_id = str(part_res["sl_order_id"])
+
+            if rem_q <= 0.0:
+                t.unrealized_pnl = 0.0
+                t.exit_price = fill_p
+                t.status = "closed"
+                t.close_reason = "tp_half_sl_fail_close"
+                t.close_time = now_utc
+                t.sl_order_id = None
+                self._sl_repair_failures.pop(trade_id, None)
+            else:
+                t.unrealized_pnl = rem_q * (fill_p - t.entry_price)
+                t.status = "half_closed"
+                t.stop_loss_price = float(part_res.get("stop_loss") or be_sl)
+                sl_ok = bool(part_res.get("sl_updated", True))
+                new_sl_id = part_res.get("sl_order_id")
+                t.sl_order_id = str(new_sl_id) if (sl_ok and new_sl_id) else None
+                if sl_ok:
+                    self._sl_repair_failures.pop(trade_id, None)
+                else:
+                    self._sl_repair_failures[trade_id] = self._sl_repair_failures.get(trade_id, 0) + 1
+
             session2.commit()
             serialized = self.serialize_trade(t)
             record_operation_log(
@@ -309,13 +364,14 @@ class AnomalyAutoTrader:
                 title=f"{t.symbol} 异动实盘衰竭联动出半",
                 message=(
                     f"#{t.id} 收到右侧衰竭信号({sig_note})，在 {_fmt_price(fill_p)} "
-                    f"止盈平半仓落袋 {half_net:+.2f} U，剩余半仓保本追踪"
+                    f"止盈平仓落袋 {half_net:+.2f} U"
+                    + ("（SL重挂失败已紧急全平）" if rem_q <= 0.0 else "，剩余半仓保本追踪")
                 ),
-                level="success",
+                level="success" if rem_q > 0.0 else "warning",
                 symbol=t.symbol,
                 mode="live",
             )
-            return {"type": "blowoff_tp_half", "trade": serialized}
+            return {"type": "closed" if rem_q <= 0.0 else "blowoff_tp_half", "trade": serialized}
         except Exception as exc:
             session2.rollback()
             logger.error("[ANOMALY_AUTO] Persist blowoff half-TP (live) failed for #%d: %s", trade_id, exc)
