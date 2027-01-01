@@ -325,6 +325,7 @@ const AppController = (() => {
       tabAnomalyLogsLink.addEventListener('shown.bs.tab', () => {
         loadAnomalyTrades();
         loadAnomalyLogs();
+        refreshStrategyArchiveCount('anomaly');
       });
     }
     const atStatusWrap = document.getElementById('anomalyTradesStatusFilter');
@@ -332,6 +333,7 @@ const AppController = (() => {
       atStatusWrap.querySelectorAll('button[data-at-status]').forEach(btn => {
         btn.addEventListener('click', () => {
           state.anomalyTradesStatusFilter = btn.getAttribute('data-at-status') || 'all';
+          state.anomalyTradesPage = 1;
           atStatusWrap.querySelectorAll('button[data-at-status]').forEach(b => {
             b.className = (b === btn) ? 'btn btn-primary active' : 'btn btn-outline-secondary';
           });
@@ -389,6 +391,7 @@ const AppController = (() => {
     if (atBodyEl) atBodyEl.addEventListener('click', _handleAnomalyTradeClick);
     if (atMobileEl) atMobileEl.addEventListener('click', _handleAnomalyTradeClick);
     setupPaperAlphaUI();
+    setupStrategyArchivesUI();
     const anomalyDirWrap = document.getElementById('anomalyLogsDirFilter');
     if (anomalyDirWrap) {
       anomalyDirWrap.querySelectorAll('button[data-anomaly-dir]').forEach(btn => {
@@ -2344,7 +2347,7 @@ const AppController = (() => {
   async function loadAnomalyTrades() {
     try {
       const st = state.anomalyTradesStatusFilter || 'all';
-      const res = await fetch(`/api/anomaly-trades?status=${encodeURIComponent(st)}&mode=${APP_ENV}&limit=100`);
+      const res = await fetch(`/api/anomaly-trades?status=${encodeURIComponent(st)}&mode=${APP_ENV}&limit=500`);
       if (!res.ok) return;
       const data = await res.json();
       renderAnomalyTrades(data);
@@ -2461,6 +2464,29 @@ const AppController = (() => {
 
     const items = Array.isArray(data.items) ? data.items : [];
     state.anomalyTrades = items;
+    state.anomalyTradesLastData = data;
+    const pageSize = 10;
+    const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+    const curPage = Math.min(Math.max(1, Number(state.anomalyTradesPage || 1)), totalPages);
+    state.anomalyTradesPage = curPage;
+    const pageItems = items.slice((curPage - 1) * pageSize, curPage * pageSize);
+
+    const atPager = document.getElementById('anomalyTradesPagination');
+    const atInfo = document.getElementById('anomalyTradesPageInfo');
+    if (atPager && typeof window.renderTablePagination === 'function') {
+      window.renderTablePagination({
+        infoEl: atInfo,
+        ulEl: atPager,
+        page: curPage,
+        totalPages,
+        pageSize,
+        total: items.length,
+        onPageChange: (nextPage) => {
+          state.anomalyTradesPage = nextPage;
+          if (state.anomalyTradesLastData) renderAnomalyTrades(state.anomalyTradesLastData);
+        },
+      });
+    }
 
     const isLiveEnv = APP_ENV === 'live';
     const modeMatchesEnv = Boolean(data.enabled);
@@ -2512,7 +2538,7 @@ const AppController = (() => {
     const rowsHtml = [];
     const cardsHtml = [];
 
-    items.forEach(t => {
+    pageItems.forEach(t => {
       let statusBadge = t.breakeven_armed
         ? '<span class="badge bg-success-subtle text-success border border-success-subtle">持仓中·已保本</span>'
         : '<span class="badge bg-primary-subtle text-primary">持仓中</span>';
@@ -2668,8 +2694,8 @@ const AppController = (() => {
     },
   };
   const _paState = {
-    short_squeeze: { statusFilter: 'all', decisionFilter: '', page: 1, trades: [] },
-    blowoff_short: { statusFilter: 'all', decisionFilter: '', page: 1, trades: [] },
+    short_squeeze: { statusFilter: 'all', decisionFilter: '', page: 1, tradesPage: 1, trades: [], lastTradesData: null },
+    blowoff_short: { statusFilter: 'all', decisionFilter: '', page: 1, tradesPage: 1, trades: [], lastTradesData: null },
   };
 
   function setupPaperAlphaUI() {
@@ -2682,6 +2708,7 @@ const AppController = (() => {
         tabLink.addEventListener('shown.bs.tab', () => {
           loadPaperAlphaTrades(strat);
           loadPaperAlphaSignals(strat);
+          refreshStrategyArchiveCount(strat);
         });
       }
 
@@ -2690,6 +2717,7 @@ const AppController = (() => {
         statusWrap.querySelectorAll('button[data-pa-status]').forEach(btn => {
           btn.addEventListener('click', () => {
             _paState[strat].statusFilter = btn.getAttribute('data-pa-status') || 'all';
+            _paState[strat].tradesPage = 1;
             statusWrap.querySelectorAll('button[data-pa-status]').forEach(b => {
               b.className = (b === btn) ? 'btn btn-primary active' : 'btn btn-outline-secondary';
             });
@@ -2854,7 +2882,7 @@ const AppController = (() => {
     if (!IS_DEMO) return;
     const st = _paState[strat]?.statusFilter || 'all';
     try {
-      const res = await fetch(`/api/paper-alpha/${strat}/trades?status=${encodeURIComponent(st)}&limit=100`);
+      const res = await fetch(`/api/paper-alpha/${strat}/trades?status=${encodeURIComponent(st)}&limit=500`);
       if (!res.ok) return;
       const data = await res.json();
       renderPaperAlphaTrades(strat, data);
@@ -2877,6 +2905,29 @@ const AppController = (() => {
 
     const items = Array.isArray(data.items) ? data.items : [];
     _paState[strat].trades = items;
+    _paState[strat].lastTradesData = data;
+    const pageSize = 10;
+    const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+    const curPage = Math.min(Math.max(1, Number(_paState[strat].tradesPage || 1)), totalPages);
+    _paState[strat].tradesPage = curPage;
+    const pageItems = items.slice((curPage - 1) * pageSize, curPage * pageSize);
+
+    const paPager = document.getElementById(`${p}TradesPagination`);
+    const paInfo = document.getElementById(`${p}TradesPageInfo`);
+    if (paPager && typeof window.renderTablePagination === 'function') {
+      window.renderTablePagination({
+        infoEl: paInfo,
+        ulEl: paPager,
+        page: curPage,
+        totalPages,
+        pageSize,
+        total: items.length,
+        onPageChange: (nextPage) => {
+          _paState[strat].tradesPage = nextPage;
+          if (_paState[strat].lastTradesData) renderPaperAlphaTrades(strat, _paState[strat].lastTradesData);
+        },
+      });
+    }
 
     if (quickToggle) quickToggle.checked = Boolean(data.enabled);
     if (stBadge) {
@@ -2912,7 +2963,7 @@ const AppController = (() => {
 
     const rowsHtml = [];
     const cardsHtml = [];
-    items.forEach(t => {
+    pageItems.forEach(t => {
       let statusBadge = t.breakeven_armed
         ? '<span class="badge bg-success-subtle text-success border border-success-subtle">持仓中·已保本</span>'
         : '<span class="badge bg-primary-subtle text-primary">持仓中</span>';
@@ -3136,6 +3187,265 @@ const AppController = (() => {
         },
       });
     }
+  }
+
+  // ─── Unified Strategy Trade Archives (anomaly / short_squeeze / blowoff_short) ───
+  const _STRAT_ARCHIVE_CFG = {
+    anomaly: {
+      label: '异动自动交易',
+      btnArchiveId: 'btnArchiveAnomalyTrades',
+      btnViewId: 'btnViewAnomalyArchives',
+      badgeId: 'anomalyArchiveCountBadge',
+      klineTf: '5m',
+      getMode: () => APP_ENV,
+      getTrades: () => state.anomalyTrades || [],
+      reload: () => loadAnomalyTrades(),
+    },
+    short_squeeze: {
+      label: '负费率逼空',
+      btnArchiveId: 'btnArchiveSqTrades',
+      btnViewId: 'btnViewSqArchives',
+      badgeId: 'sqArchiveCountBadge',
+      klineTf: '15m',
+      getMode: () => 'paper',
+      getTrades: () => _paState.short_squeeze?.trades || [],
+      reload: () => loadPaperAlphaTrades('short_squeeze'),
+    },
+    blowoff_short: {
+      label: '妖币衰竭做空',
+      btnArchiveId: 'btnArchiveBoTrades',
+      btnViewId: 'btnViewBoArchives',
+      badgeId: 'boArchiveCountBadge',
+      klineTf: '15m',
+      getMode: () => 'paper',
+      getTrades: () => _paState.blowoff_short?.trades || [],
+      reload: () => loadPaperAlphaTrades('blowoff_short'),
+    },
+  };
+  let _activeArchiveScope = 'anomaly';
+  let _activeArchiveDetailTrades = [];
+
+  async function refreshStrategyArchiveCount(scope) {
+    const cfg = _STRAT_ARCHIVE_CFG[scope];
+    if (!cfg) return;
+    try {
+      const res = await fetch(`/api/strategy-archives?scope=${encodeURIComponent(scope)}&mode=${encodeURIComponent(cfg.getMode())}`);
+      if (!res.ok) return;
+      const list = await res.json();
+      const badge = document.getElementById(cfg.badgeId);
+      if (badge) badge.textContent = String(Array.isArray(list) ? list.length : 0);
+    } catch { /* ignore */ }
+  }
+
+  function setupStrategyArchivesUI() {
+    Object.entries(_STRAT_ARCHIVE_CFG).forEach(([scope, cfg]) => {
+      const btnArc = document.getElementById(cfg.btnArchiveId);
+      if (btnArc) {
+        btnArc.addEventListener('click', () => openStrategyArchiveConfirm(scope));
+      }
+      const btnView = document.getElementById(cfg.btnViewId);
+      if (btnView) {
+        btnView.addEventListener('click', () => openStrategyArchivesModal(scope));
+      }
+    });
+
+    const btnConfirm = document.getElementById('btnConfirmStratArchive');
+    if (btnConfirm) {
+      btnConfirm.addEventListener('click', async () => {
+        const scope = _activeArchiveScope;
+        const cfg = _STRAT_ARCHIVE_CFG[scope];
+        if (!cfg) return;
+        const titleInput = document.getElementById('stratArchiveTitleInput');
+        const title = (titleInput?.value || '').trim();
+        btnConfirm.disabled = true;
+        try {
+          const res = await fetch('/api/strategy-archives', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scope, mode: cfg.getMode(), title }),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            alert('❌ 存档失败：' + (err.detail || `HTTP ${res.status}`));
+            return;
+          }
+          const modalEl = document.getElementById('strategyArchiveConfirmModal');
+          if (modalEl) bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+          if (titleInput) titleInput.value = '';
+          cfg.reload();
+          refreshStrategyArchiveCount(scope);
+        } catch (err) {
+          alert('❌ 存档请求异常：' + (err.message || err));
+        } finally {
+          btnConfirm.disabled = false;
+        }
+      });
+    }
+
+    const archTbody = document.getElementById('stratArchivesTableBody');
+    if (archTbody) {
+      archTbody.addEventListener('click', async (e) => {
+        const viewBtn = e.target.closest('.btn-view-strat-archive');
+        if (viewBtn) {
+          const aid = Number(viewBtn.getAttribute('data-archive-id') || 0);
+          if (aid) loadStrategyArchiveDetail(aid);
+          return;
+        }
+        const delBtn = e.target.closest('.btn-del-strat-archive');
+        if (delBtn) {
+          const aid = Number(delBtn.getAttribute('data-archive-id') || 0);
+          if (!aid || !confirm(`确定删除存档 #${aid} 及其包含的历史交易明细吗？`)) return;
+          const res = await fetch(`/api/strategy-archives/${aid}`, { method: 'DELETE' });
+          if (res.ok) {
+            const wrap = document.getElementById('stratArchiveDetailWrap');
+            if (wrap) wrap.style.display = 'none';
+            openStrategyArchivesModal(_activeArchiveScope);
+            refreshStrategyArchiveCount(_activeArchiveScope);
+          }
+        }
+      });
+    }
+
+    const detBody = document.getElementById('stratArchiveDetailBody');
+    if (detBody) {
+      detBody.addEventListener('click', (e) => {
+        const symBtn = e.target.closest('.archive-sym-kline-btn');
+        if (!symBtn || typeof TradeKlineModal === 'undefined') return;
+        const sym = symBtn.getAttribute('data-symbol');
+        const cfg = _STRAT_ARCHIVE_CFG[_activeArchiveScope];
+        if (!sym || !cfg) return;
+        const modalTrades = (_activeArchiveDetailTrades || []).map(t => ({
+          symbol: t.symbol,
+          direction: t.direction || 'long',
+          open_time: t.open_time,
+          entry_price: t.entry_price,
+          close_time: t.close_time,
+          exit_price: t.exit_price,
+          pnl: t.realized_pnl,
+          close_reason: t.close_reason,
+        }));
+        TradeKlineModal.open({
+          title: `${cfg.label}存档 · ${sym} K线买卖点`,
+          symbol: sym,
+          timeframe: cfg.klineTf,
+          trades: modalTrades,
+        });
+      });
+    }
+  }
+
+  function openStrategyArchiveConfirm(scope) {
+    _activeArchiveScope = scope;
+    const cfg = _STRAT_ARCHIVE_CFG[scope];
+    if (!cfg) return;
+    const closed = (cfg.getTrades() || []).filter(t => t.status === 'closed');
+    const pnl = closed.reduce((acc, t) => acc + Number(t.realized_pnl || 0), 0);
+    const titleEl = document.getElementById('stratArchiveConfirmTitle');
+    const sumEl = document.getElementById('stratArchiveConfirmSummary');
+    const btnConfirm = document.getElementById('btnConfirmStratArchive');
+    if (titleEl) titleEl.textContent = `${cfg.label} · 存档确认`;
+    if (closed.length === 0) {
+      if (sumEl) sumEl.innerHTML = '<div class="alert alert-warning py-2 mb-0">当前没有可归档的「已平仓」记录（持仓中的记录会保留在当前列表）。</div>';
+      if (btnConfirm) btnConfirm.disabled = true;
+    } else {
+      const wins = closed.filter(t => Number(t.realized_pnl || 0) > 0).length;
+      const wr = (wins / closed.length * 100).toFixed(1);
+      const cls = pnl >= 0 ? 'text-success' : 'text-danger';
+      if (sumEl) {
+        sumEl.innerHTML = `即将归档 <strong>${closed.length}</strong> 笔已平仓记录 · 胜率 <strong>${wr}%</strong> · 累计净盈亏 <strong class="${cls}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} U</strong>`;
+      }
+      if (btnConfirm) btnConfirm.disabled = false;
+    }
+    const modalEl = document.getElementById('strategyArchiveConfirmModal');
+    if (modalEl) bootstrap.Modal.getOrCreateInstance(modalEl).show();
+  }
+
+  async function openStrategyArchivesModal(scope) {
+    _activeArchiveScope = scope;
+    const cfg = _STRAT_ARCHIVE_CFG[scope];
+    if (!cfg) return;
+    const titleEl = document.getElementById('stratArchivesModalTitle');
+    const cntEl = document.getElementById('stratArchivesCount');
+    const tbody = document.getElementById('stratArchivesTableBody');
+    const wrap = document.getElementById('stratArchiveDetailWrap');
+    if (titleEl) titleEl.textContent = `${cfg.label} · 历史存档记录`;
+    if (wrap) wrap.style.display = 'none';
+    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-3">加载中...</td></tr>';
+
+    const modalEl = document.getElementById('strategyArchivesModal');
+    if (modalEl) bootstrap.Modal.getOrCreateInstance(modalEl).show();
+
+    try {
+      const res = await fetch(`/api/strategy-archives?scope=${encodeURIComponent(scope)}&mode=${encodeURIComponent(cfg.getMode())}`);
+      const list = res.ok ? await res.json() : [];
+      if (cntEl) cntEl.textContent = `共 ${list.length} 个存档`;
+      const badge = document.getElementById(cfg.badgeId);
+      if (badge) badge.textContent = String(list.length);
+      if (!list.length) {
+        if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-4">暂无历史存档</td></tr>';
+        return;
+      }
+      if (tbody) {
+        tbody.innerHTML = list.map(a => {
+          const pnl = Number(a.total_pnl || 0);
+          const pnlCls = pnl >= 0 ? 'text-success' : 'text-danger';
+          return `
+            <tr>
+              <td class="ps-2 font-monospace text-secondary small">#${Number(a.id)}</td>
+              <td class="fw-semibold small">${_escapeHtml(a.title)}</td>
+              <td class="font-monospace small">${_fmtLogTime(a.created_at)}</td>
+              <td class="font-monospace small">${Number(a.total_trades)} 笔</td>
+              <td class="font-monospace small">${Number(a.win_rate || 0).toFixed(1)}%</td>
+              <td class="font-monospace fw-semibold ${pnlCls}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} U</td>
+              <td class="font-monospace small text-secondary">${Number(a.total_funding || 0).toFixed(2)} U</td>
+              <td class="pe-2 text-end">
+                <button type="button" class="btn btn-outline-primary btn-xs btn-view-strat-archive me-1" data-archive-id="${Number(a.id)}">明细</button>
+                <button type="button" class="btn btn-outline-danger btn-xs btn-del-strat-archive" data-archive-id="${Number(a.id)}">删除</button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+    } catch (err) {
+      if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="text-center text-danger py-3">加载失败：${_escapeHtml(err.message || err)}</td></tr>`;
+    }
+  }
+
+  async function loadStrategyArchiveDetail(archiveId) {
+    const wrap = document.getElementById('stratArchiveDetailWrap');
+    const titleEl = document.getElementById('stratArchiveDetailTitle');
+    const metaEl = document.getElementById('stratArchiveDetailMeta');
+    const tbody = document.getElementById('stratArchiveDetailBody');
+    if (wrap) wrap.style.display = '';
+    if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="text-center text-secondary py-3">加载明细...</td></tr>';
+    try {
+      const res = await fetch(`/api/strategy-archives/${archiveId}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      _activeArchiveDetailTrades = Array.isArray(data.trades) ? data.trades : [];
+      if (titleEl) titleEl.textContent = `#${data.id} ${data.title}`;
+      const pnl = Number(data.total_pnl || 0);
+      if (metaEl) metaEl.textContent = `${data.total_trades} 笔 · 胜率 ${Number(data.win_rate || 0).toFixed(1)}% · 总盈亏 ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} U`;
+      if (tbody) {
+        tbody.innerHTML = _activeArchiveDetailTrades.map(t => {
+          const tp = Number(t.realized_pnl || 0);
+          const pnlCls = tp >= 0 ? 'text-success' : 'text-danger';
+          const dirBadge = t.direction === 'short'
+            ? '<span class="badge bg-danger-subtle text-danger me-1">空</span>'
+            : '<span class="badge bg-success-subtle text-success me-1">多</span>';
+          return `
+            <tr>
+              <td class="ps-2 font-monospace small text-secondary">#${Number(t.id)}</td>
+              <td><button type="button" class="btn btn-link p-0 fw-semibold small archive-sym-kline-btn" data-symbol="${_escapeHtml(t.symbol)}">${_escapeHtml(t.symbol)} <i class="fa-solid fa-chart-line" style="font-size:10px;"></i></button></td>
+              <td class="small">${dirBadge}<span class="text-secondary">${_escapeHtml(t.close_reason || 'closed')}</span></td>
+              <td class="font-monospace small"><div>开 ${_fmtLogTime(t.open_time)}</div><div class="text-secondary">平 ${_fmtLogTime(t.close_time)}</div></td>
+              <td class="font-monospace small">${_fmtAnomPrice(t.entry_price)} → ${_fmtAnomPrice(t.exit_price)}</td>
+              <td class="font-monospace fw-semibold ${pnlCls}">${tp >= 0 ? '+' : ''}${tp.toFixed(2)} U</td>
+            </tr>
+          `;
+        }).join('');
+      }
+    } catch { /* ignore */ }
   }
 
   // ─── System Logs (persistent homepage logs with pagination + keyword filter) ─

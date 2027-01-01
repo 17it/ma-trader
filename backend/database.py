@@ -330,6 +330,7 @@ class AnomalyTrade(Base):
     entry_note = Column(String, nullable=True)
     exchange_order_id = Column(String(64), nullable=True)
     sl_order_id = Column(String(64), nullable=True)
+    archive_id = Column(Integer, nullable=True, index=True)
     open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     close_time = Column(DateTime, nullable=True)
 
@@ -369,8 +370,27 @@ class PaperAlphaTrade(Base):
     entry_oi_usdt = Column(Float, nullable=True)
     entry_change_24h_pct = Column(Float, nullable=True)
     entry_note = Column(String, nullable=True)
+    archive_id = Column(Integer, nullable=True, index=True)
     open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     close_time = Column(DateTime, nullable=True)
+
+
+class StrategyTradeArchive(Base):
+    """Archive batches for AnomalyAutoTrader, ShortSqueeze, and BlowOffShort trade tables."""
+    __tablename__ = "strategy_trade_archives"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    scope = Column(String(32), nullable=False, index=True)       # "anomaly" | "short_squeeze" | "blowoff_short"
+    mode = Column(String(16), default="paper", nullable=False, index=True)  # "paper" | "live"
+    title = Column(String(120), nullable=False)
+    total_trades = Column(Integer, default=0, nullable=False)
+    win_trades = Column(Integer, default=0, nullable=False)
+    win_rate = Column(Float, default=0.0, nullable=False)
+    total_pnl = Column(Float, default=0.0, nullable=False)
+    total_funding = Column(Float, default=0.0, nullable=False)
+    start_time = Column(DateTime, nullable=True)
+    end_time = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
 
 
 class PaperAlphaSignal(Base):
@@ -789,6 +809,14 @@ def create_tables() -> None:
                 conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN peak_time DATETIME"))
             if "breakeven_armed" not in anom_trade_cols:
                 conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN breakeven_armed BOOLEAN NOT NULL DEFAULT 0"))
+            if "archive_id" not in anom_trade_cols:
+                conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN archive_id INTEGER"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_anomaly_trades_archive_id ON anomaly_trades (archive_id)"))
+
+        pa_trade_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(paper_alpha_trades)")).fetchall()}
+        if pa_trade_cols and "archive_id" not in pa_trade_cols:
+            conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN archive_id INTEGER"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_paper_alpha_trades_archive_id ON paper_alpha_trades (archive_id)"))
 
         # Drop the redundant duplicate index (covered by uix_kline_sym_tf_ts)
         conn.execute(text("DROP INDEX IF EXISTS ix_kline_lookup"))

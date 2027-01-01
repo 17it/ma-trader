@@ -323,13 +323,13 @@ class AnomalyAutoTrader:
         finally:
             session2.close()
 
-    def _build_snapshot_sync(self, mode: str, limit: int = 100) -> dict:
+    def _build_snapshot_sync(self, mode: str, limit: int = 500) -> dict:
         cfg = self._read_settings(mode)
         session = SessionLocal()
         try:
             all_rows = (
                 session.query(AnomalyTrade)
-                .filter(AnomalyTrade.mode == mode)
+                .filter(AnomalyTrade.mode == mode, AnomalyTrade.archive_id.is_(None))
                 .order_by(AnomalyTrade.id.desc())
                 .all()
             )

@@ -1416,13 +1416,13 @@ class PaperAlphaEngine:
             "close_time": close_dt.isoformat() if close_dt else None,
         }
 
-    def build_snapshot_sync(self, strategy: str, status: str = "all", limit: int = 100) -> dict:
+    def build_snapshot_sync(self, strategy: str, status: str = "all", limit: int = 500) -> dict:
         cfg = self._read_settings(strategy)
         session = SessionLocal()
         try:
             all_rows = (
                 session.query(PaperAlphaTrade)
-                .filter(PaperAlphaTrade.strategy == strategy)
+                .filter(PaperAlphaTrade.strategy == strategy, PaperAlphaTrade.archive_id.is_(None))
                 .order_by(PaperAlphaTrade.id.desc())
                 .all()
             )
@@ -1470,7 +1470,7 @@ class PaperAlphaEngine:
         if self._ws_callback is None:
             return
         try:
-            snap = await asyncio.to_thread(self.build_snapshot_sync, strategy, "all", 100)
+            snap = await asyncio.to_thread(self.build_snapshot_sync, strategy, "all", 500)
             self._ws_callback({
                 "type": "paper_alpha_update",
                 "mode": "paper",
