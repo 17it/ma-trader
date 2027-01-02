@@ -331,6 +331,7 @@ class AnomalyTrade(Base):
     exchange_order_id = Column(String(64), nullable=True)
     sl_order_id = Column(String(64), nullable=True)
     archive_id = Column(Integer, nullable=True, index=True)
+    profit_notified_level = Column(Integer, default=0, nullable=False)
     open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     close_time = Column(DateTime, nullable=True)
 
@@ -371,6 +372,7 @@ class PaperAlphaTrade(Base):
     entry_change_24h_pct = Column(Float, nullable=True)
     entry_note = Column(String, nullable=True)
     archive_id = Column(Integer, nullable=True, index=True)
+    profit_notified_level = Column(Integer, default=0, nullable=False)
     open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     close_time = Column(DateTime, nullable=True)
 
@@ -624,6 +626,7 @@ DEFAULT_SETTINGS = {
     "blowoff_paper_max_pullback_pct": "22",
     "blowoff_paper_funding_guard_pct": "-0.30",
     "blowoff_paper_min_vol_usdt": "20000000",
+    "ui_nav_tabs_config": "",
     "ai_enabled": "0",
     "ai_mode": "shadow",
     "ai_api_base": "https://api.sensenova.cn/compatible-mode/v1",
@@ -814,11 +817,16 @@ def create_tables() -> None:
             if "archive_id" not in anom_trade_cols:
                 conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN archive_id INTEGER"))
                 conn.execute(text("CREATE INDEX IF NOT EXISTS ix_anomaly_trades_archive_id ON anomaly_trades (archive_id)"))
+            if "profit_notified_level" not in anom_trade_cols:
+                conn.execute(text("ALTER TABLE anomaly_trades ADD COLUMN profit_notified_level INTEGER NOT NULL DEFAULT 0"))
 
         pa_trade_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(paper_alpha_trades)")).fetchall()}
-        if pa_trade_cols and "archive_id" not in pa_trade_cols:
-            conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN archive_id INTEGER"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_paper_alpha_trades_archive_id ON paper_alpha_trades (archive_id)"))
+        if pa_trade_cols:
+            if "archive_id" not in pa_trade_cols:
+                conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN archive_id INTEGER"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_paper_alpha_trades_archive_id ON paper_alpha_trades (archive_id)"))
+            if "profit_notified_level" not in pa_trade_cols:
+                conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN profit_notified_level INTEGER NOT NULL DEFAULT 0"))
 
         # Drop the redundant duplicate index (covered by uix_kline_sym_tf_ts)
         conn.execute(text("DROP INDEX IF EXISTS ix_kline_lookup"))

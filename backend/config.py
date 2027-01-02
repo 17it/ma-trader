@@ -174,6 +174,7 @@ PAPER_SCOPED_SETTING_KEYS = (
     "max_daily_loss",
     "telegram_token",
     "telegram_chat_id",
+    "ui_nav_tabs_config",
     *ANOMALY_AUTO_SCOPED_KEYS,
     *PAPER_ALPHA_SCOPED_KEYS,
 )

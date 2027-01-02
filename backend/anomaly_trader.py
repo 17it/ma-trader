@@ -1730,6 +1730,9 @@ class AnomalyAutoTrader:
                         funding_by_tid.get(tid, []),
                         paper_cfg,
                     )
+                milestone_ev = None
+                if not (event and event.get("type") == "closed"):
+                    milestone_ev = await asyncio.to_thread(self._check_profit_milestone_sync, tid)
             if event:
                 if event.get("type") == "closed":
                     self._last_funding_check.pop(tid, None)
@@ -1737,6 +1740,8 @@ class AnomalyAutoTrader:
                     self._unverified_zero_alerted.discard(tid)
                     self._trade_locks.pop(tid, None)
                 events.append((event, row_cfg))
+            if milestone_ev:
+                events.append((milestone_ev, row_cfg))
 
         if events:
             await asyncio.gather(
@@ -1903,6 +1908,53 @@ class AnomalyAutoTrader:
         except Exception as exc:
             session.rollback()
             logger.warning("[ANOMALY_AUTO] Update trade #%d failed: %s", trade_id, exc)
+            return None
+        finally:
+            session.close()
+
+    def _check_profit_milestone_sync(self, trade_id: int) -> Optional[dict]:
+        """Notify once when an active AnomalyTrade reaches +100% or +200% total net profit."""
+        session = SessionLocal()
+        try:
+            t = session.query(AnomalyTrade).filter(AnomalyTrade.id == trade_id).first()
+            if not t or t.status == "closed":
+                return None
+            notional = float(t.notional_usdt or 100.0)
+            if notional <= 0:
+                return None
+            total_pnl = float(t.realized_pnl or 0.0) + float(t.unrealized_pnl or 0.0)
+            pnl_pct = total_pnl / notional * 100.0
+            cur_lvl = int(t.profit_notified_level or 0)
+            target_lvl = 0
+            if pnl_pct >= 200.0 and cur_lvl < 200:
+                target_lvl = 200
+            elif pnl_pct >= 100.0 and cur_lvl < 100:
+                target_lvl = 100
+            if target_lvl == 0:
+                return None
+            t.profit_notified_level = target_lvl
+            session.commit()
+            serialized = self.serialize_trade(t)
+            record_operation_log(
+                log_type="anomaly_profit_milestone",
+                title=f"{t.symbol} 异动单盈利突破 +{target_lvl}%",
+                message=(
+                    f"#{t.id} ({t.mode}) 当前总净盈亏 {total_pnl:+.2f} U (+{pnl_pct:.1f}%) | "
+                    f"入场 {_fmt_price(t.entry_price)} → 现价 {_fmt_price(t.last_price)}"
+                ),
+                level="success",
+                symbol=t.symbol,
+                mode=t.mode or "paper",
+            )
+            return {
+                "type": "profit_milestone",
+                "milestone": target_lvl,
+                "pnl_pct": round(pnl_pct, 1),
+                "trade": serialized,
+            }
+        except Exception as exc:
+            session.rollback()
+            logger.debug("[ANOMALY_AUTO] Profit milestone check failed for #%d: %s", trade_id, exc)
             return None
         finally:
             session.close()
@@ -2514,7 +2566,23 @@ class AnomalyAutoTrader:
         t = event["trade"]
         sym = t["symbol"]
         wx_sym = _format_neutral_symbol(sym)
-        if event["type"] == "breakeven_armed":
+        if event["type"] == "profit_milestone":
+            ms = int(event.get("milestone") or 100)
+            pnl_pct = float(event.get("pnl_pct") or t.get("pnl_pct") or ms)
+            env_tag = "实盘" if t["mode"] == "live" else "模拟盘"
+            logger.info(
+                "[ANOMALY_AUTO] PROFIT_MILESTONE +%d%% %s (%s) pnl=%+.2fU (+%.1f%%)",
+                ms, sym, t["mode"].upper(), t["total_pnl"], pnl_pct,
+            )
+            tg_msg = (
+                f"🚀 *异动单盈利突破 +{ms}% ({env_tag})*\n"
+                f"币种: `{sym}` (#{t['id']}) | 入场 `{_fmt_price(t['entry_price'])}` → 现价 `{_fmt_price(t['last_price'])}`\n"
+                f"当前总净盈亏: `+{t['total_pnl']:.2f} U` (`+{pnl_pct:.1f}%`)"
+            )
+            await self._send_notice(
+                cfg, tg_msg, f"异动{env_tag}盈利+{ms}%: {wx_sym}", tg_msg.replace("*", "").replace("`", "")
+            )
+        elif event["type"] == "breakeven_armed":
             prot_reason = event.get("reason") or "stagnation_breakeven"
             title_map = {
                 "profit_lock": "异动单冲高锁利 · 止损已上移至盈利位",

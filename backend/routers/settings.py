@@ -113,6 +113,7 @@ ALLOWED_SETTING_KEYS = {
     "blowoff_paper_max_pullback_pct",
     "blowoff_paper_funding_guard_pct",
     "blowoff_paper_min_vol_usdt",
+    "ui_nav_tabs_config",
     "ai_enabled",
     "ai_mode",
     "ai_api_base",
@@ -324,6 +325,23 @@ def _validate_settings_updates(updates: Dict[str, str]) -> Dict[str, str]:
                 val = str(v_num)
             except ValueError:
                 raise HTTPException(status_code=400, detail="当前5m最大涨幅上限必须在 0% 到 500% 之间")
+        if k == "ui_nav_tabs_config" and val != "":
+            import json as _json
+            if len(val) > 4096:
+                raise HTTPException(status_code=400, detail="菜单配置过长")
+            try:
+                parsed_nav = _json.loads(val)
+                if not isinstance(parsed_nav, list):
+                    raise ValueError()
+                cleaned_nav = []
+                for item in parsed_nav:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        tid = item["id"].strip()
+                        vis = True if tid == "tabSettings" else bool(item.get("visible", True))
+                        cleaned_nav.append({"id": tid, "visible": vis})
+                val = _json.dumps(cleaned_nav, ensure_ascii=False)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="头部菜单配置格式无效")
         if k == "anomaly_auto_trail_drawdown_pct" and val != "":
             try:
                 v_num = float(val)

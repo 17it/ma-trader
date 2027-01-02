@@ -64,6 +64,7 @@ const SettingsManager = (() => {
   function init() {
     modalInstance = new bootstrap.Modal(document.getElementById('symbolModal'));
     initCollapsibleSettingsSections();
+    initNavTabsConfigUI();
 
     // slider label
     document.getElementById('symConfirm').addEventListener('input', (e) => {
@@ -493,6 +494,12 @@ const SettingsManager = (() => {
       else if (baseVal.includes('openai.com')) aiPresetEl.value = 'openai';
       else aiPresetEl.value = 'custom';
     }
+
+    // Top navigation tabs visibility & order (per-env)
+    _navTabsConfig = _normalizeNavTabsConfig(settings.ui_nav_tabs_config);
+    renderNavTabsConfigEditor();
+    applyNavTabsConfigToHeader(_navTabsConfig);
+    try { localStorage.setItem(_NAV_STORAGE_KEY, JSON.stringify(_navTabsConfig)); } catch { /* ignore */ }
   }
 
   async function testAiConnection() {
@@ -569,6 +576,7 @@ const SettingsManager = (() => {
       anomaly_auto_profit_lock_sl_pct: (document.getElementById('anomalyAutoProfitLockSlPct')?.value ?? '15').toString().trim() || '15',
       anomaly_auto_blowoff_protect_enabled: document.getElementById('anomalyAutoBlowoffProtectEnabled')?.checked ? '1' : '0',
       anomaly_auto_blowoff_min_gain_pct: (document.getElementById('anomalyAutoBlowoffMinGainPct')?.value ?? '10').toString().trim() || '10',
+      ui_nav_tabs_config: JSON.stringify(_navTabsConfig),
     };
     if (IS_DEMO) {
       payload.squeeze_paper_enabled = document.getElementById('squeezePaperEnabled')?.checked ? '1' : '0';
@@ -881,9 +889,202 @@ const SettingsManager = (() => {
     else { el.classList.add('flat'); el.textContent = '—'; }
   }
 
+  // ─── Top Navigation Tabs Visibility & Order (Per-Env) ────────────────
+  const _NAV_STORAGE_KEY = `ma_nav_tabs_${APP_ENV}`;
+  const _ALL_NAV_TABS = [
+    { id: 'tabChart', label: '实时图表', paperOnly: false },
+    { id: 'tabTrades', label: '交易记录', paperOnly: false },
+    { id: 'tabStats', label: '统计', paperOnly: false },
+    { id: 'tabAnomalyLogs', label: '异动查询', paperOnly: false },
+    { id: 'tabShortSqueeze', label: '负费率逼空', paperOnly: true },
+    { id: 'tabBlowOffShort', label: '衰竭做空', paperOnly: true },
+    { id: 'tabBacktest', label: '回测', paperOnly: true },
+    { id: 'tabSettings', label: '设置', paperOnly: false, locked: true },
+    { id: 'tabLogs', label: '日志', paperOnly: false },
+    { id: 'tabStrategy', label: '策略说明', paperOnly: false },
+  ];
+  let _navTabsConfig = [];
+  let _navDragIdx = -1;
+
+  function _envAllowedNavTabs() {
+    return _ALL_NAV_TABS.filter(t => IS_DEMO || !t.paperOnly);
+  }
+
+  function _normalizeNavTabsConfig(raw) {
+    const allowed = _envAllowedNavTabs();
+    const byId = new Map(allowed.map(t => [t.id, t]));
+    let parsed = [];
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const tmp = JSON.parse(raw);
+        if (Array.isArray(tmp)) parsed = tmp;
+      } catch { /* ignore */ }
+    } else if (Array.isArray(raw)) {
+      parsed = raw;
+    }
+    const seen = new Set();
+    const out = [];
+    parsed.forEach(item => {
+      if (!item || typeof item.id !== 'string') return;
+      const meta = byId.get(item.id);
+      if (!meta || seen.has(meta.id)) return;
+      seen.add(meta.id);
+      out.push({ id: meta.id, visible: meta.locked ? true : Boolean(item.visible !== false) });
+    });
+    allowed.forEach(meta => {
+      if (!seen.has(meta.id)) {
+        out.push({ id: meta.id, visible: true });
+      }
+    });
+    return out;
+  }
+
+  function applyNavTabsConfigToHeader(cfgList) {
+    const navUl = document.getElementById('mainTabs');
+    if (!navUl) return;
+    const list = _normalizeNavTabsConfig(cfgList);
+    const liByTabId = new Map();
+    navUl.querySelectorAll(':scope > li.nav-item').forEach(li => {
+      const a = li.querySelector('a.nav-link[href^="#"]');
+      if (!a) return;
+      const tid = a.getAttribute('href').slice(1);
+      liByTabId.set(tid, li);
+    });
+
+    _ALL_NAV_TABS.forEach(meta => {
+      if (!IS_DEMO && meta.paperOnly) {
+        const li = liByTabId.get(meta.id);
+        if (li) li.style.display = 'none';
+      }
+    });
+
+    let activeHidden = false;
+    let firstVisibleLink = null;
+    list.forEach(item => {
+      const li = liByTabId.get(item.id);
+      if (!li) return;
+      navUl.appendChild(li);
+      li.style.display = item.visible ? '' : 'none';
+      const a = li.querySelector('a.nav-link');
+      if (item.visible && !firstVisibleLink && a) firstVisibleLink = a;
+      if (!item.visible && a && a.classList.contains('active')) activeHidden = true;
+    });
+
+    if (activeHidden && firstVisibleLink && typeof bootstrap !== 'undefined') {
+      bootstrap.Tab.getOrCreateInstance(firstVisibleLink).show();
+    }
+  }
+
+  function renderNavTabsConfigEditor() {
+    const box = document.getElementById('navTabsConfigList');
+    if (!box) return;
+    const metaById = new Map(_ALL_NAV_TABS.map(t => [t.id, t]));
+    box.innerHTML = _navTabsConfig.map((item, idx) => {
+      const meta = metaById.get(item.id) || { label: item.id, locked: false };
+      const isFirst = idx === 0;
+      const isLast = idx === _navTabsConfig.length - 1;
+      const lockBadge = meta.locked
+        ? '<span class="badge bg-secondary-subtle text-secondary ms-1" style="font-size:9px">必显</span>'
+        : '';
+      return `
+        <div class="d-flex align-items-center justify-content-between px-2 py-1 rounded border border-secondary-subtle nav-tab-cfg-row"
+             draggable="true" data-nav-idx="${idx}" style="cursor:grab;">
+          <div class="d-flex align-items-center gap-2">
+            <i class="fa-solid fa-grip-vertical text-secondary" style="font-size:11px;opacity:.7;"></i>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input nav-tab-vis-chk" type="checkbox" role="switch"
+                     data-nav-idx="${idx}" ${item.visible ? 'checked' : ''} ${meta.locked ? 'disabled' : ''} />
+            </div>
+            <span class="small">${meta.label}${lockBadge}</span>
+          </div>
+          <div class="btn-group btn-group-xs" role="group">
+            <button type="button" class="btn btn-outline-secondary btn-xs py-0 px-1 nav-tab-move-btn" data-dir="-1" data-nav-idx="${idx}" ${isFirst ? 'disabled' : ''} title="上移">
+              <i class="fa-solid fa-arrow-up fa-2xs"></i>
+            </button>
+            <button type="button" class="btn btn-outline-secondary btn-xs py-0 px-1 nav-tab-move-btn" data-dir="1" data-nav-idx="${idx}" ${isLast ? 'disabled' : ''} title="下移">
+              <i class="fa-solid fa-arrow-down fa-2xs"></i>
+            </button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function initNavTabsConfigUI() {
+    let cached = '';
+    try { cached = localStorage.getItem(_NAV_STORAGE_KEY) || ''; } catch { /* ignore */ }
+    _navTabsConfig = _normalizeNavTabsConfig(cached);
+    renderNavTabsConfigEditor();
+    applyNavTabsConfigToHeader(_navTabsConfig);
+
+    const box = document.getElementById('navTabsConfigList');
+    if (box) {
+      box.addEventListener('change', (e) => {
+        const chk = e.target.closest('.nav-tab-vis-chk');
+        if (!chk) return;
+        const idx = Number(chk.getAttribute('data-nav-idx'));
+        if (!Number.isInteger(idx) || !_navTabsConfig[idx]) return;
+        if (_navTabsConfig[idx].id === 'tabSettings') {
+          chk.checked = true;
+          return;
+        }
+        _navTabsConfig[idx].visible = chk.checked;
+        applyNavTabsConfigToHeader(_navTabsConfig);
+      });
+      box.addEventListener('click', (e) => {
+        const btn = e.target.closest('.nav-tab-move-btn');
+        if (!btn) return;
+        const idx = Number(btn.getAttribute('data-nav-idx'));
+        const dir = Number(btn.getAttribute('data-dir'));
+        const target = idx + dir;
+        if (target < 0 || target >= _navTabsConfig.length) return;
+        const [moved] = _navTabsConfig.splice(idx, 1);
+        _navTabsConfig.splice(target, 0, moved);
+        renderNavTabsConfigEditor();
+        applyNavTabsConfigToHeader(_navTabsConfig);
+      });
+      box.addEventListener('dragstart', (e) => {
+        const row = e.target.closest('.nav-tab-cfg-row');
+        if (!row) return;
+        _navDragIdx = Number(row.getAttribute('data-nav-idx'));
+        row.style.opacity = '0.5';
+      });
+      box.addEventListener('dragend', (e) => {
+        const row = e.target.closest('.nav-tab-cfg-row');
+        if (row) row.style.opacity = '';
+        _navDragIdx = -1;
+      });
+      box.addEventListener('dragover', (e) => {
+        if (_navDragIdx >= 0) e.preventDefault();
+      });
+      box.addEventListener('drop', (e) => {
+        e.preventDefault();
+        const row = e.target.closest('.nav-tab-cfg-row');
+        if (!row || _navDragIdx < 0) return;
+        const dropIdx = Number(row.getAttribute('data-nav-idx'));
+        if (!Number.isInteger(dropIdx) || dropIdx === _navDragIdx) return;
+        const [moved] = _navTabsConfig.splice(_navDragIdx, 1);
+        _navTabsConfig.splice(dropIdx, 0, moved);
+        _navDragIdx = -1;
+        renderNavTabsConfigEditor();
+        applyNavTabsConfigToHeader(_navTabsConfig);
+      });
+    }
+
+    const btnReset = document.getElementById('btnResetNavTabsConfig');
+    if (btnReset) {
+      btnReset.addEventListener('click', () => {
+        _navTabsConfig = _normalizeNavTabsConfig([]);
+        renderNavTabsConfigEditor();
+        applyNavTabsConfigToHeader(_navTabsConfig);
+      });
+    }
+  }
+
   return {
     init, loadGlobalSettings, loadSymbols,
     editSymbol, deleteSymbol, getSymbolConfig,
-    updateSymbolPrice, updateSymbolDirection
+    updateSymbolPrice, updateSymbolDirection,
+    applyNavTabsConfigToHeader
   };
 })();

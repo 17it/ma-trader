@@ -1315,8 +1315,43 @@ class PaperAlphaEngine:
 
             # Normal mark-to-market update
             trade.unrealized_pnl = _calc_unrealized(trade.remaining_qty, price)
+
+            # 5. Profit milestone notifications (+100% / +200% margin ROE) for blowoff_short (Paper TG only)
+            milestone_msg: Optional[str] = None
+            if trade.strategy == "blowoff_short":
+                notional = float(trade.notional_usdt or 100.0)
+                lev = max(1, int(trade.leverage or 3))
+                margin = notional / lev
+                total_pnl = float(trade.realized_pnl or 0.0) + float(trade.unrealized_pnl or 0.0)
+                roe_pct = (total_pnl / margin * 100.0) if margin > 0 else 0.0
+                cur_lvl = int(trade.profit_notified_level or 0)
+                target_lvl = 0
+                if roe_pct >= 200.0 and cur_lvl < 200:
+                    target_lvl = 200
+                elif roe_pct >= 100.0 and cur_lvl < 100:
+                    target_lvl = 100
+                if target_lvl > 0:
+                    trade.profit_notified_level = target_lvl
+                    record_operation_log(
+                        log_type="blowoff_profit_milestone",
+                        title=f"{trade.symbol} 衰竭做空盈利突破 +{target_lvl}%",
+                        message=(
+                            f"#{trade.id} (模拟盘) 保证金收益率 +{roe_pct:.1f}% | 总净盈亏 {total_pnl:+.2f} U | "
+                            f"入场 {_fmt_price(trade.entry_price)} → 现价 {_fmt_price(price)}"
+                        ),
+                        level="success",
+                        symbol=trade.symbol,
+                        mode="paper",
+                    )
+                    milestone_msg = (
+                        f"🚀 【妖币衰竭做空·模拟盘盈利突破 +{target_lvl}%】\n"
+                        f"币种: `{_format_neutral_symbol(trade.symbol)}` (#{trade.id})\n"
+                        f"入场: `{_fmt_price(trade.entry_price)}` → 现价: `{_fmt_price(price)}`\n"
+                        f"总净盈亏: `+{total_pnl:.2f} U`（{lev}x 保证金收益率 `+{roe_pct:.1f}%`）"
+                    )
+
             session.commit()
-            return None
+            return milestone_msg
         except Exception as exc:
             session.rollback()
             logger.debug(f"PaperAlphaEngine step trade #{trade_id} error: {exc}")
