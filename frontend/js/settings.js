@@ -64,7 +64,6 @@ const SettingsManager = (() => {
   function init() {
     modalInstance = new bootstrap.Modal(document.getElementById('symbolModal'));
     initCollapsibleSettingsSections();
-    initNavTabsConfigUI();
 
     // slider label
     document.getElementById('symConfirm').addEventListener('input', (e) => {
@@ -136,6 +135,9 @@ const SettingsManager = (() => {
         startMonitorPolling();
       }
     });
+
+    // P1-6: Init nav tabs AFTER all shown.bs.tab listeners (app.js + monitor polling) are attached
+    initNavTabsConfigUI();
   }
 
   // ─── Server Resource Monitor ─────────────────────────────────────────
@@ -455,7 +457,10 @@ const SettingsManager = (() => {
     aaSetVal('squeezePaperMinNegFundingPct', 'squeeze_paper_min_neg_funding_pct', '-0.25');
     aaSetVal('squeezePaperMaxNegFundingPct', 'squeeze_paper_max_neg_funding_pct', '-0.80');
     const sqVolEl = document.getElementById('squeezePaperMinVolWan');
-    if (sqVolEl) sqVolEl.value = String(Math.round((parseFloat(settings.squeeze_paper_min_vol_usdt || '10000000') || 10000000) / 10000));
+    if (sqVolEl) {
+      const sqVolVal = parseFloat(settings.squeeze_paper_min_vol_usdt ?? '10000000');
+      sqVolEl.value = String(Number.isFinite(sqVolVal) ? Math.round(sqVolVal / 10000) : 1000);
+    }
     aaSetVal('squeezePaperMinSettleMins', 'squeeze_paper_min_settle_mins', '15');
 
     // Strategy 2 (Paper + Sub-account Live): Blow-Off Short
@@ -472,7 +477,10 @@ const SettingsManager = (() => {
     aaSetVal('blowoffPaperMinPullbackPct', 'blowoff_paper_min_pullback_pct', '5');
     aaSetVal('blowoffPaperMaxPullbackPct', 'blowoff_paper_max_pullback_pct', '22');
     const boVolEl = document.getElementById('blowoffPaperMinVolWan');
-    if (boVolEl) boVolEl.value = String(Math.round((parseFloat(settings.blowoff_paper_min_vol_usdt || '20000000') || 20000000) / 10000));
+    if (boVolEl) {
+      const boVolVal = parseFloat(settings.blowoff_paper_min_vol_usdt ?? '20000000');
+      boVolEl.value = String(Number.isFinite(boVolVal) ? Math.round(boVolVal / 10000) : 2000);
+    }
 
     // AI Advisor settings
     const aiEnEl = document.getElementById('aiEnabled');
@@ -507,6 +515,7 @@ const SettingsManager = (() => {
   }
 
   async function enableSubAccountHedgeMode() {
+    if (IS_DEMO) return;
     const btn = document.getElementById('btnEnableSubHedgeMode');
     const resEl = document.getElementById('subHedgeModeResult');
     if (!btn) return;
@@ -1081,6 +1090,10 @@ const SettingsManager = (() => {
         const row = e.target.closest('.nav-tab-cfg-row');
         if (!row) return;
         _navDragIdx = Number(row.getAttribute('data-nav-idx'));
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', String(_navDragIdx));
+        }
         row.style.opacity = '0.5';
       });
       box.addEventListener('dragend', (e) => {

@@ -394,6 +394,7 @@ class AnomalyAutoTrader:
             closed_rows = [r for r in all_rows if r.status == "closed"]
             win_closed = [r for r in closed_rows if float(r.realized_pnl or 0.0) > 0]
             total_realized = sum(float(r.realized_pnl or 0.0) for r in all_rows)
+            closed_realized = sum(float(r.realized_pnl or 0.0) for r in closed_rows)
             total_unrealized = sum(float(r.unrealized_pnl or 0.0) for r in active_rows)
             total_funding = sum(float(r.funding_paid or 0.0) for r in all_rows)
             win_rate = round(len(win_closed) / len(closed_rows) * 100.0, 1) if closed_rows else 0.0
@@ -416,6 +417,7 @@ class AnomalyAutoTrader:
                 "win_count": len(win_closed),
                 "win_rate": win_rate,
                 "realized_pnl": round(total_realized, 2),
+                "closed_realized_pnl": round(closed_realized, 2),
                 "unrealized_pnl": round(total_unrealized, 2),
                 "total_pnl": round(total_realized + total_unrealized, 2),
                 "total_funding_paid": round(total_funding, 2),
@@ -848,12 +850,17 @@ class AnomalyAutoTrader:
                 or c.get("max_5m_gain_pct", 0.0) > 0
             )
 
-        need_breakout_check = (can_paper and _needs_kline(paper_cfg)) or (can_live and _needs_kline(live_cfg))
+        need_breakout_check = (
+            force_kline_refresh
+            or (can_paper and _needs_kline(paper_cfg))
+            or (can_live and _needs_kline(live_cfg))
+        )
         if need_breakout_check:
             proxy = live_cfg.get("proxy") or paper_cfg.get("proxy")
             chk_res = await self._check_consolidation_and_volume_spike(
                 symbol, proxy, force_refresh=force_kline_refresh
             )
+            fresh_p = None
             if isinstance(chk_res, tuple) and len(chk_res) >= 6:
                 vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl, fresh_p, cur_5m_open = chk_res[:6]
                 if fresh_p is not None and fresh_p > 0:
@@ -866,6 +873,11 @@ class AnomalyAutoTrader:
                 vol_ratio, pre_24h_amp_pct, pre_24h_max_close, cur_5m_hl = chk_res[0], chk_res[1], chk_res[2], chk_res[3]
             elif isinstance(chk_res, tuple) and len(chk_res) == 2:
                 vol_ratio, pre_24h_amp_pct = chk_res[0], chk_res[1]
+
+            # P2-1: Fail-closed on 45s delayed confirmation if fresh kline/price could not be fetched
+            if force_kline_refresh and (fresh_p is None or float(fresh_p) <= 0):
+                logger.info("[ANOMALY_AUTO] Skip %s: 45s delayed confirm failed to fetch fresh kline/price (fail-closed)", symbol)
+                return None
 
             # Merge alert-time peak/low into cur_5m_hl so 45s delayed confirm always catches pulse-wick retrace
             if alert_high is not None and alert_low is not None:
@@ -1127,6 +1139,37 @@ class AnomalyAutoTrader:
                 symbol, pos["size"],
             )
             return None
+
+        # P0-3: Reverse One-Way Mode guard — refuse live LONG if sub-account is not in Hedge Mode and holds an active SHORT
+        if not bool(sub_exec._is_hedge_mode()):
+            from database import PaperAlphaTrade
+            cs2 = SessionLocal()
+            try:
+                conflict_short = (
+                    cs2.query(PaperAlphaTrade)
+                    .filter(
+                        PaperAlphaTrade.strategy == "blowoff_short",
+                        PaperAlphaTrade.mode == "live",
+                        PaperAlphaTrade.symbol == symbol,
+                        PaperAlphaTrade.status.in_(["open", "half_closed"]),
+                    )
+                    .first()
+                )
+            finally:
+                cs2.close()
+            if conflict_short is not None:
+                logger.warning(
+                    "[ANOMALY_AUTO] Skip LIVE %s: sub-account is in One-Way Mode and has active live BlowOffShort #%d",
+                    symbol, conflict_short.id,
+                )
+                return None
+            pos_short = sub_exec.get_position(symbol, direction="short")
+            if pos_short is None or float(pos_short.get("size") or 0.0) > 0:
+                logger.warning(
+                    "[ANOMALY_AUTO] Skip LIVE %s: sub-account is in One-Way Mode and holds/cannot verify exchange short position",
+                    symbol,
+                )
+                return None
         # Confirmed flat on Binance -> clear any stale pending-orphan marker for this symbol (C-2)
         self._pending_orphan_symbols.pop(symbol, None)
 

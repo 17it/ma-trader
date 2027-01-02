@@ -1866,6 +1866,7 @@ def list_anomaly_trades(
     win_closed = [r for r in closed_rows if float(r.realized_pnl or 0.0) > 0]
 
     total_realized = sum(float(r.realized_pnl or 0.0) for r in all_rows)
+    closed_realized = sum(float(r.realized_pnl or 0.0) for r in closed_rows)
     total_unrealized = sum(float(r.unrealized_pnl or 0.0) for r in active_rows)
     total_funding = sum(float(r.funding_paid or 0.0) for r in all_rows)
     win_rate = round(len(win_closed) / len(closed_rows) * 100.0, 1) if closed_rows else 0.0
@@ -1898,6 +1899,7 @@ def list_anomaly_trades(
         "win_count": len(win_closed),
         "win_rate": win_rate,
         "realized_pnl": round(total_realized, 2),
+        "closed_realized_pnl": round(closed_realized, 2),
         "unrealized_pnl": round(total_unrealized, 2),
         "total_pnl": round(total_realized + total_unrealized, 2),
         "total_funding_paid": round(total_funding, 2),
@@ -2455,7 +2457,7 @@ def delete_strategy_archive(
             .filter(
                 PaperAlphaTrade.archive_id == batch.id,
                 PaperAlphaTrade.close_time >= cd_cutoff,
-                PaperAlphaTrade.close_reason == "stop_loss",
+                PaperAlphaTrade.close_reason.in_(["stop_loss", "liquidation", "exchange_closed"]),
             )
             .first()
         )

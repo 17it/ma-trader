@@ -18,6 +18,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+import ccxt
 import httpx
 from sqlalchemy import and_, or_
 
@@ -242,13 +243,20 @@ class PaperAlphaEngine:
         if self._sub_executor is not None and self._sub_executor_fp == fp:
             return self._sub_executor
         try:
+            ccxt_cfg: Dict[str, Any] = {
+                "apiKey": sub_k,
+                "secret": sub_s,
+                "options": {"defaultType": "future"},
+                "enableRateLimit": True,
+                "timeout": 10000,
+            }
+            if proxy:
+                ccxt_cfg["proxies"] = {"http": proxy, "https": proxy}
+            ex = ccxt.binance(ccxt_cfg)
             self._sub_executor = Executor(
-                api_key=sub_k,
-                secret=sub_s,
+                exchange=ex,
+                config={"trading_mode": "live"},
                 is_paper=False,
-                proxy=proxy or None,
-                use_futures=True,
-                margin_mode="isolated",
             )
             self._sub_executor_fp = fp
             return self._sub_executor
@@ -719,13 +727,16 @@ class PaperAlphaEngine:
         return evaluated
 
     async def _scan_blowoff_short(self, prem_map: Dict[str, dict], tick_map: Dict[str, dict]) -> int:
-        cfg = self._read_settings("blowoff_short")
-        proxy = cfg["proxy"]
-        min_gain = float(cfg["min_24h_gain_pct"])
-        min_pb = float(cfg["min_pullback_pct"])
-        max_pb = float(cfg["max_pullback_pct"])
-        funding_guard = float(cfg["funding_guard_pct"])  # e.g. -0.30; refuse short if funding < -0.30%
-        min_vol = float(cfg["min_vol_usdt"])
+        cfg = self._read_settings("blowoff_short", mode="paper")
+        live_cfg = self._read_settings("blowoff_short", mode="live")
+        proxy = live_cfg.get("proxy") or cfg["proxy"]
+        # P2-2: Pre-filter using the union envelope of active environments so live candidates are never dropped by stricter paper settings
+        active_cfgs = [c for c in (cfg, live_cfg) if c.get("enabled")] or [cfg]
+        min_gain = min(float(c["min_24h_gain_pct"]) for c in active_cfgs)
+        min_pb = min(min(float(c["min_pullback_pct"]), float(c["max_pullback_pct"])) for c in active_cfgs)
+        max_pb = max(max(float(c["min_pullback_pct"]), float(c["max_pullback_pct"])) for c in active_cfgs)
+        funding_guard = min(float(c["funding_guard_pct"]) for c in active_cfgs)
+        min_vol = min(float(c["min_vol_usdt"]) for c in active_cfgs)
 
         # Top 24h parabolic gainers
         candidates: List[Tuple[float, str, dict, dict]] = []
@@ -911,7 +922,6 @@ class PaperAlphaEngine:
                 "note": note,
             })
 
-            live_cfg = self._read_settings("blowoff_short", mode="live")
             if not cfg["enabled"] and not live_cfg["enabled"]:
                 await asyncio.to_thread(
                     self._record_signal_sync,
@@ -930,28 +940,37 @@ class PaperAlphaEngine:
                 )
                 continue
 
-            # Paper environment open (if enabled)
+            # Paper environment open (evaluated against exact paper thresholds)
             opened_paper = False
             skip_paper = ""
             if cfg["enabled"]:
-                peak_sl_p = peak_val * 1.025
-                cap_sl_p = price * (1.0 + cfg["sl_pct"] / 100.0)
-                hard_sl_p = min(peak_sl_p, cap_sl_p)
-                if hard_sl_p <= price * 1.015:
-                    hard_sl_p = price * (1.0 + min(cfg["sl_pct"], 8.0) / 100.0)
-                opened_paper, skip_paper = await self._try_open_trade(
-                    strategy="blowoff_short",
-                    direction="short",
-                    symbol=sym,
-                    entry_price=price,
-                    cfg=cfg,
-                    custom_sl_price=hard_sl_p,
-                    entry_funding_pct=fr_pct,
-                    entry_basis_pct=basis_pct,
-                    entry_oi_usdt=oi_usdt,
-                    entry_change_24h_pct=chg_24h,
-                    entry_note=note,
+                p_min_pb = min(cfg["min_pullback_pct"], cfg["max_pullback_pct"])
+                p_max_pb = max(cfg["min_pullback_pct"], cfg["max_pullback_pct"])
+                paper_ok = (
+                    chg_24h >= cfg["min_24h_gain_pct"]
+                    and qvol >= cfg["min_vol_usdt"]
+                    and fr_pct >= cfg["funding_guard_pct"]
+                    and p_min_pb <= pullback_pct <= p_max_pb
                 )
+                if paper_ok:
+                    peak_sl_p = peak_val * 1.025
+                    cap_sl_p = price * (1.0 + cfg["sl_pct"] / 100.0)
+                    hard_sl_p = min(peak_sl_p, cap_sl_p)
+                    if hard_sl_p <= price * 1.015:
+                        hard_sl_p = price * (1.0 + min(cfg["sl_pct"], 8.0) / 100.0)
+                    opened_paper, skip_paper = await self._try_open_trade(
+                        strategy="blowoff_short",
+                        direction="short",
+                        symbol=sym,
+                        entry_price=price,
+                        cfg=cfg,
+                        custom_sl_price=hard_sl_p,
+                        entry_funding_pct=fr_pct,
+                        entry_basis_pct=basis_pct,
+                        entry_oi_usdt=oi_usdt,
+                        entry_change_24h_pct=chg_24h,
+                        entry_note=note,
+                    )
 
             # Sub-account LIVE environment open (if enabled, evaluated against live thresholds)
             opened_live = False
@@ -1290,7 +1309,14 @@ class PaperAlphaEngine:
             if recent_sl is not None:
                 return False, None, f"{symbol} 实盘处于止损冷却期内({_SL_COOLDOWN_HOURS:.0f}h)"
 
-            # Safety guard: if sub-account is NOT in Hedge Mode and has an active live AnomalyTrade LONG on same symbol, refuse!
+            # P0-3: Fail-closed exchange-level SHORT check + One-Way Mode LONG conflict guard
+            pos_short = sub_exec.get_position(symbol, direction="short")
+            if pos_short is None:
+                return False, None, f"{symbol} 无法核实子账户交易所空单持仓（fail-closed）"
+            if float(pos_short.get("size") or 0.0) > 0:
+                return False, None, f"{symbol} 交易所子账户已存在空单持仓(size={pos_short.get('size')})"
+            self._pending_orphan_short_symbols.pop(symbol, None)
+
             is_hedged = bool(sub_exec._is_hedge_mode())
             if not is_hedged:
                 conflict_long = (
@@ -1308,6 +1334,13 @@ class PaperAlphaEngine:
                         None,
                         f"子账户未开启双向持仓模式且存在同币种异动实盘多单(#{conflict_long.id})，已跳过防误平",
                     )
+                pos_long = sub_exec.get_position(symbol, direction="long")
+                if pos_long is None or float(pos_long.get("size") or 0.0) > 0:
+                    return (
+                        False,
+                        None,
+                        f"子账户未开启双向持仓模式且交易所存在同币种多单或无法核实，已跳过防误平",
+                    )
         finally:
             session.close()
 
@@ -1319,25 +1352,28 @@ class PaperAlphaEngine:
             qty = float(sub_exec._fmt_qty(symbol, raw_qty))
             if qty <= 0:
                 return False, None, f"{symbol} 计算下单数量低于交易所最小步长"
-            min_notional = float(sub_exec._get_min_notional(symbol) or 5.0)
+            _, lim_notional = sub_exec._get_market_limits(symbol)
+            min_notional = float(lim_notional if (lim_notional and lim_notional > 0) else 5.0)
             if qty * entry_price < min_notional:
                 return False, None, f"{symbol} 名义价值低于交易所最小下单额 ({min_notional:.1f} U)"
         except Exception as exc:
             return False, None, f"{symbol} 交易对精度校验失败: {exc}"
 
         try:
-            order_res = sub_exec.open_position(
+            order_res = sub_exec.open_trade(
                 symbol=symbol,
                 direction="short",
+                entry_price=entry_price,
+                stop_loss=hard_sl,
+                take_profit=0.0,
                 quantity=qty,
                 leverage=leverage,
-                stop_loss=hard_sl,
-                take_profit=None,
-                entry_price=entry_price,
+                is_paper=False,
+                margin_mode="isolated",
             )
         except Exception as exc:
             self._pending_orphan_short_symbols[symbol] = time.time()
-            logger.error(f"[BLOWOFF_LIVE] open_position failed for {symbol}: {exc}")
+            logger.error(f"[BLOWOFF_LIVE] open_trade failed for {symbol}: {exc}")
             return False, None, f"交易所开空失败: {exc}"
 
         if not isinstance(order_res, dict) or not order_res.get("success", True):
@@ -1346,9 +1382,13 @@ class PaperAlphaEngine:
         fill_price = float(order_res.get("entry_price") or order_res.get("fill_price") or entry_price)
         filled_qty = float(order_res.get("quantity") or qty)
         actual_sl = float(order_res.get("stop_loss") or hard_sl)
-        open_fee = float(order_res.get("fee") or (filled_qty * fill_price * TAKER_FEE_RATE))
+        open_fee = (
+            float(order_res["entry_fee"])
+            if order_res.get("entry_fee") is not None
+            else (filled_qty * fill_price * TAKER_FEE_RATE)
+        )
         tp_half_price = max(fill_price * 0.05, fill_price * (1.0 - cfg["tp_half_pct"] / 100.0))
-        ex_oid = str(order_res.get("order_id") or "") or None
+        ex_oid = str(order_res.get("exchange_order_id") or order_res.get("order_id") or "") or None
         sl_oid = str(order_res.get("sl_order_id") or "") or None
 
         session2 = SessionLocal()
@@ -1404,6 +1444,8 @@ class PaperAlphaEngine:
             return True, self.serialize_trade(trade), ""
         except Exception as exc:
             session2.rollback()
+            # P1-3: Register for orphan cleanup so a filled live short is never left untracked on DB failure
+            self._pending_orphan_short_symbols[symbol] = time.time()
             logger.error(f"[BLOWOFF_LIVE] Persist live trade failed for {symbol}: {exc}")
             return False, None, str(exc)
         finally:
@@ -1835,7 +1877,8 @@ class PaperAlphaEngine:
                 "sl_order_id": t.sl_order_id,
                 "open_time": _ensure_utc(t.tp_half_time) if t.tp_half_done else _ensure_utc(t.open_time),
                 "strict_close_since": bool(t.tp_half_done),
-                "skip_entry_fee_recovery": bool(t.tp_half_done),
+                "entry_fee": 0.0,
+                "skip_entry_fee_recovery": True,
             }
             sym = t.symbol
         finally:
@@ -1843,7 +1886,8 @@ class PaperAlphaEngine:
 
         if is_passive_reconcile:
             pos_chk = sub_exec.get_position(sym, direction="short")
-            if pos_chk is not None and float(pos_chk.get("size") or 0.0) > 0:
+            # P1-1: Fail-closed when get_position returns None (transient API failure) so we never cancel SL or close an open position
+            if pos_chk is None or float(pos_chk.get("size") or 0.0) > 0:
                 return None, None
             sub_exec._cancel_all_open_sl_orders(sym, direction="short")
             close_res = sub_exec.close_position(req, exit_price=price, reason=reason)
@@ -1860,9 +1904,14 @@ class PaperAlphaEngine:
             rem = float(t.remaining_qty or 0.0)
             gross = (float(t.entry_price) - exit_p) * rem
             close_fee = (
-                float(close_res["exit_fee"])
-                if isinstance(close_res, dict) and close_res.get("exit_fee") is not None
+                float(close_res["fee"])
+                if isinstance(close_res, dict) and close_res.get("fee") is not None
                 else (rem * exit_p * TAKER_FEE_RATE)
+            )
+            final_reason = (
+                str(close_res.get("close_reason") or "").strip()
+                if isinstance(close_res, dict) and close_res.get("close_reason")
+                else reason
             )
             t.fee_paid = float(t.fee_paid or 0.0) + close_fee
             t.realized_pnl = float(t.realized_pnl or 0.0) + gross - close_fee
@@ -1870,7 +1919,7 @@ class PaperAlphaEngine:
             t.remaining_qty = 0.0
             t.last_price = exit_p
             t.exit_price = exit_p
-            t.close_reason = reason
+            t.close_reason = final_reason
             t.status = "closed"
             t.close_time = now_utc
             t.sl_order_id = None
@@ -1882,7 +1931,7 @@ class PaperAlphaEngine:
                 log_type="blowoff_short_live_close",
                 title=f"{t.symbol} 妖币衰竭实盘平仓",
                 message=(
-                    f"#{t.id} {reason} | 入场: {_fmt_price(t.entry_price)} | "
+                    f"#{t.id} {final_reason} | 入场: {_fmt_price(t.entry_price)} | "
                     f"出场: {_fmt_price(exit_p)} | 净盈亏: {pnl:+.2f} U"
                 ),
                 level="success" if pnl >= 0 else "warning",
@@ -1892,7 +1941,7 @@ class PaperAlphaEngine:
             msg = (
                 f"{'✅' if pnl >= 0 else '🛑'} 【妖币衰竭做空·实盘平仓】\n"
                 f"币种: `{_format_neutral_symbol(t.symbol)}` (#{t.id})\n"
-                f"原因: `{reason}` | 入场: `{_fmt_price(t.entry_price)}` → 出场: `{_fmt_price(exit_p)}`\n"
+                f"原因: `{final_reason}` | 入场: `{_fmt_price(t.entry_price)}` → 出场: `{_fmt_price(exit_p)}`\n"
                 f"总净盈亏: `{pnl:+.2f} U` (含费率 `{float(t.funding_paid or 0.0):+.2f} U`)"
             )
             return ser, msg
@@ -2021,11 +2070,40 @@ class PaperAlphaEngine:
                 logger.warning(f"[BLOWOFF_LIVE] TP-half failed for #{trade_id}: {exc}")
                 return None, False
 
-            if not isinstance(part_res, dict) or part_res.get("unsplittable"):
+            if not isinstance(part_res, dict):
                 return None, False
             if part_res.get("already_closed_on_exchange"):
                 _, msg = self._execute_live_close_and_persist(trade_id, sub_exec, price, "stop_loss", is_passive_reconcile=True)
                 return msg, bool(msg)
+            # P1-2: Persist breakeven SL when position is unsplittable (1 min lot) to prevent infinite 3s SL-replace loop
+            if part_res.get("unsplittable"):
+                s_u = SessionLocal()
+                try:
+                    t = s_u.query(PaperAlphaTrade).filter(PaperAlphaTrade.id == trade_id).first()
+                    if not t or t.status != "open":
+                        return None, False
+                    t.tp_half_done = True
+                    t.tp_half_time = datetime.now(timezone.utc) + timedelta(seconds=1)
+                    t.breakeven_armed = True
+                    t.status = "half_closed"
+                    t.stop_loss_price = float(part_res.get("stop_loss") or be_sl)
+                    sl_ok = bool(part_res.get("sl_updated", True))
+                    new_sl_id = part_res.get("sl_order_id")
+                    t.sl_order_id = str(new_sl_id) if (sl_ok and new_sl_id) else None
+                    if sl_ok:
+                        self._sl_repair_failures.pop(trade_id, None)
+                    else:
+                        self._sl_repair_failures[trade_id] = self._sl_repair_failures.get(trade_id, 0) + 1
+                    s_u.commit()
+                    return (
+                        f"🛡️ 【妖币衰竭做空·实盘保本追踪（最小步长不可拆）】\n"
+                        f"币种: `{_format_neutral_symbol(t.symbol)}` (#{t.id}) | 止损已移至保本 `{_fmt_price(t.stop_loss_price)}`"
+                    ), False
+                except Exception:
+                    s_u.rollback()
+                    return None, False
+                finally:
+                    s_u.close()
 
             s2 = SessionLocal()
             try:
@@ -2120,6 +2198,7 @@ class PaperAlphaEngine:
             sym = trade.symbol
             strat = trade.strategy
             mode = trade.mode or "paper"
+            fallback_price = float(trade.last_price or trade.entry_price or 0.0)
         finally:
             session.close()
 
@@ -2132,7 +2211,12 @@ class PaperAlphaEngine:
                 if sub_exec is None:
                     raise RuntimeError("子账户 API Key 未配置，无法执行实盘平仓")
                 closed, msg = await asyncio.to_thread(
-                    self._execute_live_close_and_persist, trade_id, sub_exec, float(price or 0.0), "manual", is_passive_reconcile=False
+                    self._execute_live_close_and_persist,
+                    trade_id,
+                    sub_exec,
+                    float(price or fallback_price),
+                    "manual",
+                    is_passive_reconcile=False,
                 )
                 if msg:
                     await self._send_notice(cfg, msg, wx_title=f"衰竭做空手动平仓: {_format_neutral_symbol(sym)}")
@@ -2242,6 +2326,7 @@ class PaperAlphaEngine:
             win_closed = [r for r in closed_rows if float(r.realized_pnl or 0.0) > 0]
 
             total_realized = sum(float(r.realized_pnl or 0.0) for r in all_rows)
+            closed_realized = sum(float(r.realized_pnl or 0.0) for r in closed_rows)
             total_unrealized = sum(float(r.unrealized_pnl or 0.0) for r in active_rows)
             total_funding = sum(float(r.funding_paid or 0.0) for r in all_rows)
             win_rate = round(len(win_closed) / len(closed_rows) * 100.0, 1) if closed_rows else 0.0
@@ -2280,6 +2365,7 @@ class PaperAlphaEngine:
                 "win_count": len(win_closed),
                 "win_rate": win_rate,
                 "realized_pnl": round(total_realized, 2),
+                "closed_realized_pnl": round(closed_realized, 2),
                 "unrealized_pnl": round(total_unrealized, 2),
                 "total_pnl": round(total_realized + total_unrealized, 2),
                 "total_funding_paid": round(total_funding, 2),

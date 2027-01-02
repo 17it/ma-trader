@@ -95,7 +95,10 @@ const AppController = (() => {
       }
     }
 
-    // 1. Init Sub-managers
+    // 1. Setup DOM Event Listeners BEFORE SettingsManager.init() so shown.bs.tab triggers load on hidden-chart reload (P1-6)
+    setupEventListeners();
+
+    // 2. Init Sub-managers
     if (typeof ChartManager !== 'undefined') {
       ChartManager.init();
       ChartManager.setOnReachStart(() => {
@@ -104,9 +107,6 @@ const AppController = (() => {
     }
     if (typeof SettingsManager !== 'undefined') SettingsManager.init();
     if (typeof BacktestManager !== 'undefined') BacktestManager.init();
-
-    // 2. Setup DOM Event Listeners
-    setupEventListeners();
 
     // 3. Start Clock
     updateClock();
@@ -637,6 +637,10 @@ const AppController = (() => {
         ? 'badge bg-info-subtle text-info border border-info-subtle ms-1'
         : 'badge bg-danger-subtle text-danger border border-danger-subtle ms-1';
     }
+    const boToggleWrap = document.getElementById('boQuickToggleWrap');
+    if (boToggleWrap) {
+      boToggleWrap.title = IS_DEMO ? '开启/关闭妖币衰竭做空模拟自动开仓' : '开启/关闭妖币衰竭做空子账户实盘自动开仓';
+    }
 
     // Sim order panel on homepage sidebar is only shown in /demo
     const simPanel = document.getElementById('simOrderPanel');
@@ -673,7 +677,10 @@ const AppController = (() => {
     if (aiGrp) aiGrp.style.display = IS_DEMO ? 'none' : '';
     if (subKeyGrp) subKeyGrp.style.display = IS_DEMO ? 'none' : '';
     if (subSecGrp) subSecGrp.style.display = IS_DEMO ? 'none' : '';
-    if (subHedgeGrp) subHedgeGrp.style.display = IS_DEMO ? 'none' : '';
+    if (subHedgeGrp) {
+      subHedgeGrp.classList.toggle('d-none', IS_DEMO);
+      subHedgeGrp.classList.toggle('d-flex', !IS_DEMO);
+    }
     if (btnClearAnomLogs) btnClearAnomLogs.style.display = IS_DEMO ? 'none' : '';
     if (notifyTitle && IS_DEMO) notifyTitle.textContent = '消息通知（TG）';
   }
@@ -2893,8 +2900,9 @@ const AppController = (() => {
         });
       }
     });
+    const envTag = _paModeFor(strat) === 'live' ? '实盘' : '模拟';
     TradeKlineModal.open({
-      title: `${m.label}模拟 #${tradeId || ''} ${symUpper} · 15m K线买卖点`,
+      title: `${m.label}${envTag} #${tradeId || ''} ${symUpper} · 15m K线买卖点`,
       symbol: symUpper,
       timeframe: '15m',
       trades: modalTrades,
@@ -2978,7 +2986,8 @@ const AppController = (() => {
     }
 
     if (items.length === 0) {
-      const emptyMsg = `暂无${m.label}模拟交易记录（每 60 秒自动扫描全市场，也可点击右上角「立即扫描」）`;
+      const envTag = data.mode === 'live' ? '实盘' : '模拟';
+      const emptyMsg = `暂无${m.label}${envTag}交易记录（每 60 秒自动扫描全市场，也可点击右上角「立即扫描」）`;
       if (tbody) tbody.innerHTML = `<tr><td colspan="10" class="text-center text-secondary py-4">${emptyMsg}</td></tr>`;
       if (mobileList) mobileList.innerHTML = `<div class="text-center text-secondary py-4 small">${emptyMsg}</div>`;
       return;
@@ -3401,9 +3410,11 @@ const AppController = (() => {
       const wr = snap && snap.win_rate !== undefined
         ? Number(snap.win_rate || 0).toFixed(1)
         : '0.0';
-      const realized = snap && snap.realized_pnl !== undefined
-        ? Number(snap.realized_pnl || 0)
-        : (cfg.getTrades() || []).filter(t => t.status === 'closed').reduce((acc, t) => acc + Number(t.realized_pnl || 0), 0);
+      const realized = snap && snap.closed_realized_pnl !== undefined
+        ? Number(snap.closed_realized_pnl || 0)
+        : (snap && snap.realized_pnl !== undefined
+          ? Number(snap.realized_pnl || 0)
+          : (cfg.getTrades() || []).filter(t => t.status === 'closed').reduce((acc, t) => acc + Number(t.realized_pnl || 0), 0));
       const cls = realized >= 0 ? 'text-success' : 'text-danger';
       if (sumEl) {
         sumEl.innerHTML = `即将归档 <strong>${closedCount}</strong> 笔已平仓记录 · 胜率 <strong>${wr}%</strong> · 已实现盈亏 <strong class="${cls}">${realized >= 0 ? '+' : ''}${realized.toFixed(2)} U</strong>`;
