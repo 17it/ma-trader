@@ -126,6 +126,8 @@ ANOMALY_AUTO_SCOPED_KEYS = (
     "anomaly_auto_max_pre_24h_amp_pct",
     "anomaly_auto_require_breakout_24h",
     "anomaly_auto_max_5m_wick_retrace_pct",
+    "anomaly_auto_confirm_delay_sec",
+    "anomaly_auto_max_5m_gain_pct",
     "anomaly_auto_trail_drawdown_pct",
     "anomaly_auto_high_funding_pct",
     "anomaly_auto_high_funding_streak",

@@ -583,6 +583,8 @@ DEFAULT_SETTINGS = {
     "anomaly_auto_max_pre_24h_amp_pct": "20",
     "anomaly_auto_require_breakout_24h": "1",
     "anomaly_auto_max_5m_wick_retrace_pct": "30",
+    "anomaly_auto_confirm_delay_sec": "45",
+    "anomaly_auto_max_5m_gain_pct": "100",
     "anomaly_auto_trail_drawdown_pct": "25",
     "anomaly_auto_high_funding_pct": "0.15",
     "anomaly_auto_high_funding_streak": "3",

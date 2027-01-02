@@ -419,6 +419,8 @@ const SettingsManager = (() => {
     const aaBrkEl = document.getElementById('anomalyAutoRequireBreakout24h');
     if (aaBrkEl) aaBrkEl.checked = String(settings.anomaly_auto_require_breakout_24h ?? '1') !== '0';
     aaSetVal('anomalyAutoMax5mWickRetracePct', 'anomaly_auto_max_5m_wick_retrace_pct', '30');
+    aaSetVal('anomalyAutoConfirmDelaySec', 'anomaly_auto_confirm_delay_sec', '45');
+    aaSetVal('anomalyAutoMax5mGainPct', 'anomaly_auto_max_5m_gain_pct', '100');
     aaSetVal('anomalyAutoTrailDrawdownPct', 'anomaly_auto_trail_drawdown_pct', '25');
     aaSetVal('anomalyAutoHighFundingPct', 'anomaly_auto_high_funding_pct', '0.15');
     aaSetVal('anomalyAutoHighFundingStreak', 'anomaly_auto_high_funding_streak', '3');
@@ -553,6 +555,8 @@ const SettingsManager = (() => {
       anomaly_auto_max_pre_24h_amp_pct: (document.getElementById('anomalyAutoMaxPre24hAmpPct')?.value ?? '20').toString().trim() || '20',
       anomaly_auto_require_breakout_24h: document.getElementById('anomalyAutoRequireBreakout24h')?.checked ? '1' : '0',
       anomaly_auto_max_5m_wick_retrace_pct: (document.getElementById('anomalyAutoMax5mWickRetracePct')?.value ?? '30').toString().trim() || '30',
+      anomaly_auto_confirm_delay_sec: (document.getElementById('anomalyAutoConfirmDelaySec')?.value ?? '45').toString().trim() || '45',
+      anomaly_auto_max_5m_gain_pct: (document.getElementById('anomalyAutoMax5mGainPct')?.value ?? '100').toString().trim() || '100',
       anomaly_auto_trail_drawdown_pct: (document.getElementById('anomalyAutoTrailDrawdownPct')?.value ?? '25').toString().trim() || '25',
       anomaly_auto_high_funding_pct: (document.getElementById('anomalyAutoHighFundingPct')?.value ?? '0.15').toString().trim() || '0.15',
       anomaly_auto_high_funding_streak: (document.getElementById('anomalyAutoHighFundingStreak')?.value ?? '3').toString().trim() || '3',
