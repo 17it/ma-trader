@@ -550,6 +550,12 @@
                         <label class="form-label" style="font-size:11px">子账户 API Secret <span class="badge bg-warning-subtle text-warning border border-warning-subtle ms-1" style="font-size:9px">实盘专用</span></label>
                         <input type="password" class="form-control form-control-sm" id="anomalySubBinanceSecret" placeholder="仅实盘需填独立子账户 Secret" autocomplete="off" />
                       </div>
+                      <div class="col-12 d-flex align-items-center justify-content-between mt-1" id="anomalySubHedgeGroup">
+                        <button type="button" class="btn btn-outline-warning btn-sm" id="btnEnableSubHedgeMode" title="通过币安 API 检测并将虚拟子账户 U 本位合约一键切换为双向持仓模式">
+                          <i class="fa-solid fa-arrows-left-right me-1"></i>检测 / 一键开启子账户双向持仓
+                        </button>
+                        <span class="small text-secondary" id="subHedgeModeResult" style="font-size:11px"></span>
+                      </div>
                     </div>
                     <div class="form-text text-secondary mt-1" style="font-size:11px">
                       匹配「顺势轻仓偏多」+ 缩量横盘放量突破；翻倍出半后自动保本并监控资金费率与动能衰竭追踪止盈

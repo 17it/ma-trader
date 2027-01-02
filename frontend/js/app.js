@@ -661,6 +661,7 @@ const AppController = (() => {
     const aiGrp = document.getElementById('aiSettingsGroup');
     const subKeyGrp = document.getElementById('anomalySubKeyGroup');
     const subSecGrp = document.getElementById('anomalySubSecretGroup');
+    const subHedgeGrp = document.getElementById('anomalySubHedgeGroup');
     const notifyTitle = document.getElementById('notifySettingsTitle');
     const btnClearAnomLogs = document.getElementById('btnClearAnomalyLogs');
     if (binanceBlk) binanceBlk.style.display = IS_DEMO ? 'none' : '';
@@ -672,6 +673,7 @@ const AppController = (() => {
     if (aiGrp) aiGrp.style.display = IS_DEMO ? 'none' : '';
     if (subKeyGrp) subKeyGrp.style.display = IS_DEMO ? 'none' : '';
     if (subSecGrp) subSecGrp.style.display = IS_DEMO ? 'none' : '';
+    if (subHedgeGrp) subHedgeGrp.style.display = IS_DEMO ? 'none' : '';
     if (btnClearAnomLogs) btnClearAnomLogs.style.display = IS_DEMO ? 'none' : '';
     if (notifyTitle && IS_DEMO) notifyTitle.textContent = '消息通知（TG）';
   }

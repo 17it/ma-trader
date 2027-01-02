@@ -117,6 +117,10 @@ const SettingsManager = (() => {
     if (btnTestAi) {
       btnTestAi.addEventListener('click', testAiConnection);
     }
+    const btnSubHedge = document.getElementById('btnEnableSubHedgeMode');
+    if (btnSubHedge) {
+      btnSubHedge.addEventListener('click', enableSubAccountHedgeMode);
+    }
 
     // server monitor polling (only while Settings tab is visible)
     const tabSettingsLink = document.querySelector('a[href="#tabSettings"]');
@@ -500,6 +504,36 @@ const SettingsManager = (() => {
     renderNavTabsConfigEditor();
     applyNavTabsConfigToHeader(_navTabsConfig);
     try { localStorage.setItem(_NAV_STORAGE_KEY, JSON.stringify(_navTabsConfig)); } catch { /* ignore */ }
+  }
+
+  async function enableSubAccountHedgeMode() {
+    const btn = document.getElementById('btnEnableSubHedgeMode');
+    const resEl = document.getElementById('subHedgeModeResult');
+    if (!btn) return;
+    if (!confirm('将通过币安 API 检测并把虚拟子账户切换为「双向持仓模式（Hedge Mode）」。\n请确保子账户当前无持仓、无挂单，继续吗？')) return;
+    const orig = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>处理中…';
+    if (resEl) { resEl.className = 'small text-secondary'; resEl.textContent = ''; }
+    try {
+      const res = await fetch('/api/settings/sub-account/hedge-mode?enable=true', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (resEl) {
+        resEl.className = data.hedge_mode ? 'small text-success fw-semibold' : 'small text-warning';
+        resEl.textContent = data.hedge_mode ? '✓ 双向持仓已开启' : '单向持仓';
+      }
+      alert('✅ ' + (data.message || '操作成功'));
+    } catch (err) {
+      if (resEl) {
+        resEl.className = 'small text-danger';
+        resEl.textContent = '✗ 切换失败';
+      }
+      alert('❌ ' + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = orig;
+    }
   }
 
   async function testAiConnection() {

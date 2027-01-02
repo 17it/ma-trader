@@ -1062,6 +1062,93 @@ async def test_wechat_notification(
     }
 
 
+@router.post("/settings/sub-account/hedge-mode", summary="Check or enable Hedge Mode on sub-account")
+async def enable_sub_account_hedge_mode(
+    request: Request,
+    enable: bool = Query(True),
+    db: Session = Depends(get_db),
+):
+    """Query or switch the dedicated Binance Futures sub-account to Hedge Mode (dualSidePosition=true)."""
+    import asyncio as _asyncio
+    from executor import Executor
+    from data_feed import _normalize_httpx_proxy
+    from database import record_operation_log
+
+    cfg = get_all_settings(db)
+    sub_k = (cfg.get("anomaly_sub_binance_key") or "").strip()
+    sub_s = (cfg.get("anomaly_sub_binance_secret") or "").strip()
+    main_k = (cfg.get("binance_key") or "").strip()
+    proxy = _normalize_httpx_proxy(cfg.get("http_proxy"))
+
+    if not sub_k or not sub_s:
+        raise HTTPException(status_code=400, detail="请先填写并保存「子账户 API Key」和「子账户 API Secret」")
+    if main_k and sub_k == main_k:
+        raise HTTPException(status_code=400, detail="子账户 API Key 不能与主账户相同")
+
+    def _run_hedge_sync():
+        ex = Executor(api_key=sub_k, secret=sub_s, is_paper=False, proxy=proxy, use_futures=True, margin_mode="isolated")
+        if ex.exchange is None:
+            raise RuntimeError("交易所客户端初始化失败")
+        cur = ex._is_hedge_mode(refresh=True)
+        if cur:
+            return True, False
+        if not enable:
+            return False, False
+        try:
+            ex.exchange.set_position_mode(True)
+        except Exception as e1:
+            msg1 = str(e1)
+            if "-4059" in msg1 or "No need to change position side" in msg1:
+                return True, False
+            if "-4068" in msg1 or "exists position" in msg1.lower() or "open order" in msg1.lower():
+                raise ValueError("切换失败：子账户当前存在持仓或未成交挂单，请先全部平仓并撤单后再试")
+            # Fallback to raw Binance endpoint
+            try:
+                ex.exchange.fapiPrivatePostPositionSideDual({"dualSidePosition": "true"})
+            except Exception as e2:
+                msg2 = str(e2)
+                if "-4059" in msg2 or "No need to change position side" in msg2:
+                    return True, False
+                if "-4068" in msg2 or "exists position" in msg2.lower() or "open order" in msg2.lower():
+                    raise ValueError("切换失败：子账户当前存在持仓或未成交挂单，请先全部平仓并撤单后再试")
+                raise RuntimeError(msg2)
+        after = ex._is_hedge_mode(refresh=True)
+        return bool(after), True
+
+    try:
+        is_hedged, changed = await _asyncio.to_thread(_run_hedge_sync)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"币安接口调用失败：{exc}")
+
+    # Refresh cached _hedge_mode on live engines so they pick up the new mode immediately
+    for attr in ("anomaly_trader", "paper_alpha_engine"):
+        eng = getattr(request.app.state, attr, None)
+        sub_ex = getattr(eng, "_sub_executor", None) if eng is not None else None
+        if sub_ex is not None:
+            sub_ex._hedge_mode = is_hedged
+
+    if changed:
+        record_operation_log(
+            log_type="sub_hedge_mode",
+            title="子账户已切换为双向持仓模式",
+            message="已通过币安 API 将虚拟子账户 U 本位合约切换为双向持仓模式（Hedge Mode）",
+            level="success",
+            mode="live",
+        )
+
+    return {
+        "hedge_mode": is_hedged,
+        "changed": changed,
+        "message": (
+            "子账户已成功切换为「双向持仓模式（Hedge Mode）」！"
+            if changed
+            else ("子账户当前已是「双向持仓模式（Hedge Mode）」！" if is_hedged else "子账户当前仍为「单向持仓模式」")
+        ),
+    }
+
+
 @router.post("/settings/test-ai", summary="Test AI LLM advisor connection")
 async def test_ai_connection(
     db: Session = Depends(get_db),
