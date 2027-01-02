@@ -342,6 +342,7 @@ class PaperAlphaTrade(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     strategy = Column(String(32), nullable=False, index=True)            # "short_squeeze" | "blowoff_short"
+    mode = Column(String(16), default="paper", nullable=False, index=True)  # "paper" | "live"
     symbol = Column(String(32), nullable=False, index=True)
     direction = Column(String(16), nullable=False)                       # "long" | "short"
     status = Column(String(20), default="open", nullable=False, index=True)  # "open" | "half_closed" | "closed"
@@ -371,6 +372,8 @@ class PaperAlphaTrade(Base):
     entry_oi_usdt = Column(Float, nullable=True)
     entry_change_24h_pct = Column(Float, nullable=True)
     entry_note = Column(String, nullable=True)
+    exchange_order_id = Column(String(64), nullable=True)
+    sl_order_id = Column(String(64), nullable=True)
     archive_id = Column(Integer, nullable=True, index=True)
     profit_notified_level = Column(Integer, default=0, nullable=False)
     open_time = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
@@ -401,6 +404,7 @@ class PaperAlphaSignal(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     strategy = Column(String(32), nullable=False, index=True)            # "short_squeeze" | "blowoff_short"
+    mode = Column(String(16), default="paper", nullable=False, index=True)  # "paper" | "live"
     symbol = Column(String(32), nullable=False, index=True)
     decision = Column(String(24), default="watching", nullable=False, index=True)  # "opened" | "watching" | "filtered"
     price = Column(Float, nullable=False)
@@ -613,14 +617,14 @@ DEFAULT_SETTINGS = {
     "squeeze_paper_max_neg_funding_pct": "-0.80",
     "squeeze_paper_min_vol_usdt": "10000000",
     "squeeze_paper_min_settle_mins": "15",
-    # Strategy 2 (Paper-only): Blow-Off Short
-    "blowoff_paper_enabled": "1",
-    "blowoff_paper_notional_usdt": "100",
-    "blowoff_paper_leverage": "3",
+    # Strategy 2 (Paper + Sub-account Live): Blow-Off Short (live defaults conservative & disabled)
+    "blowoff_paper_enabled": "0",
+    "blowoff_paper_notional_usdt": "50",
+    "blowoff_paper_leverage": "2",
     "blowoff_paper_sl_pct": "12",
     "blowoff_paper_tp_half_pct": "15",
     "blowoff_paper_trail_dd_pct": "6",
-    "blowoff_paper_max_concurrent": "5",
+    "blowoff_paper_max_concurrent": "3",
     "blowoff_paper_min_24h_gain_pct": "35",
     "blowoff_paper_min_pullback_pct": "5",
     "blowoff_paper_max_pullback_pct": "22",
@@ -822,6 +826,13 @@ def create_tables() -> None:
 
         pa_trade_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(paper_alpha_trades)")).fetchall()}
         if pa_trade_cols:
+            if "mode" not in pa_trade_cols:
+                conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN mode VARCHAR(16) NOT NULL DEFAULT 'paper'"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_paper_alpha_trades_mode ON paper_alpha_trades (mode)"))
+            if "exchange_order_id" not in pa_trade_cols:
+                conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN exchange_order_id VARCHAR(64)"))
+            if "sl_order_id" not in pa_trade_cols:
+                conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN sl_order_id VARCHAR(64)"))
             if "archive_id" not in pa_trade_cols:
                 conn.execute(text("ALTER TABLE paper_alpha_trades ADD COLUMN archive_id INTEGER"))
                 conn.execute(text("CREATE INDEX IF NOT EXISTS ix_paper_alpha_trades_archive_id ON paper_alpha_trades (archive_id)"))
@@ -869,6 +880,27 @@ def create_tables() -> None:
                 base_row = db.query(SettingModel).filter(SettingModel.key == pkey).first()
                 base_val = (base_row.value if base_row else DEFAULT_SETTINGS.get(pkey, "")) or ""
                 db.add(SettingModel(key=paper_key, value=base_val))
+
+        # One-time safe migration for blowoff_short dual-env (paper vs live):
+        # ensure paper keeps its previous enabled/100U/3x/5-slot defaults, while live ALWAYS starts disabled (0).
+        db.flush()
+        if not db.query(SettingModel).filter(SettingModel.key == "_migrated_blowoff_live_v1").first():
+            paper_bo_defaults = {
+                "blowoff_paper_enabled": "1",
+                "blowoff_paper_notional_usdt": "100",
+                "blowoff_paper_leverage": "3",
+                "blowoff_paper_max_concurrent": "5",
+            }
+            for bkey, pdef in paper_bo_defaults.items():
+                pk = f"paper:{bkey}"
+                if not db.query(SettingModel).filter(SettingModel.key == pk).first():
+                    db.add(SettingModel(key=pk, value=pdef))
+            live_bo_en = db.query(SettingModel).filter(SettingModel.key == "blowoff_paper_enabled").first()
+            if live_bo_en:
+                live_bo_en.value = "0"
+            else:
+                db.add(SettingModel(key="blowoff_paper_enabled", value="0"))
+            db.add(SettingModel(key="_migrated_blowoff_live_v1", value="1"))
 
         # Seed default symbols if empty (for both live and paper)
         if not db.query(SymbolConfig).first():

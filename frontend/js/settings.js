@@ -454,12 +454,12 @@ const SettingsManager = (() => {
     if (sqVolEl) sqVolEl.value = String(Math.round((parseFloat(settings.squeeze_paper_min_vol_usdt || '10000000') || 10000000) / 10000));
     aaSetVal('squeezePaperMinSettleMins', 'squeeze_paper_min_settle_mins', '15');
 
-    // Strategy 2 (Paper-only): Blow-Off Short
+    // Strategy 2 (Paper + Sub-account Live): Blow-Off Short
     const boEnEl = document.getElementById('blowoffPaperEnabled');
-    if (boEnEl) boEnEl.checked = String(settings.blowoff_paper_enabled ?? '1') !== '0';
-    aaSetVal('blowoffPaperMaxConcurrent', 'blowoff_paper_max_concurrent', '5');
-    aaSetVal('blowoffPaperNotionalUsdt', 'blowoff_paper_notional_usdt', '100');
-    aaSetVal('blowoffPaperLeverage', 'blowoff_paper_leverage', '3');
+    if (boEnEl) boEnEl.checked = String(settings.blowoff_paper_enabled ?? (IS_DEMO ? '1' : '0')) === '1';
+    aaSetVal('blowoffPaperMaxConcurrent', 'blowoff_paper_max_concurrent', IS_DEMO ? '5' : '3');
+    aaSetVal('blowoffPaperNotionalUsdt', 'blowoff_paper_notional_usdt', IS_DEMO ? '100' : '50');
+    aaSetVal('blowoffPaperLeverage', 'blowoff_paper_leverage', IS_DEMO ? '3' : '2');
     aaSetVal('blowoffPaperSlPct', 'blowoff_paper_sl_pct', '12');
     aaSetVal('blowoffPaperTpHalfPct', 'blowoff_paper_tp_half_pct', '15');
     aaSetVal('blowoffPaperTrailDdPct', 'blowoff_paper_trail_dd_pct', '6');
@@ -590,20 +590,20 @@ const SettingsManager = (() => {
       payload.squeeze_paper_max_neg_funding_pct = (document.getElementById('squeezePaperMaxNegFundingPct')?.value ?? '-1.20').toString().trim() || '-1.20';
       payload.squeeze_paper_min_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('squeezePaperMinVolWan')?.value ?? '1000') || 0) * 10000)));
       payload.squeeze_paper_min_settle_mins = (document.getElementById('squeezePaperMinSettleMins')?.value ?? '15').toString().trim() || '15';
-
-      payload.blowoff_paper_enabled = document.getElementById('blowoffPaperEnabled')?.checked ? '1' : '0';
-      payload.blowoff_paper_max_concurrent = (document.getElementById('blowoffPaperMaxConcurrent')?.value ?? '5').toString().trim() || '5';
-      payload.blowoff_paper_notional_usdt = (document.getElementById('blowoffPaperNotionalUsdt')?.value ?? '100').toString().trim() || '100';
-      payload.blowoff_paper_leverage = (document.getElementById('blowoffPaperLeverage')?.value ?? '3').toString().trim() || '3';
-      payload.blowoff_paper_sl_pct = (document.getElementById('blowoffPaperSlPct')?.value ?? '12').toString().trim() || '12';
-      payload.blowoff_paper_tp_half_pct = (document.getElementById('blowoffPaperTpHalfPct')?.value ?? '15').toString().trim() || '15';
-      payload.blowoff_paper_trail_dd_pct = (document.getElementById('blowoffPaperTrailDdPct')?.value ?? '6').toString().trim() || '6';
-      payload.blowoff_paper_min_24h_gain_pct = (document.getElementById('blowoffPaperMin24hGainPct')?.value ?? '35').toString().trim() || '35';
-      payload.blowoff_paper_funding_guard_pct = (document.getElementById('blowoffPaperFundingGuardPct')?.value ?? '-0.30').toString().trim() || '-0.30';
-      payload.blowoff_paper_min_pullback_pct = (document.getElementById('blowoffPaperMinPullbackPct')?.value ?? '5').toString().trim() || '5';
-      payload.blowoff_paper_max_pullback_pct = (document.getElementById('blowoffPaperMaxPullbackPct')?.value ?? '22').toString().trim() || '22';
-      payload.blowoff_paper_min_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('blowoffPaperMinVolWan')?.value ?? '2000') || 0) * 10000)));
     }
+    // Blow-Off Short is independently configurable in BOTH Paper and Live
+    payload.blowoff_paper_enabled = document.getElementById('blowoffPaperEnabled')?.checked ? '1' : '0';
+    payload.blowoff_paper_max_concurrent = (document.getElementById('blowoffPaperMaxConcurrent')?.value ?? (IS_DEMO ? '5' : '3')).toString().trim() || (IS_DEMO ? '5' : '3');
+    payload.blowoff_paper_notional_usdt = (document.getElementById('blowoffPaperNotionalUsdt')?.value ?? (IS_DEMO ? '100' : '50')).toString().trim() || (IS_DEMO ? '100' : '50');
+    payload.blowoff_paper_leverage = (document.getElementById('blowoffPaperLeverage')?.value ?? (IS_DEMO ? '3' : '2')).toString().trim() || (IS_DEMO ? '3' : '2');
+    payload.blowoff_paper_sl_pct = (document.getElementById('blowoffPaperSlPct')?.value ?? '12').toString().trim() || '12';
+    payload.blowoff_paper_tp_half_pct = (document.getElementById('blowoffPaperTpHalfPct')?.value ?? '15').toString().trim() || '15';
+    payload.blowoff_paper_trail_dd_pct = (document.getElementById('blowoffPaperTrailDdPct')?.value ?? '6').toString().trim() || '6';
+    payload.blowoff_paper_min_24h_gain_pct = (document.getElementById('blowoffPaperMin24hGainPct')?.value ?? '35').toString().trim() || '35';
+    payload.blowoff_paper_funding_guard_pct = (document.getElementById('blowoffPaperFundingGuardPct')?.value ?? '-0.30').toString().trim() || '-0.30';
+    payload.blowoff_paper_min_pullback_pct = (document.getElementById('blowoffPaperMinPullbackPct')?.value ?? '5').toString().trim() || '5';
+    payload.blowoff_paper_max_pullback_pct = (document.getElementById('blowoffPaperMaxPullbackPct')?.value ?? '22').toString().trim() || '22';
+    payload.blowoff_paper_min_vol_usdt = String(Math.max(0, Math.round((parseFloat(document.getElementById('blowoffPaperMinVolWan')?.value ?? '2000') || 0) * 10000)));
     if (!IS_DEMO) {
       payload.binance_key = document.getElementById('binanceKey').value.trim();
       payload.binance_secret = document.getElementById('binanceSecret').value.trim();
@@ -897,7 +897,7 @@ const SettingsManager = (() => {
     { id: 'tabStats', label: '统计', paperOnly: false },
     { id: 'tabAnomalyLogs', label: '异动查询', paperOnly: false },
     { id: 'tabShortSqueeze', label: '负费率逼空', paperOnly: true },
-    { id: 'tabBlowOffShort', label: '衰竭做空', paperOnly: true },
+    { id: 'tabBlowOffShort', label: '衰竭做空', paperOnly: false },
     { id: 'tabBacktest', label: '回测', paperOnly: true },
     { id: 'tabSettings', label: '设置', paperOnly: false, locked: true },
     { id: 'tabLogs', label: '日志', paperOnly: false },

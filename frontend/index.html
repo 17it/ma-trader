@@ -166,7 +166,7 @@
           <i class="fa-solid fa-fire text-warning me-1"></i>负费率逼空
         </a>
       </li>
-      <li class="nav-item" id="navBlowOffShortItem" style="display:none;">
+      <li class="nav-item" id="navBlowOffShortItem">
         <a class="nav-link" data-bs-toggle="tab" href="#tabBlowOffShort">
           <i class="fa-solid fa-arrow-trend-down text-danger me-1"></i>衰竭做空
         </a>
@@ -614,14 +614,14 @@
                     </div>
                   </div>
 
-                  <!-- 5.6 Strategy 2: Paper-only Blow-Off Short -->
-                  <div class="settings-section-box" id="blowoffPaperSettingsGroup" style="display:none;">
+                  <!-- 5.6 Strategy 2: Paper + Sub-account Live Blow-Off Short -->
+                  <div class="settings-section-box" id="blowoffPaperSettingsGroup">
                     <div class="settings-section-header">
-                      <span><i class="fa-solid fa-arrow-trend-down me-1 text-danger"></i>妖币衰竭做空（模拟盘 · 只做空）</span>
+                      <span><i class="fa-solid fa-arrow-trend-down me-1 text-danger"></i>妖币衰竭做空（独立执行器 · 只做空）</span>
                       <div class="d-flex align-items-center gap-2">
-                        <span class="badge bg-info-subtle text-info border border-info-subtle" style="font-size:10px">模拟盘专用</span>
+                        <span class="badge bg-primary-subtle text-primary border border-primary-subtle" style="font-size:10px">独立设置</span>
                         <div class="form-check form-switch mb-0">
-                          <input class="form-check-input" type="checkbox" role="switch" id="blowoffPaperEnabled" checked />
+                          <input class="form-check-input" type="checkbox" role="switch" id="blowoffPaperEnabled" />
                         </div>
                       </div>
                     </div>
@@ -1649,7 +1649,7 @@
           <div class="card card-dark mb-3">
             <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
               <div class="d-flex flex-wrap align-items-center gap-2">
-                <span><i class="fa-solid fa-arrow-trend-down text-danger me-2"></i>妖币衰竭做空模拟交易 <span class="badge bg-info-subtle text-info border border-info-subtle ms-1" style="font-size:10px">模拟盘专用 · 做空</span></span>
+                <span><i class="fa-solid fa-arrow-trend-down text-danger me-2"></i>妖币衰竭做空交易 <span class="badge bg-info-subtle text-info border border-info-subtle ms-1" id="boEnvBadge" style="font-size:10px">模拟盘 · 做空</span></span>
                 <span class="badge bg-secondary-subtle text-secondary" id="boStatusBadge">未启用</span>
                 <span class="text-secondary small" id="boSlotBadge">持仓 0 / 5</span>
                 <span class="small fw-semibold" id="boTotalPnl">净盈亏 +0.00 U</span>

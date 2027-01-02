@@ -201,8 +201,8 @@ def extract_env_settings(raw_settings: Dict[str, str], env: str = "live") -> Dic
     paper_view.pop("anomaly_sub_binance_secret", None)
     paper_view.pop("pushplus_token", None)
     paper_view.pop("ai_api_key", None)
-    # Isolate paper TG and anomaly_auto settings from live values; fall back to DEFAULT_SETTINGS if unset
-    for k in ("telegram_token", "telegram_chat_id", *ANOMALY_AUTO_SCOPED_KEYS):
+    # Isolate paper TG, anomaly_auto, paper_alpha, and nav_tabs settings from live values
+    for k in ("telegram_token", "telegram_chat_id", "ui_nav_tabs_config", *ANOMALY_AUTO_SCOPED_KEYS, *PAPER_ALPHA_SCOPED_KEYS):
         paper_view[k] = DEFAULT_SETTINGS.get(k, "")
     for k in PAPER_SCOPED_SETTING_KEYS:
         pk = f"paper:{k}"

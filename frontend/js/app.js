@@ -621,16 +621,21 @@ const AppController = (() => {
     if (navBt) navBt.style.display = IS_DEMO ? '' : 'none';
     if (tabBt && !IS_DEMO) tabBt.classList.remove('active', 'show');
 
-    // Strategy 1 (Short Squeeze) & Strategy 2 (Blow-Off Short) tabs & settings are Paper-only
-    ['navShortSqueezeItem', 'navBlowOffShortItem', 'squeezePaperSettingsGroup', 'blowoffPaperSettingsGroup'].forEach(id => {
+    // Strategy 1 (Short Squeeze) is Paper-only; Strategy 2 (Blow-Off Short) is available in BOTH Paper & Live
+    ['navShortSqueezeItem', 'squeezePaperSettingsGroup'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.style.display = IS_DEMO ? '' : 'none';
     });
     if (!IS_DEMO) {
-      ['tabShortSqueeze', 'tabBlowOffShort'].forEach(id => {
-        const pane = document.getElementById(id);
-        if (pane) pane.classList.remove('active', 'show');
-      });
+      const sqPane = document.getElementById('tabShortSqueeze');
+      if (sqPane) sqPane.classList.remove('active', 'show');
+    }
+    const boEnvBadge = document.getElementById('boEnvBadge');
+    if (boEnvBadge) {
+      boEnvBadge.textContent = IS_DEMO ? '模拟盘 · 做空' : '子账户实盘 · 做空';
+      boEnvBadge.className = IS_DEMO
+        ? 'badge bg-info-subtle text-info border border-info-subtle ms-1'
+        : 'badge bg-danger-subtle text-danger border border-danger-subtle ms-1';
     }
 
     // Sim order panel on homepage sidebar is only shown in /demo
@@ -2698,9 +2703,13 @@ const AppController = (() => {
     blowoff_short: { statusFilter: 'all', decisionFilter: '', page: 1, tradesPage: 1, trades: [], lastTradesData: null },
   };
 
+  function _paModeFor(strat) {
+    return (strat === 'blowoff_short' && !IS_DEMO) ? 'live' : 'paper';
+  }
+
   function setupPaperAlphaUI() {
-    if (!IS_DEMO) return;
     Object.entries(_PA_META).forEach(([strat, m]) => {
+      if (strat === 'short_squeeze' && !IS_DEMO) return;
       const p = m.prefix;
       const P = p.charAt(0).toUpperCase() + p.slice(1);
       const tabLink = document.querySelector(`a[href="${m.tabHref}"]`);
@@ -2729,8 +2738,15 @@ const AppController = (() => {
       const quickToggle = document.getElementById(`${p}QuickToggle`);
       if (quickToggle) {
         quickToggle.addEventListener('change', async () => {
+          const modeQ = _paModeFor(strat);
+          if (modeQ === 'live' && quickToggle.checked) {
+            if (!confirm('确认开启【妖币衰竭做空 · 子账户实盘】自动开仓吗？请确保币安子账户已配置独立 Key 并开启双向持仓模式。')) {
+              quickToggle.checked = false;
+              return;
+            }
+          }
           try {
-            const res = await fetch(`/api/paper-alpha/${strat}/toggle?enabled=${quickToggle.checked ? 'true' : 'false'}`, { method: 'POST' });
+            const res = await fetch(`/api/paper-alpha/${strat}/toggle?enabled=${quickToggle.checked ? 'true' : 'false'}&mode=${modeQ}`, { method: 'POST' });
             if (res.ok) {
               loadPaperAlphaTrades(strat);
             } else {
@@ -2764,8 +2780,9 @@ const AppController = (() => {
       const btnClrT = document.getElementById(`btnClear${P}Trades`);
       if (btnClrT) {
         btnClrT.addEventListener('click', async () => {
-          if (!confirm(`确定清空所有已平仓的${m.label}模拟记录吗？`)) return;
-          const res = await fetch(`/api/paper-alpha/${strat}/trades/clear?confirm=true`, { method: 'POST' });
+          const modeQ = _paModeFor(strat);
+          if (!confirm(`确定清空所有已平仓的${m.label}${modeQ === 'live' ? '实盘' : '模拟'}记录吗？`)) return;
+          const res = await fetch(`/api/paper-alpha/${strat}/trades/clear?mode=${modeQ}&confirm=true`, { method: 'POST' });
           if (res.ok) loadPaperAlphaTrades(strat);
         });
       }
@@ -2782,9 +2799,10 @@ const AppController = (() => {
         const closeBtn = e.target.closest('.btn-close-pa-trade');
         if (closeBtn) {
           const tid = closeBtn.getAttribute('data-trade-id');
-          if (!tid || !confirm(`确定按市价手动平仓${m.label}模拟单 #${tid} 吗？`)) return;
+          const modeQ = _paModeFor(strat);
+          if (!tid || !confirm(`确定按市价手动平仓${m.label}${modeQ === 'live' ? '实盘' : '模拟'}单 #${tid} 吗？`)) return;
           try {
-            const res = await fetch(`/api/paper-alpha/${strat}/trades/${tid}/close`, { method: 'POST' });
+            const res = await fetch(`/api/paper-alpha/${strat}/trades/${tid}/close?mode=${modeQ}`, { method: 'POST' });
             if (res.ok) {
               loadPaperAlphaTrades(strat);
             } else {
@@ -2882,10 +2900,11 @@ const AppController = (() => {
   }
 
   async function loadPaperAlphaTrades(strat) {
-    if (!IS_DEMO) return;
+    if (strat === 'short_squeeze' && !IS_DEMO) return;
     const st = _paState[strat]?.statusFilter || 'all';
+    const modeQ = _paModeFor(strat);
     try {
-      const res = await fetch(`/api/paper-alpha/${strat}/trades?status=${encodeURIComponent(st)}&limit=500`);
+      const res = await fetch(`/api/paper-alpha/${strat}/trades?status=${encodeURIComponent(st)}&mode=${modeQ}&limit=500`);
       if (!res.ok) return;
       const data = await res.json();
       renderPaperAlphaTrades(strat, data);
@@ -2934,10 +2953,17 @@ const AppController = (() => {
 
     if (quickToggle) quickToggle.checked = Boolean(data.enabled);
     if (stBadge) {
-      stBadge.textContent = data.enabled ? '运行中' : '已暂停';
-      stBadge.className = data.enabled
-        ? 'badge bg-success-subtle text-success border border-success-subtle'
-        : 'badge bg-secondary-subtle text-secondary';
+      const needsKey = (data.mode === 'live') && Boolean(data.enabled) && data.live_ready === false;
+      if (needsKey) {
+        stBadge.textContent = '待配子账户Key';
+        stBadge.className = 'badge bg-warning-subtle text-warning border border-warning-subtle';
+      } else if (data.enabled) {
+        stBadge.textContent = '运行中';
+        stBadge.className = 'badge bg-success-subtle text-success border border-success-subtle';
+      } else {
+        stBadge.textContent = '已暂停';
+        stBadge.className = 'badge bg-secondary-subtle text-secondary';
+      }
     }
     if (slotBadge) slotBadge.textContent = `持仓 ${data.active_count ?? 0} / ${data.max_concurrent ?? 5}`;
     if (pnlEl) {
@@ -3079,7 +3105,7 @@ const AppController = (() => {
   }
 
   async function loadPaperAlphaSignals(strat) {
-    if (!IS_DEMO) return;
+    if (strat === 'short_squeeze' && !IS_DEMO) return;
     const m = _PA_META[strat];
     if (!m) return;
     const p = m.prefix;
@@ -3222,7 +3248,7 @@ const AppController = (() => {
       btnViewId: 'btnViewBoArchives',
       badgeId: 'boArchiveCountBadge',
       klineTf: '15m',
-      getMode: () => 'paper',
+      getMode: () => APP_ENV,
       getTrades: () => _paState.blowoff_short?.trades || [],
       getLastData: () => _paState.blowoff_short?.lastTradesData || null,
       reload: () => loadPaperAlphaTrades('blowoff_short'),
@@ -4003,8 +4029,9 @@ const AppController = (() => {
       }
 
       case 'paper_alpha_update': {
-        if (!IS_DEMO) break;
+        if (msg.mode && msg.mode !== APP_ENV) break;
         const strat = msg.strategy;
+        if (strat === 'short_squeeze' && !IS_DEMO) break;
         const snap = msg.data;
         if (!strat || !_paState[strat] || !snap || typeof snap !== 'object') break;
         const st = _paState[strat].statusFilter || 'all';

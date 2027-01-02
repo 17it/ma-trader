@@ -1450,6 +1450,10 @@ class AnomalyAutoTrader:
                 p_sym = _clean_symbol(p.get("symbol") or info.get("symbol", ""))
                 if p_sym not in sizes:
                     continue
+                pos_side = str(info.get("positionSide") or p.get("side") or "").upper()
+                if pos_side == "SHORT":
+                    # In Hedge Mode, strictly ignore the SHORT leg (owned by BlowOffShort live engine)
+                    continue
                 raw_amt = info.get("positionAmt")
                 if raw_amt is not None:
                     amt = float(raw_amt)

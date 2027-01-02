@@ -1992,11 +1992,16 @@ async def clear_closed_anomaly_trades(
 # Paper-Only Alpha Strategies (Strategy 1: short_squeeze, Strategy 2: blowoff_short)
 # ---------------------------------------------------------------------------
 
-def _validate_alpha_strategy(strategy: str) -> str:
+def _validate_alpha_strategy(strategy: str, mode: str = "paper") -> Tuple[str, str]:
     s = (strategy or "").strip().lower()
     if s not in ("short_squeeze", "blowoff_short"):
-        raise HTTPException(status_code=400, detail="不支持的模拟策略类型，仅支持 short_squeeze 或 blowoff_short")
-    return s
+        raise HTTPException(status_code=400, detail="不支持的策略类型，仅支持 short_squeeze 或 blowoff_short")
+    m = (mode or "paper").strip().lower()
+    if m not in ("paper", "live"):
+        raise HTTPException(status_code=400, detail="mode 仅支持 paper 或 live")
+    if s == "short_squeeze" and m == "live":
+        raise HTTPException(status_code=400, detail="负费率逼空策略仅支持模拟盘（paper）")
+    return s, m
 
 
 @router.get("/paper-alpha/{strategy}/trades")
@@ -2004,13 +2009,14 @@ def list_paper_alpha_trades(
     strategy: str,
     request: Request,
     status: str = Query("all", pattern="^(all|active|closed)$"),
-    limit: int = Query(100, ge=1, le=500),
+    mode: str = Query("paper", pattern="^(paper|live)$"),
+    limit: int = Query(500, ge=1, le=500),
 ):
-    strat = _validate_alpha_strategy(strategy)
+    strat, eff_mode = _validate_alpha_strategy(strategy, mode)
     engine = getattr(request.app.state, "paper_alpha_engine", None)
     if engine is None:
-        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
-    return engine.build_snapshot_sync(strat, status=status, limit=limit)
+        raise HTTPException(status_code=503, detail="策略引擎未初始化")
+    return engine.build_snapshot_sync(strat, status=status, limit=limit, mode=eff_mode)
 
 
 @router.post("/paper-alpha/{strategy}/toggle")
@@ -2018,35 +2024,38 @@ async def toggle_paper_alpha_strategy(
     strategy: str,
     request: Request,
     enabled: bool = Query(...),
+    mode: str = Query("paper", pattern="^(paper|live)$"),
 ):
-    strat = _validate_alpha_strategy(strategy)
+    strat, eff_mode = _validate_alpha_strategy(strategy, mode)
     cfg_mgr = getattr(request.app.state, "config", None)
     engine = getattr(request.app.state, "paper_alpha_engine", None)
     if cfg_mgr is None:
         raise HTTPException(status_code=503, detail="配置服务未初始化")
-    setting_key = (
-        "paper:squeeze_paper_enabled" if strat == "short_squeeze" else "paper:blowoff_paper_enabled"
-    )
+    if strat == "short_squeeze":
+        setting_key = "paper:squeeze_paper_enabled"
+    else:
+        setting_key = "blowoff_paper_enabled" if eff_mode == "live" else "paper:blowoff_paper_enabled"
     cfg_mgr.set(setting_key, "1" if enabled else "0")
     if engine is not None:
-        await engine.broadcast_snapshot(strat)
+        await engine.broadcast_snapshot(strat, mode=eff_mode)
     label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+    env_label = "实盘" if eff_mode == "live" else "模拟盘"
     record_operation_log(
         log_type=f"{strat}_toggle",
-        title=f"{label}模拟盘开关切换",
-        message=f"已{'开启' if enabled else '关闭'}{label}模拟自动开仓",
+        title=f"{label}{env_label}开关切换",
+        message=f"已{'开启' if enabled else '关闭'}{label}{env_label}自动开仓",
         level="info",
-        mode="paper",
+        mode=eff_mode,
     )
-    return {"strategy": strat, "enabled": enabled}
+    return {"strategy": strat, "mode": eff_mode, "enabled": enabled}
 
 
 @router.post("/paper-alpha/{strategy}/scan")
 async def trigger_paper_alpha_scan(strategy: str, request: Request):
-    strat = _validate_alpha_strategy(strategy)
+    strat, _ = _validate_alpha_strategy(strategy, "paper")
     engine = getattr(request.app.state, "paper_alpha_engine", None)
     if engine is None:
-        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+        raise HTTPException(status_code=503, detail="策略引擎未初始化")
     res = await engine.run_scan_cycle(strategy=strat, force_refresh=True)
     return {"status": "ok", "strategy": strat, "evaluated": res.get(strat, 0)}
 
@@ -2056,35 +2065,44 @@ async def manual_close_paper_alpha_trade(
     strategy: str,
     trade_id: int,
     request: Request,
+    mode: Optional[str] = Query(None, pattern="^(paper|live)$"),
     db: Session = Depends(get_db),
 ):
-    strat = _validate_alpha_strategy(strategy)
+    strat, _ = _validate_alpha_strategy(strategy, mode or "paper")
     engine = getattr(request.app.state, "paper_alpha_engine", None)
     if engine is None:
-        raise HTTPException(status_code=503, detail="模拟策略引擎未初始化")
+        raise HTTPException(status_code=503, detail="策略引擎未初始化")
     target = (
         db.query(PaperAlphaTrade)
         .filter(PaperAlphaTrade.id == trade_id, PaperAlphaTrade.strategy == strat)
         .first()
     )
     if target is None or target.status == "closed":
-        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
-    closed = await engine.close_trade_manually(trade_id)
+        raise HTTPException(status_code=404, detail="未找到该持仓或已平仓")
+    if mode is not None and (target.mode or "paper") != mode:
+        raise HTTPException(status_code=403, detail="禁止跨环境平仓（模拟盘/实盘模式不匹配）")
+    try:
+        closed = await engine.close_trade_manually(trade_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"交易所实盘平仓失败: {exc}")
     if closed is None:
-        raise HTTPException(status_code=404, detail="未找到该模拟持仓或已平仓")
-    pnl_val = float(closed.get("realized_pnl") or 0.0)
-    label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
-    record_operation_log(
-        log_type=f"{strat}_manual_close",
-        title=f"{closed.get('symbol', '')} {label}手动平仓",
-        message=(
-            f"模拟单 #{trade_id} 手动平仓 | 入场: {closed.get('entry_price')} | "
-            f"出场: {closed.get('exit_price')} | 净盈亏: {pnl_val:+.2f} U"
-        ),
-        level="success" if pnl_val >= 0 else "warning",
-        symbol=closed.get("symbol"),
-        mode="paper",
-    )
+        raise HTTPException(status_code=404, detail="未找到该持仓或已平仓")
+    if (closed.get("mode") or "paper") != "live":
+        pnl_val = float(closed.get("realized_pnl") or 0.0)
+        label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
+        record_operation_log(
+            log_type=f"{strat}_manual_close",
+            title=f"{closed.get('symbol', '')} {label}手动平仓",
+            message=(
+                f"模拟单 #{trade_id} 手动平仓 | 入场: {closed.get('entry_price')} | "
+                f"出场: {closed.get('exit_price')} | 净盈亏: {pnl_val:+.2f} U"
+            ),
+            level="success" if pnl_val >= 0 else "warning",
+            symbol=closed.get("symbol"),
+            mode="paper",
+        )
     return {"status": "closed", "trade": closed}
 
 
@@ -2092,35 +2110,37 @@ async def manual_close_paper_alpha_trade(
 async def clear_closed_paper_alpha_trades(
     strategy: str,
     request: Request,
+    mode: str = Query("paper", pattern="^(paper|live)$"),
     confirm: bool = Query(False),
     db: Session = Depends(get_db),
 ):
-    strat = _validate_alpha_strategy(strategy)
+    strat, eff_mode = _validate_alpha_strategy(strategy, mode)
     if not confirm:
-        raise HTTPException(status_code=400, detail="清空模拟交易记录需二次确认（confirm=true）")
+        raise HTTPException(status_code=400, detail="清空交易记录需二次确认（confirm=true）")
     cd_cutoff = datetime.now(timezone.utc) - timedelta(hours=2.0)
     q = db.query(PaperAlphaTrade).filter(
         PaperAlphaTrade.strategy == strat,
+        PaperAlphaTrade.mode == eff_mode,
         PaperAlphaTrade.status == "closed",
         PaperAlphaTrade.archive_id.is_(None),
         or_(
             PaperAlphaTrade.close_time.is_(None),
             PaperAlphaTrade.close_time < cd_cutoff,
-            PaperAlphaTrade.close_reason != "stop_loss",
+            ~PaperAlphaTrade.close_reason.in_(["stop_loss", "liquidation", "exchange_closed"]),
         ),
     )
     deleted = q.delete(synchronize_session=False)
     db.commit()
     engine = getattr(request.app.state, "paper_alpha_engine", None)
     if engine is not None:
-        await engine.broadcast_snapshot(strat)
+        await engine.broadcast_snapshot(strat, mode=eff_mode)
     label = "负费率逼空" if strat == "short_squeeze" else "妖币衰竭做空"
     record_operation_log(
         log_type=f"{strat}_clear_trades",
         title=f"清空{label}已平仓记录",
-        message=f"已清空 {deleted} 条{label}模拟已平仓记录",
+        message=f"已清空 {eff_mode} 模式下 {deleted} 条{label}已平仓记录",
         level="warning",
-        mode="paper",
+        mode=eff_mode,
     )
     return {"status": "cleared", "deleted": deleted}
 
@@ -2135,7 +2155,7 @@ def list_paper_alpha_signals(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    strat = _validate_alpha_strategy(strategy)
+    strat, _ = _validate_alpha_strategy(strategy, "paper")
     q = db.query(PaperAlphaSignal).filter(PaperAlphaSignal.strategy == strat)
     if decision and decision in ("opened", "watching", "filtered"):
         q = q.filter(PaperAlphaSignal.decision == decision)
@@ -2195,7 +2215,7 @@ def clear_paper_alpha_signals(
     confirm: bool = Query(False),
     db: Session = Depends(get_db),
 ):
-    strat = _validate_alpha_strategy(strategy)
+    strat, _ = _validate_alpha_strategy(strategy, "paper")
     if not confirm:
         raise HTTPException(status_code=400, detail="清空扫描信号记录需二次确认（confirm=true）")
     deleted = (
@@ -2248,7 +2268,7 @@ def list_strategy_archives(
     mode: str = Query("paper", pattern="^(paper|live)$"),
     db: Session = Depends(get_db),
 ):
-    eff_mode = mode if scope == "anomaly" else "paper"
+    eff_mode = mode if scope in ("anomaly", "blowoff_short") else "paper"
     rows = (
         db.query(StrategyTradeArchive)
         .filter(StrategyTradeArchive.scope == scope, StrategyTradeArchive.mode == eff_mode)
@@ -2268,7 +2288,7 @@ async def create_strategy_archive(
     if scope not in _ARCHIVE_SCOPE_LABELS:
         raise HTTPException(status_code=400, detail="不支持的归档类型")
     req_mode = str(payload.get("mode") or "paper").strip().lower()
-    eff_mode = req_mode if (scope == "anomaly" and req_mode in ("paper", "live")) else "paper"
+    eff_mode = req_mode if (scope in ("anomaly", "blowoff_short") and req_mode in ("paper", "live")) else "paper"
     raw_title = str(payload.get("title") or "").strip()[:120]
 
     if scope == "anomaly":
@@ -2287,6 +2307,7 @@ async def create_strategy_archive(
             db.query(PaperAlphaTrade)
             .filter(
                 PaperAlphaTrade.strategy == scope,
+                PaperAlphaTrade.mode == eff_mode,
                 PaperAlphaTrade.status == "closed",
                 PaperAlphaTrade.archive_id.is_(None),
             )
@@ -2335,7 +2356,7 @@ async def create_strategy_archive(
     else:
         engine = getattr(request.app.state, "paper_alpha_engine", None)
         if engine is not None:
-            await engine.broadcast_snapshot(scope)
+            await engine.broadcast_snapshot(scope, mode=eff_mode)
 
     record_operation_log(
         log_type="archive",
