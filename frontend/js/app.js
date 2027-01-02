@@ -69,7 +69,7 @@ const AppController = (() => {
     anomalyLogsPageSize: 20,
     anomalyLogsTotal: 0,
     anomalyLogsTotalPages: 1,
-    anomalyTradesStatusFilter: 'all'
+    anomalyTradesStatusFilter: 'active'
   };
 
   // ─── Initialization ────────────────────────────────────────────────
@@ -2353,7 +2353,7 @@ const AppController = (() => {
   // ─── Independent Anomaly Auto-Trader Panel ──────────────────────────────
   async function loadAnomalyTrades() {
     try {
-      const st = state.anomalyTradesStatusFilter || 'all';
+      const st = state.anomalyTradesStatusFilter || 'active';
       const res = await fetch(`/api/anomaly-trades?status=${encodeURIComponent(st)}&mode=${APP_ENV}&limit=500`);
       if (!res.ok) return;
       const data = await res.json();
@@ -2701,8 +2701,8 @@ const AppController = (() => {
     },
   };
   const _paState = {
-    short_squeeze: { statusFilter: 'all', decisionFilter: '', page: 1, tradesPage: 1, trades: [], lastTradesData: null },
-    blowoff_short: { statusFilter: 'all', decisionFilter: '', page: 1, tradesPage: 1, trades: [], lastTradesData: null },
+    short_squeeze: { statusFilter: 'active', decisionFilter: '', page: 1, tradesPage: 1, trades: [], lastTradesData: null },
+    blowoff_short: { statusFilter: 'active', decisionFilter: '', page: 1, tradesPage: 1, trades: [], lastTradesData: null },
   };
 
   function _paModeFor(strat) {
@@ -2903,7 +2903,7 @@ const AppController = (() => {
 
   async function loadPaperAlphaTrades(strat) {
     if (strat === 'short_squeeze' && !IS_DEMO) return;
-    const st = _paState[strat]?.statusFilter || 'all';
+    const st = _paState[strat]?.statusFilter || 'active';
     const modeQ = _paModeFor(strat);
     try {
       const res = await fetch(`/api/paper-alpha/${strat}/trades?status=${encodeURIComponent(st)}&mode=${modeQ}&limit=500`);
@@ -4018,7 +4018,7 @@ const AppController = (() => {
         if (msg.mode && msg.mode !== APP_ENV) break;
         const snap = msg.data;
         if (!snap || typeof snap !== 'object') break;
-        const st = state.anomalyTradesStatusFilter || 'all';
+        const st = state.anomalyTradesStatusFilter || 'active';
         const rawItems = Array.isArray(snap.items) ? snap.items : [];
         let filtered = rawItems;
         if (st === 'active') {
@@ -4036,7 +4036,7 @@ const AppController = (() => {
         if (strat === 'short_squeeze' && !IS_DEMO) break;
         const snap = msg.data;
         if (!strat || !_paState[strat] || !snap || typeof snap !== 'object') break;
-        const st = _paState[strat].statusFilter || 'all';
+        const st = _paState[strat].statusFilter || 'active';
         const rawItems = Array.isArray(snap.items) ? snap.items : [];
         let filtered = rawItems;
         if (st === 'active') {
